@@ -3485,10 +3485,7 @@ async fn execute_sync_via_remote_execution_runtime(
     let response = match post_sync_plan_to_remote_execution_runtime(
         state,
         remote_execution_runtime_base_url,
-        crate::execution_runtime::trace_id_from_report_context(
-            report_context,
-            Some(trace_id),
-        ),
+        crate::execution_runtime::trace_id_from_report_context(report_context, Some(trace_id)),
         plan,
     )
     .await

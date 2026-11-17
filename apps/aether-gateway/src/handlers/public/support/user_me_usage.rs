@@ -532,33 +532,10 @@ fn users_me_usage_chat_pii_redacted(item: &StoredRequestUsageAudit) -> bool {
 }
 
 fn users_me_usage_client_family(item: &StoredRequestUsageAudit) -> Option<&str> {
-    item.client_family
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            item.request_metadata
-                .as_ref()
-                .and_then(serde_json::Value::as_object)
-                .and_then(|metadata| {
-                    metadata
-                        .get("client_session_affinity")
-                        .and_then(serde_json::Value::as_object)
-                        .and_then(|affinity| affinity.get("client_family"))
-                        .and_then(serde_json::Value::as_str)
-                        .or_else(|| {
-                            metadata
-                                .get("client_family")
-                                .and_then(serde_json::Value::as_str)
-                        })
-                })
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        })
-        .or_else(|| {
-            users_me_usage_metadata_string(item, "user_agent")
-                .and_then(infer_client_family_from_user_agent)
-        })
+    item.client_family().or_else(|| {
+        users_me_usage_metadata_string(item, "user_agent")
+            .and_then(infer_client_family_from_user_agent)
+    })
 }
 
 fn build_users_me_usage_record_payload(

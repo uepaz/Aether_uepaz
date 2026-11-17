@@ -256,14 +256,6 @@ fn accumulate_api_key_usage_contribution(
     };
 }
 
-fn usage_audit_client_family(item: &StoredRequestUsageAudit) -> Option<&str> {
-    item.client_family
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| usage_request_metadata_client_family(item.request_metadata.as_ref()))
-}
-
 fn usage_admin_unknown_label(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -355,7 +347,8 @@ fn usage_matches_list_query(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if !usage_audit_client_family(item)
+        if !item
+            .client_family()
             .is_some_and(|value| value.eq_ignore_ascii_case(client_family))
         {
             return false;
@@ -479,7 +472,8 @@ fn usage_matches_keyword_search_query(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        if !usage_audit_client_family(item)
+        if !item
+            .client_family()
             .is_some_and(|value| value.eq_ignore_ascii_case(client_family))
         {
             return false;
@@ -3049,10 +3043,7 @@ fn hydrate_legacy_body_refs(item: &mut StoredRequestUsageAudit) {
 }
 
 fn hydrate_client_family(item: &mut StoredRequestUsageAudit) {
-    if item.client_family.is_none() {
-        item.client_family = usage_request_metadata_client_family(item.request_metadata.as_ref())
-            .map(ToOwned::to_owned);
-    }
+    item.client_family = item.client_family().map(ToOwned::to_owned);
 }
 
 fn merge_usage_body_capture(

@@ -1865,9 +1865,8 @@ fn log_stream_candidate_admission_timeout(
     report_context: Option<&serde_json::Value>,
     error: &GatewayError,
 ) {
-    let trace_id =
-        crate::execution_runtime::trace_id_from_report_context(report_context, None)
-            .unwrap_or(trace_id);
+    let trace_id = crate::execution_runtime::trace_id_from_report_context(report_context, None)
+        .unwrap_or(trace_id);
     let provider_name = plan.provider_name.as_deref().unwrap_or("-");
     let model_name = plan.model_name.as_deref().unwrap_or("-");
     let candidate_index = parse_request_candidate_report_context(report_context)

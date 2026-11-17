@@ -776,6 +776,15 @@ impl StoredRequestUsageAudit {
         usage_request_metadata_client_family(self.request_metadata.as_ref())
     }
 
+    pub fn client_family(&self) -> Option<&str> {
+        self.request_metadata_client_family().or_else(|| {
+            self.client_family
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+    }
+
     pub fn is_websocket(&self) -> bool {
         self.request_metadata_bool(WEBSOCKET_MODE_METADATA_KEY)
             .unwrap_or(false)
@@ -3000,15 +3009,16 @@ pub struct UsageCleanupPreviewCounts {
 }
 
 pub fn usage_request_metadata_client_family(value: Option<&Value>) -> Option<&str> {
-    let metadata = value.and_then(Value::as_object)?;
-    metadata
-        .get("client_session_affinity")
-        .and_then(Value::as_object)
-        .and_then(|affinity| affinity.get("client_family"))
-        .and_then(Value::as_str)
-        .or_else(|| metadata.get("client_family").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    let metadata = value?;
+    [
+        metadata.get("client_family"),
+        metadata.pointer("/client_session_affinity/client_family"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|value| !value.is_empty())
 }
 
 fn parse_u64(value: i32, field_name: &str) -> Result<u64, crate::DataLayerError> {

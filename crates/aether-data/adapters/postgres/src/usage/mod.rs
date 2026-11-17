@@ -1876,7 +1876,16 @@ fn push_postgres_usage_client_family_filter(
 
     push_postgres_usage_where(builder, has_where);
     builder
-        .push("LOWER(COALESCE(NULLIF(BTRIM(\"usage\".request_metadata->'client_session_affinity'->>'client_family'), ''), NULLIF(BTRIM(\"usage\".request_metadata->>'client_family'), ''))) = ")
+        .push(
+            r#"LOWER(COALESCE(
+                CASE WHEN json_typeof("usage".request_metadata->'client_family') = 'string'
+                  THEN NULLIF(BTRIM("usage".request_metadata->>'client_family', E' \t\n\r\f\x0b'), '')
+                END,
+                CASE WHEN json_typeof("usage".request_metadata->'client_session_affinity'->'client_family') = 'string'
+                  THEN NULLIF(BTRIM("usage".request_metadata->'client_session_affinity'->>'client_family', E' \t\n\r\f\x0b'), '')
+                END
+            )) = "#,
+        )
         .push_bind(client_family.to_ascii_lowercase());
 }
 

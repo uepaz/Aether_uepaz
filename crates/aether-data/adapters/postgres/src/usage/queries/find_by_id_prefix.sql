@@ -159,8 +159,12 @@ SELECT
   "usage".status,
   COALESCE(usage_settlement_snapshots.billing_status, "usage".billing_status) AS billing_status,
   COALESCE(
-    NULLIF(BTRIM("usage".request_metadata->'client_session_affinity'->>'client_family'), ''),
-    NULLIF(BTRIM("usage".request_metadata->>'client_family'), '')
+    CASE WHEN json_typeof("usage".request_metadata->'client_family') = 'string'
+      THEN NULLIF(BTRIM("usage".request_metadata->>'client_family', E' \t\n\r\f\x0b'), '')
+    END,
+    CASE WHEN json_typeof("usage".request_metadata->'client_session_affinity'->'client_family') = 'string'
+      THEN NULLIF(BTRIM("usage".request_metadata->'client_session_affinity'->>'client_family', E' \t\n\r\f\x0b'), '')
+    END
   ) AS client_family,
   COALESCE(usage_http_audits.request_headers, "usage".request_headers) AS request_headers,
   "usage".request_body,

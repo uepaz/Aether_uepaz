@@ -1262,29 +1262,10 @@ fn infer_client_family_from_user_agent(user_agent: &str) -> Option<&'static str>
 }
 
 pub fn admin_usage_client_family(item: &StoredRequestUsageAudit) -> Option<&str> {
-    item.client_family
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            item.request_metadata
-                .as_ref()
-                .and_then(Value::as_object)
-                .and_then(|metadata| {
-                    metadata
-                        .get("client_session_affinity")
-                        .and_then(Value::as_object)
-                        .and_then(|affinity| affinity.get("client_family"))
-                        .and_then(Value::as_str)
-                        .or_else(|| metadata.get("client_family").and_then(Value::as_str))
-                })
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        })
-        .or_else(|| {
-            admin_usage_metadata_string(item, "user_agent")
-                .and_then(infer_client_family_from_user_agent)
-        })
+    item.client_family().or_else(|| {
+        admin_usage_metadata_string(item, "user_agent")
+            .and_then(infer_client_family_from_user_agent)
+    })
 }
 
 fn admin_usage_chat_pii_redacted(item: &StoredRequestUsageAudit) -> bool {
@@ -3246,6 +3227,47 @@ mod tests {
         );
 
         assert_eq!(record["client_family"], "codex");
+    }
+
+    #[test]
+    fn admin_usage_payloads_prefer_audit_client_family_with_legacy_fallback() {
+        let cases = [
+            (
+                Some("codex".to_owned()),
+                json!({
+                    "client_family": " my-agent_2 ",
+                    "client_family_source": "declared",
+                    "client_session_affinity": {"client_family": "codex"}
+                }),
+                "my-agent_2",
+            ),
+            (
+                None,
+                json!({
+                    "client_family": " \t",
+                    "client_session_affinity": {"client_family": " codex_vscode "}
+                }),
+                "codex_vscode",
+            ),
+        ];
+        for (projected_family, metadata, expected) in cases {
+            let item = StoredRequestUsageAudit {
+                client_family: projected_family,
+                request_metadata: Some(metadata),
+                ..sample_usage("completed", Some(200), None)
+            };
+            let record = admin_usage_record_json(
+                &item,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                false,
+                false,
+                None,
+            );
+            let active = admin_usage_active_request_json(&item, None, None, None);
+            assert_eq!(record["client_family"], expected);
+            assert_eq!(active["client_family"], expected);
+        }
     }
 
     #[test]

@@ -1415,10 +1415,7 @@ pub(crate) async fn execute_sync_plan_with_report_context(
             return execute_sync_plan_via_remote_execution_runtime(
                 state,
                 remote_execution_runtime_base_url,
-                crate::execution_runtime::trace_id_from_report_context(
-                    report_context,
-                    trace_id,
-                ),
+                crate::execution_runtime::trace_id_from_report_context(report_context, trace_id),
                 plan,
             )
             .await;

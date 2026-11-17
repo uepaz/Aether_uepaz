@@ -119,6 +119,123 @@ async fn live_usage_list_by_ids_after_single_id_lookup_preserves_parameter_types
     assert_live_usage_list_by_ids(true).await;
 }
 
+#[tokio::test]
+#[ignore = "requires local AETHER_TEST_DATABASE_URL with temporary database creation"]
+async fn live_usage_prefers_audit_client_family_in_details_lists_and_filters() {
+    let options = std::env::var("AETHER_TEST_DATABASE_URL")
+        .expect("AETHER_TEST_DATABASE_URL must point at a local test database")
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap();
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    let database = format!("usage_client_family_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {database}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.database(&database))
+        .await
+        .unwrap();
+
+    let outcome = std::panic::AssertUnwindSafe(async {
+        crate::POSTGRES_MIGRATOR.run(&pool).await.unwrap();
+        let repository = SqlxUsageReadRepository::new(pool.clone());
+        let cases = [
+            (
+                "declared",
+                json!({
+                    "client_family": " my-agent_2 ",
+                    "client_family_source": "declared",
+                    "client_session_affinity": {"client_family": "codex"}
+                }),
+                "my-agent_2",
+            ),
+            (
+                "legacy",
+                json!({"client_session_affinity": {"client_family": "claude_code"}}),
+                "claude_code",
+            ),
+            (
+                "blank",
+                json!({"client_family": " \t\r\n", "client_session_affinity": {"client_family": "opencode"}}),
+                "opencode",
+            ),
+            (
+                "non-string",
+                json!({"client_family": 42, "client_session_affinity": {"client_family": "codex_vscode"}}),
+                "codex_vscode",
+            ),
+        ];
+        // Seed the historical metadata shape, including both labels on the same row.
+        for (id, metadata, _) in &cases {
+            sqlx::query(
+                "INSERT INTO usage (id, request_id, model, provider_name, status, billing_status, request_metadata) \
+                 VALUES ($1, $2, 'm', 'p', 'completed', 'settled', $3)",
+            )
+            .bind(id)
+            .bind(format!("request-{id}"))
+            .bind(metadata)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let rows = repository
+            .list_usage_audits(&UsageAuditListQuery::default())
+            .await
+            .unwrap();
+        let recent = repository.list_recent_usage_audits(None, 10).await.unwrap();
+        for (id, _, expected) in cases {
+            let detail = repository.find_by_id(id).await.unwrap().unwrap();
+            let by_request_id = repository
+                .find_by_request_id(&format!("request-{id}"))
+                .await
+                .unwrap()
+                .unwrap();
+            let listed = rows.iter().find(|row| row.id == id).unwrap();
+            let recent_row = recent.iter().find(|row| row.id == id).unwrap();
+            for item in [&detail, &by_request_id, listed, recent_row] {
+                assert_eq!(item.client_family.as_deref(), Some(expected), "{id}");
+            }
+
+            let matching = repository
+                .list_usage_audits(&UsageAuditListQuery {
+                    client_family: Some(expected.to_ascii_uppercase()),
+                    ..UsageAuditListQuery::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(matching.len(), 1, "{expected}");
+            assert_eq!(matching[0].id, id);
+        }
+        let shadowed = repository
+            .list_usage_audits(&UsageAuditListQuery {
+                client_family: Some("codex".to_owned()),
+                ..UsageAuditListQuery::default()
+            })
+            .await
+            .unwrap();
+        assert!(shadowed.is_empty());
+    })
+    .catch_unwind()
+    .await;
+
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {database}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error);
+    }
+}
+
 fn fast_clear_usage_record(
     request_id: &str,
     provider_name: &str,
