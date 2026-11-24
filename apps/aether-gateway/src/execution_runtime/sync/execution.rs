@@ -68,7 +68,8 @@ use crate::execution_runtime::{
     ai_attempt_retry_scope_from_failure_disposition, analyze_local_candidate_failover_sync,
     apply_endpoint_response_header_rules, attach_provider_response_headers_to_report_context,
     local_failover_response_text, resolve_core_sync_error_finalize_report_kind,
-    should_fallback_to_control_sync, should_finalize_sync_response, LocalFailoverDecision,
+    should_fallback_to_control_sync, should_finalize_sync_response, trace_id_from_report_context,
+    LocalFailoverDecision,
 };
 use crate::log_ids::short_request_id;
 use crate::orchestration::{
@@ -1784,7 +1785,9 @@ fn build_openai_image_sync_json_heartbeat_response(
         report_context: report_context.clone(),
         snapshot: progress_snapshot.clone(),
         started_at: Instant::now(),
-        trace_id: trace_id.clone(),
+        trace_id: trace_id_from_report_context(report_context.as_ref(), None)
+            .unwrap_or(trace_id.as_str())
+            .to_owned(),
         request_id_for_log: short_request_id(request_id.as_str()),
         candidate_id: candidate_id.clone(),
     };
@@ -2075,6 +2078,10 @@ async fn execute_execution_runtime_sync_impl(
     }
 
     ensure_execution_request_candidate_slot(state, &mut plan, &mut report_context).await;
+    // The executor can pass the billing ID here. Use the original trace for logs.
+    let report_trace_id =
+        trace_id_from_report_context(report_context.as_ref(), None).map(str::to_owned);
+    let log_trace_id = report_trace_id.as_deref().unwrap_or(trace_id);
     let plan_request_id = plan.request_id.clone();
     let plan_request_id_for_log = short_request_id(plan_request_id.as_str());
     let plan_candidate_id = plan.candidate_id.clone();
@@ -2171,7 +2178,7 @@ async fn execute_execution_runtime_sync_impl(
                         state,
                         &plan,
                         report_context.as_ref(),
-                        trace_id,
+                        log_trace_id,
                         plan_kind,
                         candidate_started_unix_secs,
                         plan_request_id_for_log.as_str(),
@@ -2203,7 +2210,7 @@ async fn execute_execution_runtime_sync_impl(
                             warn!(
                                 event_name = "sync_execution_runtime_unavailable",
                                 log_type = "ops",
-                                trace_id = %trace_id,
+                                trace_id = %log_trace_id,
                                 request_id = %plan_request_id_for_log,
                                 candidate_id = ?plan_candidate_id,
                                 provider_name,
@@ -2253,7 +2260,7 @@ async fn execute_execution_runtime_sync_impl(
                         warn!(
                             event_name = "chatgpt_web_image_execution_unavailable",
                             log_type = "ops",
-                            trace_id = %trace_id,
+                            trace_id = %log_trace_id,
                             request_id = %plan_request_id_for_log,
                             candidate_id = ?plan_candidate_id,
                             provider_name,
@@ -2305,7 +2312,7 @@ async fn execute_execution_runtime_sync_impl(
                 warn!(
                     event_name = "grok_execution_unavailable",
                     log_type = "ops",
-                    trace_id = %trace_id,
+                    trace_id = %log_trace_id,
                     request_id = %plan_request_id_for_log,
                     candidate_id = ?plan_candidate_id,
                     provider_name,
@@ -2360,7 +2367,7 @@ async fn execute_execution_runtime_sync_impl(
                     warn!(
                         event_name = "sync_execution_runtime_test_override_failed",
                         log_type = "ops",
-                        trace_id = %trace_id,
+                        trace_id = %log_trace_id,
                         request_id = %plan_request_id_for_log,
                         candidate_id = ?plan_candidate_id,
                         provider_name,
@@ -2424,7 +2431,7 @@ async fn execute_execution_runtime_sync_impl(
                         state,
                         &plan,
                         report_context.as_ref(),
-                        trace_id,
+                        log_trace_id,
                         plan_kind,
                         candidate_started_unix_secs,
                         plan_request_id_for_log.as_str(),
@@ -2456,7 +2463,7 @@ async fn execute_execution_runtime_sync_impl(
                             warn!(
                                 event_name = "sync_execution_runtime_unavailable",
                                 log_type = "ops",
-                                trace_id = %trace_id,
+                                trace_id = %log_trace_id,
                                 request_id = %plan_request_id_for_log,
                                 candidate_id = ?plan_candidate_id,
                                 provider_name,
@@ -2506,7 +2513,7 @@ async fn execute_execution_runtime_sync_impl(
                         warn!(
                             event_name = "chatgpt_web_image_execution_unavailable",
                             log_type = "ops",
-                            trace_id = %trace_id,
+                            trace_id = %log_trace_id,
                             request_id = %plan_request_id_for_log,
                             candidate_id = ?plan_candidate_id,
                             provider_name,
@@ -2557,7 +2564,7 @@ async fn execute_execution_runtime_sync_impl(
                     warn!(
                         event_name = "grok_execution_unavailable",
                         log_type = "ops",
-                        trace_id = %trace_id,
+                        trace_id = %log_trace_id,
                         request_id = %plan_request_id_for_log,
                         candidate_id = ?plan_candidate_id,
                         provider_name,
@@ -2780,7 +2787,7 @@ async fn execute_execution_runtime_sync_impl(
                     warn!(
                         event_name = "local_sync_oauth_retry_execution_failed",
                         log_type = "ops",
-                        trace_id = %trace_id,
+                        trace_id = %log_trace_id,
                         request_id = %plan_request_id_for_log,
                         candidate_id = ?plan_candidate_id,
                         provider_name,
@@ -2969,7 +2976,7 @@ async fn execute_execution_runtime_sync_impl(
         warn!(
             event_name = "local_sync_candidate_retry_scheduled",
             log_type = "event",
-            trace_id = %trace_id,
+            trace_id = %log_trace_id,
             request_id = %plan_request_id_for_log,
             status_code = result.status_code,
             provider_name,
@@ -3130,7 +3137,7 @@ async fn execute_execution_runtime_sync_impl(
             warn!(
                 event_name = "local_core_finalize_missing_success_report_mapping",
                 log_type = "event",
-                trace_id = %trace_id,
+                trace_id = %log_trace_id,
                 report_kind = %implicit_finalize.payload.report_kind,
                 "gateway implicit local core finalize produced response without background success report mapping"
             );
@@ -3186,7 +3193,7 @@ async fn execute_execution_runtime_sync_impl(
                 warn!(
                     event_name = "local_core_finalize_missing_success_report_mapping",
                     log_type = "event",
-                    trace_id = %trace_id,
+                    trace_id = %log_trace_id,
                     report_kind = %payload.report_kind,
                     "gateway local core finalize produced response without background success report mapping"
                 );
@@ -3284,7 +3291,7 @@ async fn execute_execution_runtime_sync_impl(
                 warn!(
                     event_name = "local_video_finalize_missing_success_report_mapping",
                     log_type = "ops",
-                    trace_id = %trace_id,
+                    trace_id = %log_trace_id,
                     request_id = %request_id_for_log,
                     candidate_id = ?candidate_id,
                     report_kind = %payload.report_kind,
@@ -3321,7 +3328,7 @@ async fn execute_execution_runtime_sync_impl(
                 warn!(
                     event_name = "local_video_finalize_missing_error_report_mapping",
                     log_type = "ops",
-                    trace_id = %trace_id,
+                    trace_id = %log_trace_id,
                     request_id = %request_id_for_log,
                     candidate_id = ?candidate_id,
                     report_kind = %payload.report_kind,
@@ -3400,7 +3407,7 @@ async fn execute_execution_runtime_sync_impl(
                 warn!(
                     event_name = "local_sync_error_report_submit_failed",
                     log_type = "ops",
-                    trace_id = %trace_id,
+                    trace_id = %log_trace_id,
                     report_kind = %report_kind,
                     "gateway failed to submit local sync error report before returning response: {err:?}"
                 );
@@ -3482,10 +3489,11 @@ async fn execute_sync_via_remote_execution_runtime(
 ) -> Result<RemoteSyncFallbackOutcome, GatewayError> {
     let remote_request_started_at_unix_ms = current_request_candidate_unix_ms();
     let remote_request_order_id = uuid::Uuid::now_v7().to_string();
+    let log_trace_id = trace_id_from_report_context(report_context, None).unwrap_or(trace_id);
     let response = match post_sync_plan_to_remote_execution_runtime(
         state,
         remote_execution_runtime_base_url,
-        crate::execution_runtime::trace_id_from_report_context(report_context, Some(trace_id)),
+        Some(log_trace_id),
         plan,
     )
     .await
@@ -3495,7 +3503,7 @@ async fn execute_sync_via_remote_execution_runtime(
             warn!(
                 event_name = "sync_execution_runtime_remote_unavailable",
                 log_type = "ops",
-                trace_id = %trace_id,
+                trace_id = %log_trace_id,
                 request_id = %short_request_id(plan_request_id),
                 candidate_id = ?plan_candidate_id,
                 error = ?err,

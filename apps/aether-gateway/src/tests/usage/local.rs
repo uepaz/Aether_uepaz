@@ -989,6 +989,26 @@ fn gateway_records_failed_usage_when_sync_runtime_transport_is_unavailable_witho
 
 async fn gateway_records_failed_usage_when_sync_runtime_transport_is_unavailable_without_plan_fallback_impl(
 ) {
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log buffer should lock")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const CLIENT_TRACE_ID: &str = "trace-openai-chat-local-transport-unavailable-123";
     let usage_repository = Arc::new(InMemoryUsageReadRepository::default());
     let request_candidate_repository = Arc::new(InMemoryRequestCandidateRepository::default());
     let execution_hits = Arc::new(Mutex::new(0usize));
@@ -1043,19 +1063,45 @@ async fn gateway_records_failed_usage_when_sync_runtime_transport_is_unavailable
             http::header::AUTHORIZATION,
             "Bearer sk-client-openai-local-transport-unavailable",
         )
-        .header(
-            TRACE_ID_HEADER,
-            "trace-openai-chat-local-transport-unavailable-123",
-        )
+        .header(TRACE_ID_HEADER, CLIENT_TRACE_ID)
         .body(Body::from("{\"model\":\"gpt-5\",\"messages\":[]}"))
         .expect("request should build");
-    let response = send_request(gateway, request).await;
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    let response = send_request(gateway, request)
+        .with_subscriber(subscriber)
+        .await;
 
     let request_id = response_request_id(response.headers());
+    assert_ne!(request_id, CLIENT_TRACE_ID);
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     // The sticky first key is retried once on the same key before exhaustion.
     assert_eq!(*execution_hits.lock().expect("mutex should lock"), 2);
+
+    let warnings: Vec<_> = {
+        let bytes = logs.0.lock().expect("log buffer should lock");
+        std::str::from_utf8(&bytes)
+            .expect("logs should be UTF-8")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON log"))
+            .filter(|record| {
+                record["fields"]["event_name"] == "sync_execution_runtime_test_override_failed"
+            })
+            .collect()
+    };
+    assert_eq!(warnings.len(), 2);
+    let logged_request_id = crate::log_ids::short_request_id(&request_id);
+    for warning in warnings {
+        assert_eq!(warning["fields"]["trace_id"], CLIENT_TRACE_ID);
+        assert_eq!(warning["fields"]["request_id"], logged_request_id.as_str());
+    }
 
     let stored_usage =
         wait_for_usage_status(usage_repository.as_ref(), &request_id, "failed").await;
