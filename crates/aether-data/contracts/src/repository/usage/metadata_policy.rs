@@ -520,42 +520,74 @@ fn normalize_declared_client_family(value: &str) -> Option<String> {
     .then(|| value.to_ascii_lowercase())
 }
 
-fn sanitize_client_family(value: &str) -> Option<String> {
-    known_lowercase(
-        value,
+// Persisted application ID and the exact product names seen in inbound User-Agent headers.
+const CLIENT_APPLICATIONS: &[(&str, &[&str])] = &[
+    ("codex_vscode", &["codex_vscode", "codex-vscode"]),
+    (
+        "codex",
         &[
-            "aider",
-            "anthropic_js_sdk",
-            "anthropic_python_sdk",
-            "cherrystudio",
-            "claude_code",
-            "cline",
             "codex",
-            "codex_vscode",
-            "continue",
-            "cursor",
-            "deepseek_harness",
-            "gemini_cli",
-            "generic",
-            "hermes_agent",
-            "kilocode",
-            "langchain",
-            "llamaindex",
-            "openai_js_sdk",
-            "openai_python_sdk",
-            "opencode",
-            "openui",
-            "qwen_code",
-            "roo_code",
-            "sdk",
-            "unknown",
-            "windsurf",
-            "workbuddy",
+            "codex-cli",
+            "codex_cli_rs",
+            "codex-tui",
+            "codex_exec",
+            "codex_work_desktop",
         ],
-    )
+    ),
+    ("claude_code", &["claude-code", "claude_code", "claude-cli"]),
+    ("opencode", &["opencode"]),
+    ("aider", &["aider"]),
+    ("cherrystudio", &["cherrystudio", "cherry-studio"]),
+    ("cline", &["cline"]),
+    ("codebuddy", &["codebuddy"]),
+    ("continue", &["continue"]),
+    ("cursor", &["cursor"]),
+    ("deepseek_harness", &["deepseek-harness"]),
+    ("droid", &["factory-cli"]),
+    ("gemini_cli", &["geminicli", "gemini-cli"]),
+    (
+        "grok_build",
+        &["grok-shell", "grok-pager", "xai-grok-build"],
+    ),
+    ("hermes_agent", &["hermes-agent"]),
+    ("kilocode", &["kilo-code", "kilocode"]),
+    ("kimi_code", &["kimicli", "kimi-code-cli"]),
+    ("kimi_code_desktop", &["kimi-code-desktop"]),
+    ("langchain", &["langchain"]),
+    ("llamaindex", &["llamaindex", "llama-index"]),
+    ("minimax_code", &["minimaxcode", "minimax-code"]),
+    ("mistral_vibe", &["mistral-vibe"]),
+    ("oh_my_pi", &["omp", "oh-my-pi"]),
+    ("openui", &["openui-agent-manager", "openui"]),
+    ("qwen_code", &["qwencode", "qwen-code"]),
+    ("reasonix_studio", &["reasonix"]),
+    ("roo_code", &["roo-code", "roocode"]),
+    ("windsurf", &["windsurf"]),
+    ("workbuddy", &["workbuddy", "workbuddy-ai"]),
+    ("zed", &["zed"]),
+];
+
+const GENERIC_CLIENT_FAMILIES: &[&str] = &[
+    "anthropic_js_sdk",
+    "anthropic_python_sdk",
+    "openai_js_sdk",
+    "openai_python_sdk",
+    "sdk",
+    "generic",
+    "unknown",
+];
+
+fn sanitize_client_family(value: &str) -> Option<String> {
+    let value = value.trim();
+    CLIENT_APPLICATIONS
+        .iter()
+        .map(|(family, _)| *family)
+        .chain(GENERIC_CLIENT_FAMILIES.iter().copied())
+        .find(|family| family.eq_ignore_ascii_case(value))
+        .map(str::to_owned)
 }
 
-fn infer_client_family_from_user_agent(value: &str) -> Option<&'static str> {
+pub(super) fn infer_client_family_from_user_agent(value: &str) -> Option<&'static str> {
     let normalized = value.trim().to_ascii_lowercase();
     if normalized.starts_with("claude code/") {
         return Some("claude_code");
@@ -582,32 +614,11 @@ fn infer_client_family_from_user_agent(value: &str) -> Option<&'static str> {
     let mut sdk = None;
     for product in products.filter(|product| !product.is_empty()) {
         let (name, version) = product.split_once('/').unwrap_or((product, ""));
-        let application = match name {
-            "codex_vscode" | "codex-vscode" => Some("codex_vscode"),
-            "codex" | "codex-cli" | "codex_cli_rs" | "codex-tui" | "codex_exec"
-            | "codex_work_desktop" => Some("codex"),
-            "workbuddy" | "workbuddy-ai" => Some("workbuddy"),
-            "deepseek-harness" => Some("deepseek_harness"),
-            "hermes-agent" => Some("hermes_agent"),
-            "claude-code" | "claude_code" | "claude-cli" => Some("claude_code"),
-            "opencode" => Some("opencode"),
-            "geminicli" | "gemini-cli" => Some("gemini_cli"),
-            "qwencode" | "qwen-code" => Some("qwen_code"),
-            "roo-code" | "roocode" => Some("roo_code"),
-            "kilo-code" | "kilocode" => Some("kilocode"),
-            "cherrystudio" | "cherry-studio" => Some("cherrystudio"),
-            "openui-agent-manager" | "openui" => Some("openui"),
-            "cursor" => Some("cursor"),
-            "windsurf" => Some("windsurf"),
-            "continue" => Some("continue"),
-            "cline" => Some("cline"),
-            "aider" => Some("aider"),
-            "langchain" => Some("langchain"),
-            "llamaindex" | "llama-index" => Some("llamaindex"),
-            _ => None,
-        };
-        if application.is_some() {
-            return application;
+        if let Some((family, _)) = CLIENT_APPLICATIONS
+            .iter()
+            .find(|(_, names)| names.contains(&name))
+        {
+            return Some(family);
         }
 
         let language = version.split('/').next().unwrap_or_default();
@@ -1954,6 +1965,41 @@ mod tests {
     }
 
     #[test]
+    fn named_client_products_survive_usage_persistence() {
+        for (agent, expected) in [
+            ("Factory-CLI/1.4", "droid"),
+            ("mistral-vibe/2", "mistral_vibe"),
+            ("grok-shell/1", "grok_build"),
+            ("grok-pager/2", "grok_build"),
+            ("xai-grok-build/3", "grok_build"),
+            ("KimiCLI/1", "kimi_code"),
+            ("kimi-code-cli/2", "kimi_code"),
+            ("kimi-code-desktop/1", "kimi_code_desktop"),
+            ("MiniMaxCode", "minimax_code"),
+            ("minimax-code/1", "minimax_code"),
+            ("CodeBuddy/1", "codebuddy"),
+            ("Zed/1", "zed"),
+            ("reasonix/1", "reasonix_studio"),
+            ("omp/18.1.6", "oh_my_pi"),
+            ("oh-my-pi/1", "oh_my_pi"),
+        ] {
+            let metadata = sanitize_usage_request_metadata(Some(json!({
+                "original_headers": {"User-Agent": format!("OpenAI/Python 2.0 {agent}")}
+            })));
+            assert_eq!(
+                metadata,
+                Some(json!({"client_family": expected})),
+                "{agent}"
+            );
+            assert_eq!(
+                sanitize_usage_request_metadata(metadata.clone()),
+                metadata,
+                "{agent}"
+            );
+        }
+    }
+
+    #[test]
     fn protects_the_label_from_generic_and_unrelated_signals() {
         for (headers, expected) in [
             (
@@ -1982,6 +2028,8 @@ mod tests {
                 None,
             ),
             (json!({"user-agent": "not-workbuddy/1.0"}), None),
+            (json!({"user-agent": "factory-cli-wrapper/1 (Zed/2)"}), None),
+            (json!({"user-agent": "Bun/1.3.0"}), None),
             (json!({"chatgpt-account-id": "test-account"}), None),
         ] {
             let metadata = sanitize_usage_request_metadata(Some(json!({

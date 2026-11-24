@@ -19,6 +19,21 @@ describe('formatClientFamily', () => {
     expect(formatClientFamily(' My-Agent_2 ')).toBe('my-agent_2')
   })
 
+  it.each([
+    ['droid', 'Droid'],
+    ['mistral_vibe', 'Mistral Vibe'],
+    ['grok_build', 'Grok Build'],
+    ['kimi_code', 'Kimi Code'],
+    ['kimi_code_desktop', 'Kimi Code Desktop'],
+    ['minimax_code', 'MiniMax Code'],
+    ['codebuddy', 'CodeBuddy'],
+    ['zed', 'Zed'],
+    ['reasonix_studio', 'Reasonix Studio'],
+    ['oh_my_pi', 'oh-my-pi'],
+  ])('displays the product name for %s', (family, name) => {
+    expect(formatClientFamily(family)).toBe(name)
+  })
+
   it('renders empty or malformed family values as unknown', () => {
     expect(formatClientFamily(null)).toBe('unknown')
     expect(formatClientFamily('')).toBe('unknown')

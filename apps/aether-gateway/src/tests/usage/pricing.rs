@@ -863,6 +863,7 @@ async fn gateway_records_openai_sync_usage_and_pricing_with_cache_tokens_impl() 
             "Bearer sk-client-openai-usage-pricing-sync",
         )
         .header(TRACE_ID_HEADER, "trace-openai-usage-pricing-sync-123")
+        .header(http::header::USER_AGENT, "Factory-CLI/1.4")
         .body("{\"model\":\"gpt-5\",\"messages\":[]}")
         .send()
         .await
@@ -878,6 +879,7 @@ async fn gateway_records_openai_sync_usage_and_pricing_with_cache_tokens_impl() 
     let stored_usage =
         wait_for_usage_status(gateway.usage_repository.as_ref(), &request_id, "completed").await;
     assert!(!stored_usage.is_stream);
+    assert_eq!(stored_usage.client_family(), Some("droid"));
     assert_usage_and_pricing(&stored_usage, expected, 25, None);
     assert_candidate_success(gateway.request_candidate_repository.as_ref(), &request_id).await;
 
@@ -1045,6 +1047,7 @@ async fn gateway_records_claude_sync_usage_and_pricing_with_cache_breakdown_impl
             "prompt-caching-2024-07-31,context-1m-2025-08-07",
         )
         .header(TRACE_ID_HEADER, "trace-claude-usage-pricing-sync-123")
+        .header(http::header::USER_AGENT, "Factory-CLI/1.4")
         .body("{\"model\":\"claude-sonnet-4-5\",\"messages\":[]}")
         .send()
         .await
@@ -1059,6 +1062,7 @@ async fn gateway_records_claude_sync_usage_and_pricing_with_cache_breakdown_impl
     let stored_usage =
         wait_for_usage_status(gateway.usage_repository.as_ref(), &request_id, "completed").await;
     assert!(!stored_usage.is_stream);
+    assert_eq!(stored_usage.client_family(), Some("droid"));
     assert_usage_and_pricing(&stored_usage, expected, 29, None);
     assert_candidate_success(gateway.request_candidate_repository.as_ref(), &request_id).await;
 
@@ -1222,6 +1226,7 @@ async fn gateway_records_gemini_sync_usage_and_pricing_with_cache_read_tokens_im
         ))
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(TRACE_ID_HEADER, "trace-gemini-usage-pricing-sync-123")
+        .header(http::header::USER_AGENT, "Factory-CLI/1.4")
         .body("{\"contents\":[]}")
         .send()
         .await
@@ -1239,6 +1244,7 @@ async fn gateway_records_gemini_sync_usage_and_pricing_with_cache_read_tokens_im
     let stored_usage =
         wait_for_usage_status(gateway.usage_repository.as_ref(), &request_id, "completed").await;
     assert!(!stored_usage.is_stream);
+    assert_eq!(stored_usage.client_family(), Some("droid"));
     assert_usage_and_pricing(&stored_usage, expected, 27, None);
     assert_candidate_success(gateway.request_candidate_repository.as_ref(), &request_id).await;
 
@@ -1263,8 +1269,10 @@ async fn gateway_records_gemini_stream_usage_and_pricing_with_cache_read_tokens_
         cache_creation_ephemeral_1h_tokens: 0,
         cache_read_tokens: 30,
     };
-    let stream_body =
-        ["data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n"];
+    let stream_body = [
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
+    ];
     let frames = build_stream_frames(
         &stream_body,
         standardized_usage_json(expected),
@@ -1306,6 +1314,7 @@ async fn gateway_records_gemini_stream_usage_and_pricing_with_cache_read_tokens_
         ))
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(TRACE_ID_HEADER, "trace-gemini-usage-pricing-stream-123")
+        .header(http::header::USER_AGENT, "Factory-CLI/1.4")
         .body("{\"contents\":[]}")
         .send()
         .await
@@ -1322,6 +1331,7 @@ async fn gateway_records_gemini_stream_usage_and_pricing_with_cache_read_tokens_
     let stored_usage =
         wait_for_usage_status(gateway.usage_repository.as_ref(), &request_id, "completed").await;
     assert!(stored_usage.is_stream);
+    assert_eq!(stored_usage.client_family(), Some("droid"));
     assert_usage_and_pricing(&stored_usage, expected, 33, Some(17));
     assert_candidate_success(gateway.request_candidate_repository.as_ref(), &request_id).await;
 

@@ -31,12 +31,15 @@ use sha2::{Digest, Sha256};
 fn gateway_executes_openai_responses_cross_format_upstream_stream_via_local_finalize_response() {
     run_finalize_local_cli_test(
         "gateway_executes_openai_responses_cross_format_upstream_stream_via_local_finalize_response",
-        gateway_executes_openai_responses_cross_format_upstream_stream_via_local_finalize_response_impl,
+        || async {
+            for (agent, family) in [("deepseek-harness/0.2.0", "deepseek_harness"), ("Factory-CLI/1.4", "droid")] {
+                assert_converted_responses_usage(agent, family).await;
+            }
+        },
     );
 }
 
-async fn gateway_executes_openai_responses_cross_format_upstream_stream_via_local_finalize_response_impl(
-) {
+async fn assert_converted_responses_usage(user_agent: &str, client_family: &str) {
     use base64::Engine as _;
 
     #[derive(Debug, Clone)]
@@ -392,7 +395,7 @@ async fn gateway_executes_openai_responses_cross_format_upstream_stream_via_loca
             "Bearer sk-client-openai-cli-xfmt-stream",
         )
         .header(TRACE_ID_HEADER, "trace-openai-cli-xfmt-stream-123")
-        .header(http::header::USER_AGENT, "deepseek-harness/0.2.0")
+        .header(http::header::USER_AGENT, user_agent)
         .header("x-stainless-lang", "js")
         .body("{\"model\":\"gpt-5\",\"input\":\"hello\"}")
         .send()
@@ -504,10 +507,7 @@ async fn gateway_executes_openai_responses_cross_format_upstream_stream_via_loca
     })
     .await
     .expect("converted Responses usage should be recorded");
-    assert_eq!(
-        stored_usage.client_family.as_deref(),
-        Some("deepseek_harness")
-    );
+    assert_eq!(stored_usage.client_family(), Some(client_family));
 
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(

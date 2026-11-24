@@ -402,6 +402,10 @@ async fn downstream_credentials_and_handshake_headers_do_not_reach_upstream() ->
         "x-downstream-connection-secret",
         http::HeaderValue::from_static(CONNECTION_SECRET),
     );
+    request.headers_mut().insert(
+        "user-agent",
+        http::HeaderValue::from_static("Factory-CLI/1.4"),
+    );
 
     let mut client = harness.connect_request(request).await?;
     client
@@ -411,6 +415,10 @@ async fn downstream_credentials_and_handshake_headers_do_not_reach_upstream() ->
 
     let handshakes = harness.upstream.observed_handshakes().await;
     assert_eq!(handshakes.len(), 1);
+    let audits = harness
+        .usage_audits_where(1, "billed turn", is_billed)
+        .await?;
+    assert_eq!(audits[0].client_family(), Some("droid"));
     let handshake = &handshakes[0];
     assert_eq!(
         handshake.request_target, "/v1/responses?client_version=0.145.2",

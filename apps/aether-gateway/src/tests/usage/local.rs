@@ -833,12 +833,14 @@ fn gateway_records_failed_usage_when_all_local_openai_chat_candidates_exhaust_af
 ) {
     run_async_test_on_large_stack(
         "gateway_records_failed_usage_when_all_local_openai_chat_candidates_exhaust_after_retryable_sync_failure",
-        gateway_records_failed_usage_when_all_local_openai_chat_candidates_exhaust_after_retryable_sync_failure_impl(),
+        async {
+            assert_exhausted_chat_usage("WorkBuddy", "OpenAI/JS 6.0.0", "workbuddy").await;
+            assert_exhausted_chat_usage("", "Factory-CLI/1.4", "droid").await;
+        },
     );
 }
 
-async fn gateway_records_failed_usage_when_all_local_openai_chat_candidates_exhaust_after_retryable_sync_failure_impl(
-) {
+async fn assert_exhausted_chat_usage(ide_name: &str, user_agent: &str, client_family: &str) {
     let usage_repository = Arc::new(InMemoryUsageReadRepository::default());
     let request_candidate_repository = Arc::new(InMemoryRequestCandidateRepository::default());
 
@@ -914,8 +916,8 @@ async fn gateway_records_failed_usage_when_all_local_openai_chat_candidates_exha
             TRACE_ID_HEADER,
             "trace-openai-chat-local-report-sync-failure-123",
         )
-        .header("x-ide-name", "WorkBuddy")
-        .header(http::header::USER_AGENT, "OpenAI/JS 6.0.0")
+        .header("x-ide-name", ide_name)
+        .header(http::header::USER_AGENT, user_agent)
         .body(Body::from("{\"model\":\"gpt-5\",\"messages\":[]}"))
         .expect("request should build");
     let response = send_request(gateway, request).await;
@@ -944,7 +946,7 @@ async fn gateway_records_failed_usage_when_all_local_openai_chat_candidates_exha
     assert_eq!(stored_usage.provider_name, "openai");
     assert_eq!(stored_usage.model, "gpt-5");
     assert_eq!(stored_usage.api_format.as_deref(), Some("openai:chat"));
-    assert_eq!(stored_usage.client_family.as_deref(), Some("workbuddy"));
+    assert_eq!(stored_usage.client_family(), Some(client_family));
     assert_eq!(
         stored_usage
             .request_metadata

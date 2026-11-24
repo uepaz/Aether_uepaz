@@ -189,6 +189,19 @@ afterEach(() => {
 })
 
 describe('UsageRecordsTable', () => {
+  it.each(['admin', 'user'])('shows the same client name in the %s record and filter', (role) => {
+    const key = `usage-records-visible-columns-${role}`
+    window.localStorage.setItem(key, JSON.stringify(['client_family']))
+    try {
+      const root = mountUsageRecordsTable([buildRecord({ client_family: 'droid' })], { isAdmin: role === 'admin' })
+      expect(root.querySelector('td[title="Droid"]')?.textContent?.trim()).toBe('Droid')
+      expect(root.querySelector('[data-filter-value="droid"]')?.textContent).toBe('Droid')
+      expect(root.querySelector('[data-filter-value="grok_build"]')?.textContent).toBe('Grok Build')
+    } finally {
+      window.localStorage.removeItem(key)
+    }
+  })
+
   it.each([
     [{ routing_group_name: '生产策略', routing_group_id: 'group-1' }, '生产策略'],
     [{ routing_group_name: ' ', routing_group_id: 'group-history' }, 'group-history'],

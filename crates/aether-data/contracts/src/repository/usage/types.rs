@@ -785,6 +785,17 @@ impl StoredRequestUsageAudit {
         })
     }
 
+    /// Display a best-effort label for older rows that only retained a User-Agent.
+    pub fn display_client_family(&self) -> Option<&str> {
+        self.client_family().or_else(|| {
+            let user_agent = self.request_metadata_string("user_agent")?;
+            Some(
+                super::metadata_policy::infer_client_family_from_user_agent(user_agent)
+                    .unwrap_or("unknown"),
+            )
+        })
+    }
+
     pub fn is_websocket(&self) -> bool {
         self.request_metadata_bool(WEBSOCKET_MODE_METADATA_KEY)
             .unwrap_or(false)

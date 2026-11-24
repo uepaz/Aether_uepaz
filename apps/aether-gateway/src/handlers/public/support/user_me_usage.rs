@@ -446,80 +446,6 @@ fn users_me_usage_metadata_u64(item: &StoredRequestUsageAudit, key: &str) -> Opt
         .and_then(serde_json::Value::as_u64)
 }
 
-fn infer_client_family_from_user_agent(user_agent: &str) -> Option<&'static str> {
-    let normalized = user_agent.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        return None;
-    }
-    if normalized.starts_with("codex_vscode") {
-        return Some("codex_vscode");
-    }
-    if normalized.starts_with("codex") {
-        return Some("codex");
-    }
-    if normalized.contains("claude-code") || normalized.contains("claude_code") {
-        return Some("claude_code");
-    }
-    if normalized.contains("opencode") {
-        return Some("opencode");
-    }
-    if normalized.contains("geminicli") || normalized.contains("gemini-cli") {
-        return Some("gemini_cli");
-    }
-    if normalized.contains("qwencode") {
-        return Some("qwen_code");
-    }
-    if normalized.contains("roo-code") || normalized.contains("roocode") {
-        return Some("roo_code");
-    }
-    if normalized.contains("kilo-code") || normalized.contains("kilocode") {
-        return Some("kilocode");
-    }
-    if normalized.contains("cherrystudio") || normalized.contains("cherry-studio") {
-        return Some("cherrystudio");
-    }
-    if normalized.contains("openui-agent-manager") || normalized.contains("openui") {
-        return Some("openui");
-    }
-    if normalized.contains("cursor") {
-        return Some("cursor");
-    }
-    if normalized.contains("windsurf") {
-        return Some("windsurf");
-    }
-    if normalized.contains("continue") {
-        return Some("continue");
-    }
-    if normalized.contains("cline") {
-        return Some("cline");
-    }
-    if normalized.contains("aider") {
-        return Some("aider");
-    }
-    if normalized.contains("langchain") {
-        return Some("langchain");
-    }
-    if normalized.contains("llamaindex") || normalized.contains("llama-index") {
-        return Some("llamaindex");
-    }
-    if normalized.starts_with("openai/js") {
-        return Some("openai_js_sdk");
-    }
-    if normalized.starts_with("openai/python") {
-        return Some("openai_python_sdk");
-    }
-    if normalized.starts_with("anthropic/js") || normalized.contains("anthropic-sdk-typescript") {
-        return Some("anthropic_js_sdk");
-    }
-    if normalized.starts_with("anthropic/python") || normalized.contains("anthropic-sdk-python") {
-        return Some("anthropic_python_sdk");
-    }
-    if normalized.contains("/js ") || normalized.contains("/python ") {
-        return Some("sdk");
-    }
-    Some("unknown")
-}
-
 fn users_me_usage_chat_pii_redacted(item: &StoredRequestUsageAudit) -> bool {
     item.request_metadata
         .as_ref()
@@ -529,13 +455,6 @@ fn users_me_usage_chat_pii_redacted(item: &StoredRequestUsageAudit) -> bool {
         })
         .and_then(serde_json::Value::as_bool)
         == Some(true)
-}
-
-fn users_me_usage_client_family(item: &StoredRequestUsageAudit) -> Option<&str> {
-    item.client_family().or_else(|| {
-        users_me_usage_metadata_string(item, "user_agent")
-            .and_then(infer_client_family_from_user_agent)
-    })
 }
 
 fn build_users_me_usage_record_payload(
@@ -581,7 +500,7 @@ fn build_users_me_usage_record_payload(
         "upstream_is_stream": upstream_is_stream,
         "client_requested_stream": client_is_stream,
         "client_is_stream": client_is_stream,
-        "client_family": users_me_usage_client_family(item),
+        "client_family": item.display_client_family(),
         "client_ip": users_me_usage_metadata_string(item, "client_ip"),
         "user_agent": users_me_usage_metadata_string(item, "user_agent"),
         "request_path": users_me_usage_metadata_string(item, "request_path"),
@@ -679,7 +598,7 @@ fn build_users_me_usage_active_payload(item: &StoredRequestUsageAudit) -> serde_
         "client_requested_stream": client_is_stream,
         "client_is_stream": client_is_stream,
         "has_format_conversion": item.has_format_conversion,
-        "client_family": users_me_usage_client_family(item),
+        "client_family": item.display_client_family(),
         "client_ip": users_me_usage_metadata_string(item, "client_ip"),
         "user_agent": users_me_usage_metadata_string(item, "user_agent"),
         "target_model": item.target_model,
@@ -2212,18 +2131,21 @@ mod tests {
     }
 
     #[test]
-    fn user_usage_payload_labels_openai_js_user_agent_as_sdk() {
-        let item = StoredRequestUsageAudit {
-            request_metadata: Some(json!({
-                "user_agent": "OpenAI/JS 6.34.0"
-            })),
-            ..sample_usage("completed")
-        };
-
-        let record_payload =
-            build_users_me_usage_record_payload(&item, false, &BTreeMap::new(), false);
-
-        assert_eq!(record_payload["client_family"], "openai_js_sdk");
+    fn user_usage_payloads_recognize_legacy_client_products() {
+        for (agent, expected) in [
+            ("OpenAI/JS 6.34.0", "openai_js_sdk"),
+            ("OpenAI/JS 6.0 Factory-CLI/1.4", "droid"),
+            ("Mozilla/5.0 (Cursor)", "unknown"),
+        ] {
+            let item = StoredRequestUsageAudit {
+                request_metadata: Some(json!({"user_agent": agent})),
+                ..sample_usage("completed")
+            };
+            let record = build_users_me_usage_record_payload(&item, false, &BTreeMap::new(), false);
+            let active = build_users_me_usage_active_payload(&item);
+            assert_eq!(record["client_family"], expected, "{agent}");
+            assert_eq!(active["client_family"], expected, "{agent}");
+        }
     }
 
     #[test]

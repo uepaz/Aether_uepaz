@@ -468,6 +468,7 @@
           >
             {{ t('ui.client') }} <template #filter="{ close }">
               <TableFilterMenu
+                class="max-h-72 overflow-y-auto"
                 :model-value="filterClientFamily"
                 :options="clientFamilyFilterOptions"
                 @update:model-value="$emit('update:filterClientFamily', $event)"
@@ -893,7 +894,7 @@ import {
 import { useRowClick } from '@/composables/useRowClick'
 import { useDarkMode } from '@/composables/useDarkMode'
 import { API_FORMAT_ORDER, formatApiFormat } from '@/api/endpoints/types/api-format'
-import { formatClientFamily } from '@/features/usage/utils/clientFamily'
+import { formatClientFamily, knownClientFamilies } from '@/features/usage/utils/clientFamily'
 import { formatUsageWebSocketTransportTitle as getWebSocketTransportTitle } from '../utils/websocketTransport'
 import {
   getDisplayStatus,
@@ -1145,7 +1146,8 @@ const providerFilterOptions = computed<FilterOption[]>(() => [
 ])
 
 const clientFamilyFilterOptions = computed<FilterOption[]>(() => {
-  const families = new Set<string>(props.availableClientFamilies)
+  const families = new Set([...knownClientFamilies, ...props.availableClientFamilies])
+  if (props.filterClientFamily !== '__all__') families.add(props.filterClientFamily)
   props.records.forEach((record) => {
     const family = record.client_family?.trim()
     if (family) families.add(family)
