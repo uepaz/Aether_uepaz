@@ -11,12 +11,14 @@ export function isUserLocalOnlyRecordStatus(status: FilterStatusValue): boolean 
 export function shouldUseServerUserRecordFilters(input: {
   search: string
   apiFormat: string
+  clientFamily?: string
   status: FilterStatusValue
 }): boolean {
   if (isUserLocalOnlyRecordStatus(input.status)) return false
 
   return input.search.trim().length > 0
     || input.apiFormat !== '__all__'
+    || (input.clientFamily ?? '__all__') !== '__all__'
     || input.status !== '__all__'
 }
 

@@ -6441,15 +6441,18 @@ async fn gateway_handles_users_me_usage_locally_without_proxying_upstream() {
         "cache_read_price_per_1m": 0.3,
     }));
     let usage_repository = Arc::new(InMemoryUsageReadRepository::seed(vec![
-        sample_user_usage_audit(
-            "usage-users-me-completed-1",
-            "req-users-me-completed-1",
-            "user-auth-1",
-            "gpt-4.1",
-            "OpenAI",
-            "completed",
-            now - chrono::Duration::minutes(20),
-        ),
+        StoredRequestUsageAudit {
+            request_metadata: Some(json!({ "client_family": "droid" })),
+            ..sample_user_usage_audit(
+                "usage-users-me-completed-1",
+                "req-users-me-completed-1",
+                "user-auth-1",
+                "gpt-4.1",
+                "OpenAI",
+                "completed",
+                now - chrono::Duration::minutes(20),
+            )
+        },
         sample_user_usage_audit(
             "usage-users-me-failed-1",
             "req-users-me-failed-1",
@@ -6546,6 +6549,23 @@ async fn gateway_handles_users_me_usage_locally_without_proxying_upstream() {
     assert_eq!(payload["summary_by_model"][0]["total_input_context"], 120);
     assert!(payload.get("summary_by_provider").is_none());
     assert_eq!(payload["billing"]["id"], "wallet-auth-1");
+    for search in ["", "&search=renamed-key"] {
+        let response = reqwest::Client::new()
+            .get(format!(
+                "{gateway_url}/api/users/me/usage?limit=1&client_family=Droid{search}"
+            ))
+            .bearer_auth(&access_token)
+            .header("x-client-device-id", "device-users-me-usage-1")
+            .header("user-agent", "AetherTest/1.0")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let filtered: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(filtered["pagination"]["total"], 1, "{search}");
+        assert_eq!(filtered["records"][0]["id"], "usage-users-me-completed-1");
+        assert_eq!(filtered["records"][0]["client_family"], "droid");
+    }
     assert_eq!(*upstream_hits.lock().expect("mutex should lock"), 0);
 
     gateway_handle.abort();

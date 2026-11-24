@@ -101,6 +101,7 @@ fn parse_users_me_usage_offset(query: Option<&str>) -> Result<usize, String> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct UsersMeUsageRecordFilter {
     api_format: Option<String>,
+    client_family: Option<String>,
     statuses: Option<Vec<String>>,
     is_stream: Option<bool>,
     is_websocket: Option<bool>,
@@ -110,6 +111,9 @@ struct UsersMeUsageRecordFilter {
 fn parse_users_me_usage_record_filter(query: Option<&str>) -> UsersMeUsageRecordFilter {
     let mut filter = UsersMeUsageRecordFilter {
         api_format: query_param_value(query, "api_format")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+        client_family: query_param_value(query, "client_family")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()),
         ..UsersMeUsageRecordFilter::default()
@@ -1118,7 +1122,7 @@ pub(super) async fn handle_users_me_usage_get(
                 provider_name: None,
                 model: None,
                 api_format: record_filter.api_format.clone(),
-                client_family: None,
+                client_family: record_filter.client_family.clone(),
                 exclude_unknown_model_or_provider: false,
                 statuses: record_filter.statuses.clone(),
                 exclude_status_codes: Vec::new(),
@@ -1176,7 +1180,7 @@ pub(super) async fn handle_users_me_usage_get(
                     provider_name: None,
                     model: None,
                     api_format: record_filter.api_format.clone(),
-                    client_family: None,
+                    client_family: record_filter.client_family.clone(),
                     exclude_unknown_model_or_provider: false,
                     statuses: record_filter.statuses.clone(),
                     exclude_status_codes: Vec::new(),
@@ -1207,7 +1211,7 @@ pub(super) async fn handle_users_me_usage_get(
                     provider_name: None,
                     model: None,
                     api_format: record_filter.api_format.clone(),
-                    client_family: None,
+                    client_family: record_filter.client_family.clone(),
                     exclude_unknown_model_or_provider: false,
                     statuses: record_filter.statuses.clone(),
                     exclude_status_codes: Vec::new(),

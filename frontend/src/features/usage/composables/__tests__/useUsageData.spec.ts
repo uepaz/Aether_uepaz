@@ -150,22 +150,37 @@ describe('useUsageData', () => {
     expect(getAllUsageRecordsMock.mock.calls[0][0].preset).toBeUndefined()
   })
 
-  it('sends the WebSocket type filter to the user records endpoint before pagination', async () => {
+  it('sends client and WebSocket filters to the user records endpoint before pagination', async () => {
     const isAdminPage = ref(false)
     const { loadRecords } = useUsageData({ isAdminPage })
 
     await loadRecords(
       { page: 2, pageSize: 20 },
-      { api_format: 'codex:live', status: 'websocket' },
+      { api_format: 'codex:live', status: 'websocket', client_family: 'droid' },
       { preset: 'today', tz_offset_minutes: 0 },
     )
 
     expect(meGetUsageMock).toHaveBeenCalledWith(expect.objectContaining({
+      client_family: 'droid',
       api_format: 'codex:live',
       status: 'websocket',
       limit: 20,
       offset: 20,
     }))
+  })
+
+  it.each([true, false])('keeps the latest user records when toggling the client filter (filter first %s)', async (filterFirst) => {
+    const { loadRecords, loadStats, currentRecords, totalRecords } = useUsageData({ isAdminPage: ref(false) })
+    const slow = createDeferred<{ records: UsageRecord[] }>()
+    meGetUsageMock.mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce({ records: [buildUsageRecord({ id: 'latest' })], pagination: { total: 7 } })
+    const filtered = () => loadRecords({ page: 1, pageSize: 20 }, { client_family: 'droid' })
+    const oldRequest = filterFirst ? filtered() : loadStats()
+    await (filterFirst ? loadStats() : filtered())
+    slow.resolve({ records: [buildUsageRecord({ id: 'stale' })] })
+    await oldRequest
+    expect(currentRecords.value.map(record => record.id)).toEqual(['latest'])
+    expect(totalRecords.value).toBe(7)
   })
 
   it('keeps locally resolved failure fields when a stale active record refreshes', async () => {

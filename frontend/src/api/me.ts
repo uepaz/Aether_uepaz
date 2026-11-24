@@ -368,6 +368,7 @@ export const meApi = {
     tz_offset_minutes?: number
     search?: string  // 通用搜索：密钥名、模型名
     api_format?: string
+    client_family?: string
     status?: string
     limit?: number
     offset?: number

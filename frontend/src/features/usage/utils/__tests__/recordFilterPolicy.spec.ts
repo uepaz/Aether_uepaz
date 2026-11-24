@@ -22,6 +22,7 @@ describe('normal-user usage record filter policy', () => {
     { search: '', apiFormat: '__all__', status: 'websocket' as const },
     { search: '', apiFormat: 'codex:live', status: '__all__' as const },
     { search: 'production', apiFormat: '__all__', status: '__all__' as const },
+    { search: '', apiFormat: '__all__', status: '__all__' as const, clientFamily: 'droid' },
     { search: 'production', apiFormat: 'codex:live', status: 'websocket' as const },
   ])('uses server pagination for supported filter combination %#', (filters) => {
     expect(shouldUseServerUserRecordFilters(filters)).toBe(true)

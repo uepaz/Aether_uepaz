@@ -136,9 +136,11 @@ export function useUsageData(options: UseUsageDataOptions) {
     currentAdminRecordTotalState = { key: totalKey, exact: false }
   }
 
-  // 加载统计数据（不加载记录）
   async function loadStats(dateRange?: DateRangeParams, options: LoadStatsOptions = {}): Promise<boolean> {
     const requestId = ++loadStatsRequestId
+    // The user summary also loads unfiltered records and can race a filtered page request.
+    const recordsRequestId = isAdminPage.value ? null : ++loadRecordsRequestId
+    if (recordsRequestId !== null) isLoadingRecords.value = false
     isLoadingStats.value = true
     currentDateRange.value = dateRange
 
@@ -320,13 +322,15 @@ export function useUsageData(options: UseUsageDataOptions) {
       // 用户页面：记录直接从 userData 获取（数量较少）
       // 使用 mergeRecordStatus 保护已有的活跃状态，避免轮询更新被覆盖
       const nextRecords = (userData.records || []) as UsageRecord[]
-      currentRecords.value = mergeRecordStatus(currentRecords.value, nextRecords)
-      totalRecords.value = userData.pagination?.total ?? currentRecords.value.length
+      if (recordsRequestId === loadRecordsRequestId) {
+        currentRecords.value = mergeRecordStatus(currentRecords.value, nextRecords)
+        totalRecords.value = userData.pagination?.total ?? currentRecords.value.length
+      }
 
       // 从记录中提取筛选选项
       const models = new Set<string>()
       const providers = new Set<string>()
-      currentRecords.value.forEach(record => {
+      nextRecords.forEach(record => {
         if (record.model) models.add(record.model)
         if (isUsageProviderVisible(record.provider)) providers.add(record.provider)
       })
@@ -361,7 +365,8 @@ export function useUsageData(options: UseUsageDataOptions) {
       if (!isAdminPage.value) {
         stats.value = createDefaultStats()
         modelStats.value = []
-        // 用户页的 records 依赖 stats 一起加载；管理员页的 records 是独立分页，不应被统计失败清空。
+      }
+      if (recordsRequestId === loadRecordsRequestId) {
         currentRecords.value = []
         totalRecords.value = 0
       }
@@ -406,6 +411,9 @@ export function useUsageData(options: UseUsageDataOptions) {
       if (filters?.api_format) {
         params.api_format = filters.api_format
       }
+      if (filters?.client_family) {
+        params.client_family = filters.client_family
+      }
 
       if (isAdminPage.value) {
         // 管理员页面：使用管理员 API
@@ -423,9 +431,6 @@ export function useUsageData(options: UseUsageDataOptions) {
         }
         if (filters?.provider) {
           params.provider = filters.provider
-        }
-        if (filters?.client_family) {
-          params.client_family = filters.client_family
         }
         if (filters?.hideUnknownRecords) {
           params.hide_unknown = true

@@ -898,6 +898,7 @@ const userUsesServerRecordFilters = computed(() => !isAdminPage.value && (
   shouldUseServerUserRecordFilters({
     search: filterSearch.value,
     apiFormat: filterApiFormat.value,
+    clientFamily: filterClientFamily.value,
     status: filterStatus.value,
   })
 ))
@@ -1163,8 +1164,10 @@ async function handleFilterClientFamilyChange(value: string) {
   filterClientFamily.value = value
   currentPage.value = 1
 
-  if (isAdminPage.value) {
+  if (isAdminPage.value || userUsesServerRecordFilters.value) {
     await loadRecords({ page: 1, pageSize: pageSize.value }, getCurrentFilters(), timeRange.value)
+  } else {
+    await loadStats(timeRange.value)
   }
 }
 
