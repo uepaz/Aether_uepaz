@@ -115,7 +115,15 @@ impl ManagedPostgresServer {
                 .args(["-c", "full_page_writes=off"])
                 .args(["-c", "shared_buffers=8MB"])
                 .args(["-c", "max_connections=8"])
-                .args(["-c", "dynamic_shared_memory_type=mmap"])
+                .args(["-c", "lc_messages=C"])
+                .args([
+                    "-c",
+                    if cfg!(windows) {
+                        "dynamic_shared_memory_type=windows"
+                    } else {
+                        "dynamic_shared_memory_type=mmap"
+                    },
+                ])
                 .args(["-c", "autovacuum=off"])
                 .stdout(Stdio::from(stdout))
                 .stderr(Stdio::from(stderr))

@@ -10,16 +10,17 @@ const LEGACY_SYNC_ENABLED_ACTIVE_FLAGS_SQL: &str =
 
 #[test]
 fn legacy_enabled_backfill_preserves_canonical_active_flags() {
+    let sql = LEGACY_SYNC_ENABLED_ACTIVE_FLAGS_SQL.replace("\r\n", "\n");
     for table in ["providers", "provider_endpoints", "models"] {
         assert!(
-            LEGACY_SYNC_ENABLED_ACTIVE_FLAGS_SQL.contains(&format!(
+            sql.contains(&format!(
                 "UPDATE public.{table}\n        SET enabled = is_active"
             )),
             "legacy {table}.enabled should be initialized from canonical is_active"
         );
     }
     assert!(
-        !LEGACY_SYNC_ENABLED_ACTIVE_FLAGS_SQL.contains("is_active = enabled"),
+        !sql.contains("is_active = enabled"),
         "the corrected script must not enable canonically disabled records"
     );
 }
