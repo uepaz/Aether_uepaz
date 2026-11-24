@@ -11,6 +11,7 @@ use crate::handlers::shared::{
     deserialize_optional_json_patch, normalize_user_self_feature_settings_update,
 };
 
+use super::super::read_site_name;
 use super::{
     auth_email_is_verified, auth_password_policy_level, base_url_from_request,
     build_auth_error_response, build_auth_json_response, build_auth_refresh_cookie_clear_header,
@@ -54,13 +55,7 @@ pub(super) async fn handle_users_me_client_config_get(
         return response;
     }
 
-    let site_name = state
-        .read_system_config_json_value("site_name")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|value| value.as_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| "Aether".to_string());
+    let site_name = read_site_name(state).await;
 
     Json(json!({
         "base_url": base_url_from_request(headers, request_context, remote_addr),

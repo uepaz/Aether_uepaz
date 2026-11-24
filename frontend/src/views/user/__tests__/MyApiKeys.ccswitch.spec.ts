@@ -1,7 +1,11 @@
+import { Buffer } from 'node:buffer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, nextTick, type App } from 'vue'
+import { createApp, nextTick, ref, type App } from 'vue'
 
+import { buildCcSwitchProviderImportUrl } from '@/features/api-keys/utils/ccswitchImport'
 import MyApiKeys from '../MyApiKeys.vue'
+
+vi.mock('@/features/api-keys/utils/ccswitchImport', { spy: true })
 
 const toastMock = vi.hoisted(() => ({
   success: vi.fn(),
@@ -27,6 +31,10 @@ vi.mock('@/api/me', () => ({
 
 vi.mock('@/composables/useToast', () => ({
   useToast: () => toastMock,
+}))
+
+vi.mock('@/composables/useSiteInfo', () => ({
+  useSiteInfo: () => ({ siteName: ref('UpToken') }),
 }))
 
 vi.mock('@/components/common', async () => {
@@ -100,7 +108,7 @@ beforeEach(() => {
   meApiMock.getRoutingGroups.mockResolvedValue({ items: [], total: 0 })
   meApiMock.getClientConfig.mockResolvedValue({
     base_url: 'https://aether.example.com',
-    site_name: 'Aether Local',
+    site_name: ' UpToken ',
   })
   meApiMock.getAvailableModels.mockResolvedValue({
     models: [
@@ -142,13 +150,13 @@ describe('MyApiKeys CC Switch import', () => {
 
     expect(meApiMock.getFullApiKey).not.toHaveBeenCalled()
     expect(document.body.textContent).toContain('导入到 CC Switch')
-    expect(document.querySelector<HTMLInputElement>('[data-testid="ccswitch-provider-name"]')?.value).toBe('Aether Local')
+    expect(document.querySelector<HTMLInputElement>('[data-testid="ccswitch-provider-name"]')?.value).toBe('UpToken')
     expect(document.querySelector<HTMLElement>('[data-testid="ccswitch-model-select-haiku"]')?.textContent).toContain('claude-haiku-4')
     expect(document.querySelector<HTMLElement>('[data-testid="ccswitch-model-select-sonnet"]')?.textContent).toContain('claude-sonnet-4')
     expect(document.querySelector<HTMLElement>('[data-testid="ccswitch-model-select-opus"]')?.textContent).toContain('claude-opus-4')
   })
 
-  it('switches non-Claude targets to a single default model without changing the site provider name', async () => {
+  it('shows the site name for Codex and preserves a manually entered name across targets', async () => {
     meApiMock.getApiKeys.mockResolvedValue([apiKey()])
 
     await mountMyApiKeys()
@@ -157,11 +165,21 @@ describe('MyApiKeys CC Switch import', () => {
     document.querySelector<HTMLButtonElement>('[data-testid="ccswitch-target-codex"]')?.click()
     await flushPromises()
 
-    expect(document.querySelector<HTMLInputElement>('[data-testid="ccswitch-provider-name"]')?.value).toBe('Aether Local')
+    const providerNameInput = document.querySelector<HTMLInputElement>('[data-testid="ccswitch-provider-name"]')!
+    expect(providerNameInput.value).toBe('UpToken')
+    expect(document.body.textContent).toContain('从 UpToken 的可用模型中选择')
     expect(document.querySelector<HTMLElement>('[data-testid="ccswitch-model-select-default"]')?.textContent).toContain('gpt-5')
     expect(document.querySelector<HTMLElement>('[data-testid="ccswitch-model-select-haiku"]')).toBeNull()
     expect(document.querySelector<HTMLElement>('[data-testid="ccswitch-model-select-sonnet"]')).toBeNull()
     expect(document.querySelector<HTMLElement>('[data-testid="ccswitch-model-select-opus"]')).toBeNull()
+
+    providerNameInput.value = 'UpToken - 自定义'
+    providerNameInput.dispatchEvent(new Event('input', { bubbles: true }))
+    document.querySelector<HTMLButtonElement>('[data-testid="ccswitch-target-hermes"]')?.click()
+    await flushPromises()
+
+    expect(providerNameInput.value).toBe('UpToken - 自定义')
+    expect(document.body.textContent).toContain('从 UpToken 的可用模型中选择')
   })
 
   it('shows a specific message when an existing key cannot return full key material', async () => {
@@ -177,6 +195,30 @@ describe('MyApiKeys CC Switch import', () => {
     await flushPromises()
 
     expect(toastMock.error).toHaveBeenCalledWith('该密钥缺少完整密钥信息，请重新创建 API Key')
+  })
+
+  it.each(['手填的 Codex 名称', '   '])('exports the site name for both names with input "%s"', async entered => {
+    meApiMock.getApiKeys.mockResolvedValue([apiKey()])
+    meApiMock.getFullApiKey.mockResolvedValue({ key: 'sk-import-fixture' })
+
+    await mountMyApiKeys()
+    document.querySelector<HTMLButtonElement>('[data-testid="ccswitch-open-user-key-1"]')!.click()
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="ccswitch-target-codex"]')!.click()
+    await flushPromises()
+
+    const providerName = document.querySelector<HTMLInputElement>('[data-testid="ccswitch-provider-name"]')!
+    providerName.value = entered
+    providerName.dispatchEvent(new Event('input', { bubbles: true }))
+    document.querySelector<HTMLButtonElement>('[data-testid="ccswitch-confirm"]')!.click()
+    await flushPromises()
+
+    const buildImportUrl = vi.mocked(buildCcSwitchProviderImportUrl)
+    expect(buildImportUrl).toHaveBeenCalledOnce()
+    const params = new URL(buildImportUrl.mock.results[0].value).searchParams
+    const { config } = JSON.parse(Buffer.from(params.get('config')!, 'base64url').toString('utf8'))
+    expect(params.get('name')).toBe('UpToken')
+    expect(config.split('\n').find((line: string) => line.startsWith('name = '))).toBe('name = "UpToken"')
   })
 
   it('does not fall back to an unlisted model when no available models are returned', async () => {
@@ -244,6 +286,16 @@ describe('MyApiKeys CC Switch import', () => {
     expect(meApiMock.toggleApiKey).toHaveBeenCalledWith('user-key-1', false)
     expect(toastMock.success).toHaveBeenCalledWith('密钥已禁用')
   })
+})
+
+it('uses the public site name in the one-click installer dialog', async () => {
+  meApiMock.getApiKeys.mockResolvedValue([apiKey()])
+
+  await mountMyApiKeys()
+  document.querySelector<HTMLButtonElement>('[title="一键安装并配置 CLI"]')?.click()
+  await flushPromises()
+
+  expect(document.body.textContent).toContain('UpToken 会生成有效期为 15 分钟的一次性安装码')
 })
 
 describe('MyApiKeys routing groups', () => {

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::{
     build_auth_error_response, decrypt_catalog_secret_with_fallbacks,
     decrypt_or_migrate_auth_api_key_secret, encrypt_catalog_secret_with_fallbacks,
-    mark_sensitive_response_no_store, resolve_authenticated_local_user, AppState,
+    mark_sensitive_response_no_store, read_site_name, resolve_authenticated_local_user, AppState,
     GatewayPublicRequestContext,
 };
 
@@ -407,7 +407,19 @@ fn shell_single_quote(value: &str) -> String {
 }
 
 fn powershell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    // PowerShell also treats smart single quotes as string delimiters.
+    let escaped = value
+        .replace('\'', "''")
+        .replace('\u{2018}', "\u{2018}\u{2018}")
+        .replace('\u{2019}', "\u{2019}\u{2019}")
+        .replace('\u{201A}', "\u{201A}\u{201A}")
+        .replace('\u{201B}', "\u{201B}\u{201B}");
+    format!("'{escaped}'")
+}
+
+fn quote_codex_provider_name(site_name: &str) -> String {
+    // JSON string escapes are also valid in TOML, which additionally disallows raw DEL.
+    json!(site_name).to_string().replace('\u{007f}', "\\u007F")
 }
 
 fn build_tunnel_unix_script(session: &StoredTunnelInstallSession) -> String {
@@ -490,7 +502,7 @@ fn cli_binary(target_cli: InstallTargetCli) -> &'static str {
     }
 }
 
-fn build_unix_script(session: &StoredInstallSession, api_key: &str) -> String {
+fn build_unix_script(session: &StoredInstallSession, api_key: &str, site_name: &str) -> String {
     let target_cli = match session.target_cli {
         InstallTargetCli::ClaudeCode => "claude_code",
         InstallTargetCli::CodexCli => "codex_cli",
@@ -510,12 +522,14 @@ TARGET_CLI={target_cli}
 TARGET_SYSTEM={target_system}
 AETHER_BASE_URL={base_url}
 AETHER_API_KEY={api_key}
+AETHER_SITE_NAME={site_name}
+CODEX_PROVIDER_NAME={codex_provider_name}
 CLI_LABEL={label}
 CLI_BIN={binary}
 NPM_PACKAGE={npm_package}
 
-say() {{ printf '%s\n' "[Aether] $1"; }}
-fail() {{ printf '%s\n' "[Aether] $1" >&2; exit 1; }}
+say() {{ printf '[%s] %s\n' "$AETHER_SITE_NAME" "$1"; }}
+fail() {{ say "$1" >&2; exit 1; }}
 
 os="$(uname -s 2>/dev/null || printf unknown)"
 case "$os" in
@@ -529,7 +543,7 @@ if [ "$TARGET_SYSTEM" = "windows" ]; then
   fail "该 install code 绑定 Windows，请复制 PowerShell 命令执行。"
 fi
 if [ "$TARGET_SYSTEM" != "auto" ] && [ "$TARGET_SYSTEM" != "$actual_system" ]; then
-  fail "所选系统 $TARGET_SYSTEM 与当前系统 $actual_system 不一致，请回到 Aether 重新选择目标系统。"
+  fail "所选系统 $TARGET_SYSTEM 与当前系统 $actual_system 不一致，请回到 $AETHER_SITE_NAME 重新选择目标系统。"
 fi
 
 say "准备安装/复用 $CLI_LABEL"
@@ -563,13 +577,14 @@ PY
     ;;
   codex_cli)
     mkdir -p "$HOME/.codex"
-    python3 - "$HOME/.codex/config.toml" "$AETHER_BASE_URL" "$AETHER_API_KEY" <<'PY'
+    python3 - "$HOME/.codex/config.toml" "$AETHER_BASE_URL" "$AETHER_API_KEY" "$AETHER_SITE_NAME" "$CODEX_PROVIDER_NAME" <<'PY'
 import pathlib, re, sys
 
 path = pathlib.Path(sys.argv[1])
 base_url = sys.argv[2].rstrip('/') + '/v1'
 api_key = sys.argv[3]
-text = path.read_text() if path.exists() else ''
+site_name, provider_name = sys.argv[4:6]
+text = path.read_text(encoding='utf-8') if path.exists() else ''
 lines = text.splitlines()
 
 def quote_toml(value: str) -> str:
@@ -585,6 +600,8 @@ for line in lines:
         seen_section = True
         in_aether = stripped == '[model_providers.aether]'
         if in_aether:
+            if result and result[-1].startswith('# Managed by '):
+                result.pop()
             continue
     if in_aether:
         continue
@@ -606,15 +623,15 @@ while result and result[-1].strip() == '':
 if result:
     result.append('')
 result.extend([
-    '# Managed by Aether',
+    '# Managed by ' + site_name,
     '[model_providers.aether]',
-    'name = "Aether"',
+    'name = ' + provider_name,
     f'base_url = {{quote_toml(base_url)}}',
     'wire_api = "responses"',
     'requires_openai_auth = false',
     f'experimental_bearer_token = {{quote_toml(api_key)}}',
 ])
-path.write_text('\n'.join(result) + '\n')
+path.write_text('\n'.join(result) + '\n', encoding='utf-8')
 PY
     chmod 600 "$HOME/.codex/config.toml" 2>/dev/null || true
     ;;
@@ -637,19 +654,25 @@ PY
     ;;
 esac
 
-say "$CLI_LABEL 已配置到 Aether。执行 $CLI_BIN --version 验证安装。"
+say "$CLI_LABEL 已配置到 ${{AETHER_SITE_NAME}}。执行 $CLI_BIN --version 验证安装。"
 "###,
         target_cli = target_cli,
         target_system = target_system,
         base_url = shell_single_quote(&session.base_url),
         api_key = shell_single_quote(api_key),
+        site_name = shell_single_quote(&site_name.replace(char::is_control, " ")),
+        codex_provider_name = shell_single_quote(&quote_codex_provider_name(site_name)),
         label = shell_single_quote(cli_label(session.target_cli)),
         binary = shell_single_quote(cli_binary(session.target_cli)),
         npm_package = shell_single_quote(npm_package(session.target_cli)),
     )
 }
 
-fn build_powershell_script(session: &StoredInstallSession, api_key: &str) -> String {
+fn build_powershell_script(
+    session: &StoredInstallSession,
+    api_key: &str,
+    site_name: &str,
+) -> String {
     let target_cli = match session.target_cli {
         InstallTargetCli::ClaudeCode => "claude_code",
         InstallTargetCli::CodexCli => "codex_cli",
@@ -661,12 +684,14 @@ $TargetCli = {target_cli}
 $TargetSystem = {target_system}
 $AetherBaseUrl = {base_url}
 $AetherApiKey = {api_key}
+$SiteName = {site_name}
+$CodexProviderName = {codex_provider_name}
 $CliLabel = {label}
 $CliBin = {binary}
 $NpmPackage = {npm_package}
 
-function Say($Message) {{ Write-Host "[Aether] $Message" }}
-function Fail($Message) {{ Write-Error "[Aether] $Message"; exit 1 }}
+function Say($Message) {{ Write-Host "[$SiteName] $Message" }}
+function Fail($Message) {{ Write-Error "[$SiteName] $Message"; exit 1 }}
 
 if ($TargetSystem -ne 'auto' -and $TargetSystem -ne 'windows') {{ Fail "该 install code 绑定 $TargetSystem，请复制 macOS/Linux 命令执行。" }}
 
@@ -704,7 +729,12 @@ if ($TargetCli -eq 'claude_code') {{
     if ($Stripped -match '^\[.*\]$') {{
       $SeenSection = $true
       $InAether = $Stripped -eq '[model_providers.aether]'
-      if ($InAether) {{ continue }}
+      if ($InAether) {{
+        if ($Result.Count -gt 0 -and $Result[$Result.Count - 1].StartsWith('# Managed by ')) {{
+          $Result.RemoveAt($Result.Count - 1)
+        }}
+        continue
+      }}
     }}
     if ($InAether) {{ continue }}
     if (-not $SeenSection -and $Stripped -match '^model_provider\s*=') {{
@@ -729,9 +759,9 @@ if ($TargetCli -eq 'claude_code') {{
   if ($Result.Count -gt 0) {{ $Result.Add('') }}
   $EscapedBaseUrl = ($AetherBaseUrl.TrimEnd('/') + '/v1').Replace('\', '\\').Replace('"', '\"')
   $EscapedApiKey = $AetherApiKey.Replace('\', '\\').Replace('"', '\"')
-  $Result.Add('# Managed by Aether')
+  $Result.Add("# Managed by $SiteName")
   $Result.Add('[model_providers.aether]')
-  $Result.Add('name = "Aether"')
+  $Result.Add("name = $CodexProviderName")
   $Result.Add("base_url = `"$EscapedBaseUrl`"")
   $Result.Add('wire_api = "responses"')
   $Result.Add('requires_openai_auth = false')
@@ -746,7 +776,7 @@ if ($TargetCli -eq 'claude_code') {{
   $Data | ConvertTo-Json -Depth 8 | Set-Content $Path -Encoding UTF8
 }}
 
-Say "$CliLabel 已配置到 Aether。执行 $CliBin --version 验证安装。"
+Say "$CliLabel 已配置到 ${{SiteName}}。执行 $CliBin --version 验证安装。"
 "###,
         target_cli = powershell_single_quote(target_cli),
         target_system = powershell_single_quote(match session.target_system {
@@ -757,6 +787,8 @@ Say "$CliLabel 已配置到 Aether。执行 $CliBin --version 验证安装。"
         }),
         base_url = powershell_single_quote(&session.base_url),
         api_key = powershell_single_quote(api_key),
+        site_name = powershell_single_quote(&site_name.replace(char::is_control, " ")),
+        codex_provider_name = powershell_single_quote(&quote_codex_provider_name(site_name)),
         label = powershell_single_quote(cli_label(session.target_cli)),
         binary = powershell_single_quote(cli_binary(session.target_cli)),
         npm_package = powershell_single_quote(npm_package(session.target_cli)),
@@ -1187,10 +1219,11 @@ pub(super) async fn maybe_build_local_install_response(
                 ))
             }
         };
+    let site_name = read_site_name(state).await;
     let body = if wants_powershell {
-        build_powershell_script(&session, &api_key)
+        build_powershell_script(&session, &api_key, &site_name)
     } else {
-        build_unix_script(&session, &api_key)
+        build_unix_script(&session, &api_key, &site_name)
     };
     let content_type = if wants_powershell {
         "text/plain; charset=utf-8"
@@ -1668,9 +1701,17 @@ mod tests {
 
     #[test]
     fn codex_unix_script_preserves_config_and_uses_responses_bearer_token() {
-        let script = build_unix_script(&test_session(InstallTargetCli::CodexCli), "sk-test");
+        let script = build_unix_script(
+            &test_session(InstallTargetCli::CodexCli),
+            "sk-test",
+            "UpToken \"团队\"",
+        );
 
-        assert!(script.contains("path.read_text() if path.exists() else ''"));
+        let provider_name = r#"CODEX_PROVIDER_NAME='"UpToken \"团队\""'"#;
+        assert!(script.contains("AETHER_SITE_NAME='UpToken \"团队\"'"));
+        assert!(script.contains(provider_name));
+        assert!(script.contains("'name = ' + provider_name"));
+        assert!(script.contains("path.read_text(encoding='utf-8') if path.exists() else ''"));
         assert!(script.contains("stripped == '[model_providers.aether]'"));
         assert!(script.contains("model_provider = \"aether\""));
         assert!(script.contains("wire_api = \"responses\""));
@@ -1683,8 +1724,16 @@ mod tests {
 
     #[test]
     fn codex_powershell_script_preserves_config_and_uses_responses_bearer_token() {
-        let script = build_powershell_script(&test_session(InstallTargetCli::CodexCli), "sk-test");
+        let script = build_powershell_script(
+            &test_session(InstallTargetCli::CodexCli),
+            "sk-test",
+            "UpToken O'Reilly’s",
+        );
 
+        let provider_name = r#"$CodexProviderName = '"UpToken O''Reilly’’s"'"#;
+        assert!(script.contains("$SiteName = 'UpToken O''Reilly’’s'"));
+        assert!(script.contains(provider_name));
+        assert!(script.contains(r#"$Result.Add("name = $CodexProviderName")"#));
         assert!(script.contains("Get-Content $Path -Raw"));
         assert!(script.contains("$Stripped -eq '[model_providers.aether]'"));
         assert!(script.contains("model_provider = \"aether\""));

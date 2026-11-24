@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -6,13 +7,13 @@ import {
   type CcSwitchTargetApp,
 } from '@/features/api-keys/utils/ccswitchImport'
 
-function decodeBase64UrlJson(value: string): unknown {
+function decodeBase64Url(value: string): string {
   const padded = `${value}${'='.repeat((4 - (value.length % 4)) % 4)}`
     .replace(/-/g, '+')
     .replace(/_/g, '/')
   const binary = atob(padded)
   const bytes = Uint8Array.from(binary, char => char.charCodeAt(0))
-  return JSON.parse(new TextDecoder().decode(bytes))
+  return new TextDecoder().decode(bytes)
 }
 
 function parseImportUrl(url: string) {
@@ -23,7 +24,15 @@ function parseImportUrl(url: string) {
   return {
     parsed,
     params,
-    config: decodeBase64UrlJson(config) as Record<string, unknown>,
+    config: JSON.parse(decodeBase64Url(config)) as Record<string, unknown>,
+  }
+}
+
+function parseUsageScript(params: URLSearchParams) {
+  const usageScript = params.get('usageScript')
+  if (!usageScript) throw new Error('missing usage script')
+  return runInNewContext(decodeBase64Url(usageScript)) as {
+    extractor: (response: { plan_name?: string }) => { planName: string }
   }
 }
 
@@ -31,7 +40,7 @@ const baseInput = {
   baseUrl: 'https://aether.example.com',
   apiKey: 'sk-user-live-1',
   apiKeyName: 'primary',
-  siteName: 'Aether Local',
+  siteName: 'UpToken',
   modelId: 'gpt-5',
 }
 
@@ -58,7 +67,7 @@ describe('ccswitchImport', () => {
 
     expect(params.get('resource')).toBe('provider')
     expect(params.get('app')).toBe('claude')
-    expect(params.get('name')).toBe('Aether Local')
+    expect(params.get('name')).toBe('UpToken')
     expect(params.get('icon')).toBe('claude')
     expect(params.get('enabled')).toBe('true')
     expect(params.get('configFormat')).toBe('json')
@@ -77,14 +86,12 @@ describe('ccswitchImport', () => {
     expect(usageScript).not.toContain('(')
     expect(usageScript).not.toContain('+')
     expect(usageScript).not.toContain('/')
-    const paddedUsageScript = `${usageScript}${'='.repeat((4 - (usageScript.length % 4)) % 4)}`
-      .replace(/-/g, '+')
-      .replace(/_/g, '/')
-    const decodedUsageScript = new TextDecoder().decode(
-      Uint8Array.from(atob(paddedUsageScript), char => char.charCodeAt(0)),
-    )
+    const decodedUsageScript = decodeBase64Url(usageScript)
     expect(decodedUsageScript).toContain('/api/ccswitch/usage')
     expect(decodedUsageScript).toContain('Authorization')
+    const { extractor } = parseUsageScript(params)
+    expect(extractor({}).planName).toBe('UpToken')
+    expect(extractor({ plan_name: 'UpToken Unlimited' }).planName).toBe('UpToken Unlimited')
     expect(config).toEqual({
       env: {
         ANTHROPIC_AUTH_TOKEN: 'sk-user-live-1',
@@ -97,13 +104,15 @@ describe('ccswitchImport', () => {
     })
   })
 
-  it('builds a Codex import URL with auth and TOML config', () => {
+  it('uses the site name in the Codex import URL and TOML config', () => {
     const { params, config } = parseImportUrl(buildCcSwitchProviderImportUrl({
       ...baseInput,
       targetApp: 'codex',
+      providerName: '  ',
     }))
 
     expect(params.get('app')).toBe('codex')
+    expect(params.get('name')).toBe('UpToken')
     expect(params.get('icon')).toBe('openai')
     expect(params.get('endpoint')).toBe('https://aether.example.com/v1')
     expect(params.get('apiKey')).toBe('sk-user-live-1')
@@ -111,8 +120,31 @@ describe('ccswitchImport', () => {
     expect(config.auth).toEqual({ OPENAI_API_KEY: 'sk-user-live-1' })
     expect(config.config).toContain('model_provider = "aether"')
     expect(config.config).toContain('model = "gpt-5"')
-    expect(config.config).toContain('base_url = "https://aether.example.com/v1"')
+    expect(config.config).toContain([
+      '[model_providers.aether]',
+      'name = "UpToken"',
+      'base_url = "https://aether.example.com/v1"',
+      'model_catalog_url = "https://aether.example.com/codex/models"',
+    ].join('\n'))
     expect(config.config).toContain('wire_api = "responses"')
+  })
+
+  it('uses the site name in the import, Codex config and usage fallback when a custom name is entered', () => {
+    const siteName = 'UpToken "团队" \\ 本地\nCodex {{baseUrl}}'
+    const { params, config } = parseImportUrl(buildCcSwitchProviderImportUrl({
+      ...baseInput,
+      targetApp: 'codex',
+      siteName,
+      providerName: '手填的名称',
+    }))
+
+    expect(params.get('name')).toBe(siteName)
+    expect(config.config).toContain('name = "UpToken \\"团队\\" \\\\ 本地\\nCodex {{baseUrl}}"')
+    const usageScript = decodeBase64Url(params.get('usageScript') || '')
+    expect(usageScript.match(/\{\{baseUrl\}\}/g)).toHaveLength(1)
+    const { extractor } = parseUsageScript(params)
+    expect(extractor({}).planName).toBe(siteName)
+    expect(extractor({ plan_name: 'UpToken Unlimited' }).planName).toBe('UpToken Unlimited')
   })
 
   it.each([
@@ -138,7 +170,7 @@ describe('ccswitchImport', () => {
       models: [{ id: 'gpt-5', name: 'gpt-5' }],
     }],
     ['hermes', {
-      name: 'Aether Local',
+      name: 'UpToken',
       base_url: 'https://aether.example.com/v1',
       api_key: 'sk-user-live-1',
       api_mode: 'chat_completions',
@@ -148,9 +180,11 @@ describe('ccswitchImport', () => {
     const { params, config } = parseImportUrl(buildCcSwitchProviderImportUrl({
       ...baseInput,
       targetApp,
+      providerName: '手填的名称',
     }))
 
     expect(params.get('app')).toBe(targetApp)
+    expect(params.get('name')).toBe('UpToken')
     expect(params.get('endpoint')).toBe(
       targetApp === 'gemini'
         ? 'https://aether.example.com'

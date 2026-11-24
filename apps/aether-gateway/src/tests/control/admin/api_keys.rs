@@ -462,6 +462,7 @@ async fn gateway_handles_admin_api_key_install_session_locally_with_trusted_admi
                 GatewayDataState::with_auth_api_key_repository_for_tests(Arc::clone(
                     &auth_repository,
                 ))
+                .with_system_config_values_for_tests([("site_name".to_string(), json!("UpToken"))])
                 .with_encryption_key_for_tests(DEVELOPMENT_ENCRYPTION_KEY),
             ),
     );
@@ -542,11 +543,13 @@ async fn gateway_handles_admin_api_key_install_session_locally_with_trusted_admi
             .and_then(|value| value.to_str().ok()),
         Some("no-store")
     );
-    assert!(script_response
+    let script = script_response
         .text()
         .await
-        .expect("install script should be readable")
-        .contains("sk-key-1-plaintext"));
+        .expect("install script should be readable");
+    assert!(script.contains("sk-key-1-plaintext"));
+    assert!(script.contains("AETHER_SITE_NAME='UpToken'"));
+    assert!(script.contains(r#"CODEX_PROVIDER_NAME='"UpToken"'"#));
 
     let replay = reqwest::Client::new()
         .get(format!("{gateway_url}/install/{install_code}"))

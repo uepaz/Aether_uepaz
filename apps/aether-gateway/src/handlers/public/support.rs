@@ -109,6 +109,15 @@ use self::support_wallet::{
     wallet_payment_instructions_from_checkout, wallet_payment_instructions_from_stored,
 };
 
+async fn read_site_name(state: &AppState) -> String {
+    let value = state
+        .read_system_config_json_value("site_name")
+        .await
+        .ok()
+        .flatten();
+    system_config_string(value.as_ref()).unwrap_or_else(|| "Aether".to_string())
+}
+
 pub(crate) fn build_unhandled_public_support_response(
     request_context: &GatewayPublicRequestContext,
 ) -> Response<Body> {
@@ -350,13 +359,7 @@ async fn build_local_public_support_response(
         if decision.route_kind.as_deref() == Some("site_info")
             && request_context.request_path == "/api/public/site-info"
         {
-            let site_name = state
-                .read_system_config_json_value("site_name")
-                .await
-                .ok()
-                .flatten()
-                .and_then(|value| value.as_str().map(ToOwned::to_owned))
-                .unwrap_or_else(|| "Aether".to_string());
+            let site_name = read_site_name(state).await;
             let site_subtitle = state
                 .read_system_config_json_value("site_subtitle")
                 .await

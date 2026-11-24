@@ -12,7 +12,8 @@ use crate::handlers::shared::round_to;
 use super::{
     build_auth_error_response, build_wallet_balance_payload_for_auth_scope,
     build_wallet_live_today_usage_payload_for_api_key,
-    build_wallet_live_today_usage_payload_for_user, AppState, GatewayPublicRequestContext,
+    build_wallet_live_today_usage_payload_for_user, read_site_name, AppState,
+    GatewayPublicRequestContext,
 };
 
 fn ccswitch_usage_auth_error_response(
@@ -155,11 +156,17 @@ pub(super) async fn maybe_build_local_ccswitch_response(
     if extra.is_empty() && unlimited {
         extra = "无限额度".to_string();
     }
+    let site_name = read_site_name(state).await;
+    let plan_name = if unlimited {
+        format!("{site_name} Unlimited")
+    } else {
+        site_name
+    };
 
     Some(
         Json(json!({
             "is_valid": true,
-            "plan_name": if unlimited { "Aether Unlimited" } else { "Aether" },
+            "plan_name": plan_name,
             "remaining": remaining.map(|value| round_to(value.max(0.0), 6)),
             "used": round_to(used_today.max(0.0), 6),
             "unit": wallet_payload

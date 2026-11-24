@@ -5365,7 +5365,8 @@ async fn gateway_handles_ccswitch_usage_with_api_key_without_proxying_upstream()
                 )])),
                 Arc::clone(&usage_repository),
             )
-            .with_auth_api_key_reader(auth_repository);
+            .with_auth_api_key_reader(auth_repository)
+            .with_system_config_values_for_tests([("site_name".to_string(), json!(" UpToken "))]);
             AppState::new()
                 .expect("gateway should build")
                 .with_data_state_for_tests(data_state)
@@ -5382,7 +5383,7 @@ async fn gateway_handles_ccswitch_usage_with_api_key_without_proxying_upstream()
     assert_eq!(response.status(), StatusCode::OK);
     let payload: serde_json::Value = response.json().await.expect("json body should parse");
     assert_eq!(payload["is_valid"], true);
-    assert_eq!(payload["plan_name"], "Aether");
+    assert_eq!(payload["plan_name"], "UpToken");
     assert_eq!(payload["remaining"], 15.5);
     assert_eq!(payload["used"], 1.25);
     assert_eq!(payload["unit"], "USD");
@@ -5465,6 +5466,7 @@ async fn gateway_handles_ccswitch_usage_for_standalone_key_without_owner_usage()
     assert_eq!(response.status(), StatusCode::OK);
     let payload: serde_json::Value = response.json().await.expect("json body should parse");
     assert_eq!(payload["is_valid"], true);
+    assert_eq!(payload["plan_name"], "Aether");
     assert_eq!(payload["remaining"], 2.5);
     assert_eq!(payload["used"], 0.5);
     assert_eq!(payload["wallet"]["wallet"]["id"], "wallet-standalone-1");

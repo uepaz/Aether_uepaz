@@ -23,8 +23,11 @@
     </template>
 
     <div class="space-y-5">
-      <div class="rounded-lg border border-border/60 bg-muted/30 p-3 text-xs text-muted-foreground">
-        {{ t('ui.selectTheCliAndOperatingSystemAetherGeneratesASingle') }}
+      <div
+        v-if="siteName"
+        class="rounded-lg border border-border/60 bg-muted/30 p-3 text-xs text-muted-foreground"
+      >
+        {{ t('ui.selectCliAndSystemForInstallCode', { siteName }) }}
       </div>
 
       <div class="space-y-2">
@@ -125,6 +128,7 @@ import { CheckCircle, Copy, Terminal } from 'lucide-vue-next'
 import { Button, Dialog, Label } from '@/components/ui'
 import type { ApiKeyInstallSession, InstallSessionTargetSystem, InstallTargetCli } from '@/api/me'
 import { useClipboard } from '@/composables/useClipboard'
+import { useSiteInfo } from '@/composables/useSiteInfo'
 import { useToast } from '@/composables/useToast'
 import { parseApiError } from '@/utils/errorParser'
 import { log } from '@/utils/logger'
@@ -153,6 +157,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const { siteName } = useSiteInfo()
 
 const { success, error: showError } = useToast()
 const { copyToClipboard } = useClipboard()
