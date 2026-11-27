@@ -551,7 +551,15 @@ async fn sync_grok_quota_from_report_context(
 
 async fn apply_local_sync_report_effect(state: &AppState, payload: &GatewaySyncReportRequest) {
     apply_local_gemini_file_mapping_report_effect(state, payload).await;
-    if claude_code_quota_headers_reportable(payload.status_code) {
+    // Quota headers describe the provider response, including when its client projection failed.
+    let upstream_status = payload
+        .report_context
+        .as_ref()
+        .and_then(|ctx| ctx.pointer("/upstream_response/status_code"))
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .unwrap_or(payload.status_code);
+    if claude_code_quota_headers_reportable(upstream_status) {
         if let Err(err) = sync_claude_code_quota_from_response_headers(
             state,
             payload.report_context.as_ref(),
@@ -569,7 +577,7 @@ async fn apply_local_sync_report_effect(state: &AppState, payload: &GatewaySyncR
             );
         }
     }
-    if (200..300).contains(&payload.status_code) {
+    if (200..300).contains(&upstream_status) {
         if let Err(err) = sync_codex_quota_from_response_headers(
             state,
             payload.report_context.as_ref(),
@@ -590,7 +598,7 @@ async fn apply_local_sync_report_effect(state: &AppState, payload: &GatewaySyncR
     if let Err(err) = sync_grok_quota_from_report_context(
         state,
         payload.report_context.as_ref(),
-        payload.status_code,
+        upstream_status,
         payload.body_json.as_ref(),
     )
     .await
@@ -1355,6 +1363,28 @@ mod tests {
             .pop()
             .expect("key should exist");
         assert!(stored.upstream_metadata.is_none());
+    }
+
+    #[tokio::test]
+    async fn conversion_failure_sync_report_keeps_successful_upstream_quota_headers() {
+        let key_id = "codex-conversion-failure";
+        let state = codex_test_state(key_id);
+        let payload = GatewaySyncReportRequest {
+            trace_id: "trace-conversion-failure".into(),
+            report_kind: "gemini_chat_sync_error".into(),
+            report_context: Some(json!({"key_id":key_id, "upstream_response":{"status_code":200}})),
+            status_code: 502,
+            headers: codex_headers(85.0, 2_000_000_000),
+            body_json: None,
+            client_body_json: None,
+            body_base64: None,
+            telemetry: None,
+        };
+        apply_local_report_effect(&state, LocalReportEffect::Sync { payload: &payload }).await;
+        assert_eq!(
+            stored_codex_metadata(&state, key_id).await["primary_used_percent"],
+            json!(85.0)
+        );
     }
 
     #[tokio::test]

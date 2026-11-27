@@ -1091,6 +1091,7 @@ fn make_first_byte_event_lightweight(mut event: UsageEvent) -> UsageEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum LifecycleSubmissionPriority {
     Pending,
+    Timing,
     Streaming,
     FirstByte,
     Terminal,
@@ -1209,6 +1210,7 @@ impl LifecycleSubmissionItem for LifecycleSubmissionBarrierItem {
 }
 
 enum LifecycleSubmissionPayload {
+    Timing(serde_json::Value),
     Pending {
         seed: LifecycleUsageSeed,
         observed_at_unix_secs: u64,
@@ -1636,6 +1638,7 @@ where
     fn priority(&self) -> LifecycleSubmissionPriority {
         match &self.payload {
             LifecycleSubmissionPayload::Pending { .. } => LifecycleSubmissionPriority::Pending,
+            LifecycleSubmissionPayload::Timing(_) => LifecycleSubmissionPriority::Timing,
             LifecycleSubmissionPayload::Streaming { telemetry, .. }
                 if telemetry.as_ref().and_then(|value| value.ttfb_ms).is_some() =>
             {
@@ -1658,6 +1661,19 @@ where
             payload,
         } = *self;
         let (phase, result) = match payload {
+            LifecycleSubmissionPayload::Timing(timing) => {
+                let ordered = Arc::clone(&runtime.ordered_lifecycle);
+                ordered.dispatch(
+                    Box::new(OrderedLifecycleItemImpl {
+                        runtime,
+                        data,
+                        request_id,
+                        payload: OrderedLifecyclePayload::Timing(timing),
+                    }),
+                    admission,
+                );
+                return;
+            }
             LifecycleSubmissionPayload::Pending {
                 seed,
                 observed_at_unix_secs,
@@ -1780,6 +1796,7 @@ struct LifecycleSubmissionShard {
 #[derive(Default)]
 struct LifecycleSubmissionSlot {
     pending: Option<LifecycleSubmissionEnvelope>,
+    timing: Option<LifecycleSubmissionEnvelope>,
     streaming: Option<(LifecycleSubmissionPriority, LifecycleSubmissionEnvelope)>,
     terminal: Vec<LifecycleSubmissionEnvelope>,
 }
@@ -1789,6 +1806,7 @@ impl LifecycleSubmissionSlot {
         let priority = envelope.item.priority();
         match priority {
             LifecycleSubmissionPriority::Pending => self.pending.replace(envelope).is_some(),
+            LifecycleSubmissionPriority::Timing => self.timing.replace(envelope).is_some(),
             LifecycleSubmissionPriority::Streaming | LifecycleSubmissionPriority::FirstByte => {
                 if self
                     .streaming
@@ -1808,6 +1826,9 @@ impl LifecycleSubmissionSlot {
 
     async fn execute(self) {
         if let Some(envelope) = self.pending {
+            envelope.item.execute(envelope.admission).await;
+        }
+        if let Some(envelope) = self.timing {
             envelope.item.execute(envelope.admission).await;
         }
         if let Some((_, envelope)) = self.streaming {
@@ -2036,6 +2057,7 @@ fn schedule_lifecycle_submission_fallback(
 }
 
 enum OrderedLifecyclePayload {
+    Timing(serde_json::Value),
     Pending {
         event: UsageEvent,
     },
@@ -2081,6 +2103,19 @@ where
             payload,
         } = *self;
         match payload {
+            OrderedLifecyclePayload::Timing(timing) => {
+                spawn_on_usage_background_runtime(async move {
+                    let _permit = match &runtime.worker_record_gate {
+                        Some(gate) => Some(gate.acquire().await),
+                        None => None,
+                    };
+                    if let Err(error) = data.update_active_stream_timing(&request_id, &timing).await
+                    {
+                        warn!(%request_id, %error, "failed to update live request stream timing");
+                    }
+                    ordered_completion.complete();
+                });
+            }
             OrderedLifecyclePayload::Pending { event } => {
                 if data.has_usage_writer() {
                     let pending_persistence = Arc::clone(&runtime.pending_persistence);
@@ -3233,7 +3268,8 @@ impl FirstBytePersistenceDispatcher {
     }
 
     fn spawn(config: &UsageRuntimeConfig, tasks: &UsageBackgroundTasks) -> Arc<Self> {
-        if !config.enabled || !config.queue_lifecycle_events {
+        // Ordered first-byte events write directly to the usage database in both queue modes.
+        if !config.enabled {
             return Self::disabled();
         }
         let capacity = config
@@ -4131,6 +4167,25 @@ impl UsageRuntime {
                     observed_at_unix_secs: now_unix_secs(),
                 },
             }));
+    }
+
+    pub fn record_stream_timing_progress<T>(
+        &self,
+        data: &T,
+        request_id: &str,
+        timing: serde_json::Value,
+    ) where
+        T: UsageRuntimeAccess + Clone + 'static,
+    {
+        if self.is_enabled() && data.has_usage_writer() {
+            self.lifecycle_submission
+                .dispatch(Box::new(LifecycleSubmissionItemImpl {
+                    runtime: self.clone(),
+                    data: data.clone(),
+                    request_id: request_id.to_owned(),
+                    payload: LifecycleSubmissionPayload::Timing(timing),
+                }));
+        }
     }
 
     pub async fn record_pending_direct<T>(&self, data: &T, seed: LifecycleUsageSeed)
@@ -8955,9 +9010,18 @@ mod tests {
 
     #[tokio::test]
     async fn lifecycle_submission_persists_pending_before_first_byte_streaming() {
+        assert_pending_then_first_byte_persisted(true).await;
+    }
+
+    #[tokio::test]
+    async fn first_byte_is_persisted_with_lifecycle_queue_disabled() {
+        assert_pending_then_first_byte_persisted(false).await;
+    }
+
+    async fn assert_pending_then_first_byte_persisted(queue_lifecycle_events: bool) {
         let config = UsageRuntimeConfig {
             enabled: true,
-            queue_lifecycle_events: true,
+            queue_lifecycle_events,
             worker_record_concurrency_limit: Some(1),
             stream_key: "usage:events:test:ordered-pending-streaming".to_string(),
             consumer_group: "usage_consumers_test_ordered_pending_streaming".to_string(),

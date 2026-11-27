@@ -191,6 +191,18 @@ fn protocol_events_of(event: &Value) -> Vec<&Value> {
     events
 }
 
+pub(super) fn contains_terminal_event(event: &Value) -> bool {
+    terminal_for_event(event).is_some()
+        || event
+            .get("chunks")
+            .and_then(Value::as_array)
+            .is_some_and(|chunks| {
+                chunks
+                    .iter()
+                    .any(|chunk| terminal_for_event(chunk).is_some())
+            })
+}
+
 fn event_type_of(event: &Value) -> Option<&str> {
     event.get("type").and_then(Value::as_str)
 }

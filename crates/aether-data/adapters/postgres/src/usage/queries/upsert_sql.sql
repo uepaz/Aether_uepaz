@@ -258,7 +258,21 @@ DO UPDATE SET
     WHEN EXCLUDED.client_response_body IS NOT NULL OR $60 THEN NULL
     ELSE COALESCE(EXCLUDED.client_response_body_compressed, "usage".client_response_body_compressed)
   END ELSE "usage".client_response_body_compressed END,
-  request_metadata = CASE WHEN "usage".billing_status = 'pending' AND $61 THEN COALESCE(EXCLUDED.request_metadata, "usage".request_metadata) ELSE "usage".request_metadata END,
+  request_metadata = CASE WHEN "usage".billing_status = 'pending' AND $61 THEN
+    CASE WHEN EXCLUDED.status IN ('pending', 'streaming')
+           AND json_typeof("usage".request_metadata->'stream_timing') = 'object'
+           AND EXCLUDED.request_metadata IS NOT NULL
+           AND (EXCLUDED.request_metadata->'stream_timing' IS NOT NULL
+                OR "usage".request_metadata #> '{stream_timing,confirmed_elapsed_ms}' IS NOT NULL)
+      THEN jsonb_set(EXCLUDED.request_metadata::jsonb, '{stream_timing}',
+          CASE WHEN EXCLUDED.request_metadata->'stream_timing' IS NOT NULL THEN
+            ("usage".request_metadata->'stream_timing')::jsonb || (EXCLUDED.request_metadata->'stream_timing')::jsonb
+          ELSE '{}'::jsonb END
+          || jsonb_strip_nulls(jsonb_build_object('confirmed_elapsed_ms', GREATEST(
+               ("usage".request_metadata #> '{stream_timing,confirmed_elapsed_ms}')::jsonb,
+               (EXCLUDED.request_metadata #> '{stream_timing,confirmed_elapsed_ms}')::jsonb))))::json
+      ELSE COALESCE(EXCLUDED.request_metadata, "usage".request_metadata) END
+    ELSE "usage".request_metadata END,
   finalized_at = CASE WHEN "usage".billing_status = 'pending' THEN COALESCE(EXCLUDED.finalized_at, "usage".finalized_at) ELSE "usage".finalized_at END,
   updated_at_unix_secs = CASE WHEN "usage".billing_status = 'pending' THEN
     GREATEST(

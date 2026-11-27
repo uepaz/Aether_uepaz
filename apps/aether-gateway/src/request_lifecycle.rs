@@ -65,7 +65,12 @@ where
     F: Future<Output = Result<Response<Body>, GatewayError>> + Send + 'static,
 {
     let cancel = Arc::new(AtomicBool::new(true));
-    let diagnostics = Arc::new(RequestDiagnostics::default());
+    let diagnostics = Arc::new(if producer.is_some() {
+        RequestDiagnostics::for_http()
+    } else {
+        RequestDiagnostics::default()
+    });
+    let request_diagnostics = Arc::clone(&diagnostics);
     let cancel_for_response = Arc::clone(&cancel);
     let producer_for_request = producer.clone();
     let activity = Arc::new(Mutex::new(None));
@@ -75,7 +80,21 @@ where
         CANCEL_ON_CLIENT_DISCONNECT.scope(
             Arc::clone(&cancel),
             scope_request_diagnostics_with(Some(Arc::clone(&diagnostics)), async move {
-                let response = future.await?;
+                let response = future
+                    .await
+                    .inspect_err(|_| diagnostics.finish_downstream(false))?;
+                let sse = response
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| {
+                        v.split(';')
+                            .next()
+                            .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("text/event-stream"))
+                    });
+                if response.body().is_end_stream() {
+                    diagnostics.finish_downstream(true);
+                }
                 let complete_on_disconnect = !cancel_for_response.load(Ordering::Acquire);
                 if !complete_on_disconnect
                     && producer.is_none()
@@ -89,6 +108,7 @@ where
                 Ok(response.map(|body| {
                     Body::new(CompleteOnDisconnectBody {
                         body: Some(body),
+                        terminal: sse.then(Default::default),
                         diagnostics,
                         complete_on_disconnect,
                         producer,
@@ -102,6 +122,7 @@ where
         future: Some(Box::pin(future)),
         cancel,
         producer: producer_for_request,
+        diagnostics: request_diagnostics,
     }
     .await
 }
@@ -111,6 +132,7 @@ where
     F: Future<Output = Result<Response<Body>, GatewayError>> + Send + 'static,
 {
     future: Option<Pin<Box<F>>>,
+    diagnostics: Arc<RequestDiagnostics>,
     cancel: Arc<AtomicBool>,
     producer: Option<Arc<UsageProducerGuard>>,
 }
@@ -140,6 +162,9 @@ where
     F: Future<Output = Result<Response<Body>, GatewayError>> + Send + 'static,
 {
     fn drop(&mut self) {
+        if self.future.is_some() {
+            self.diagnostics.finish_downstream(false);
+        }
         if self.cancel.load(Ordering::Acquire) {
             return;
         }
@@ -159,6 +184,7 @@ where
 
 struct CompleteOnDisconnectBody {
     body: Option<Body>,
+    terminal: Option<crate::execution_runtime::stream::ClientVisibleStreamCompletionTracker>,
     diagnostics: Arc<RequestDiagnostics>,
     complete_on_disconnect: bool,
     // Drop the body first so its terminal handoff registers before this guard ends.
@@ -177,7 +203,30 @@ impl HttpBody for CompleteOnDisconnectBody {
         let Some(body) = self.body.as_mut() else {
             return Poll::Ready(None);
         };
-        let result = Pin::new(body).poll_frame(context);
+        let result = Pin::new(&mut *body).poll_frame(context);
+        let end_stream = body.is_end_stream();
+        match &result {
+            Poll::Ready(Some(Ok(frame))) => {
+                let terminal = frame.data_ref().is_some_and(|chunk| {
+                    if self.terminal.is_some() {
+                        self.diagnostics
+                            .observe_delivered_sse(std::time::Instant::now(), chunk);
+                    }
+                    self.terminal
+                        .as_mut()
+                        .is_some_and(|tracker| tracker.observe_chunk(chunk))
+                });
+                if terminal || end_stream {
+                    self.diagnostics.finish_downstream(true);
+                }
+                if terminal {
+                    self.terminal = None;
+                }
+            }
+            Poll::Ready(None) => self.diagnostics.finish_downstream(true),
+            Poll::Ready(Some(Err(_))) => self.diagnostics.finish_downstream(false),
+            Poll::Pending => {}
+        }
         if matches!(result, Poll::Ready(None | Some(Err(_)))) {
             self.body.take();
             self.producer.take();
@@ -200,6 +249,7 @@ impl HttpBody for CompleteOnDisconnectBody {
 
 impl Drop for CompleteOnDisconnectBody {
     fn drop(&mut self) {
+        self.diagnostics.finish_downstream(false);
         if !self.complete_on_disconnect {
             return;
         }
@@ -240,6 +290,50 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
+
+    #[tokio::test]
+    async fn stream_timing_ends_on_terminal_body_delivery_and_ignores_disconnect_drain() {
+        use futures_util::FutureExt;
+        for connected in [true, false] {
+            let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
+            let (diag_tx, diag_rx) = oneshot::channel();
+            let resp = run_request_with_usage(Arc::new(UsageRuntime::disabled()), async move {
+                configure_client_disconnect(RoutingExecutionPolicy::default());
+                let d = crate::request_diagnostics::current_request_diagnostics().unwrap();
+                diag_tx.send(d).unwrap();
+                let stream = stream::unfold(rx, |mut rx| async {
+                    rx.recv().await.map(|item| (item, rx))
+                });
+                Ok(Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap())
+            })
+            .await
+            .unwrap();
+            let diagnostics = diag_rx.await.unwrap();
+            let mut body = resp.into_body();
+            tx.send(Ok(Bytes::from_static(b"data: last output\n\n")))
+                .await
+                .unwrap();
+            body.frame().await.unwrap().unwrap();
+            assert!(diagnostics.downstream_end().now_or_never().is_none());
+            tx.send(Ok(Bytes::from_static(b"data: [DO"))).await.unwrap();
+            body.frame().await.unwrap().unwrap();
+            assert!(diagnostics.downstream_end().now_or_never().is_none());
+            tx.send(Ok(Bytes::from_static(b"NE]\n\n"))).await.unwrap();
+            if connected {
+                body.frame().await.unwrap().unwrap();
+                let first = diagnostics.downstream_end().await.unwrap();
+                drop(body);
+                assert_eq!(diagnostics.downstream_end().await, Some(first));
+            } else {
+                drop(body);
+                drop(tx);
+                assert_eq!(diagnostics.downstream_end().await, None);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn disconnected_request_finishes_and_keeps_admission_and_diagnostics() {

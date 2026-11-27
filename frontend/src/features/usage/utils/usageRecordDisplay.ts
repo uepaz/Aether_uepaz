@@ -1,7 +1,7 @@
 import { formatTokens } from '@/utils/format'
 import { formatApiFormat } from '@/api/endpoints/types/api-format'
 import { getCacheCreationTokens, getCacheReadTokens, getEffectiveInputTokens } from '../token-normalization'
-import { formatOutputRateValue, getDisplayOutputRate, getGenerationTimeMs } from '../performance'
+import { formatMeasuredOutputRate, type UsagePerformanceTiming } from '../performance'
 import {
   formatUsageStreamLabel,
   isUsageUpstreamStream,
@@ -98,52 +98,42 @@ export function getRecordCacheTokensTitle(record: UsageRecord): string {
   ].join('\n')
 }
 
-export function formatRecordLatencyPair(record: UsageRecord): string {
-  const firstByte = formatRecordDurationSeconds(
-    record.end_to_end_first_byte_time_ms ?? record.first_byte_time_ms,
-  )
-  const total = formatRecordDurationSeconds(record.end_to_end_time_ms ?? record.response_time_ms)
-  return `${firstByte} / ${total}`
+type LatencyRecord = Pick<UsageRecord, 'stream_timing' | 'first_byte_time_ms' | 'end_to_end_first_byte_time_ms' | 'response_time_ms' | 'end_to_end_time_ms'> & Pick<UsagePerformanceTiming, 'status'>
+
+function isInProgress(status?: string | null) {
+  return status === 'pending' || status === 'streaming'
+}
+
+export function recordFirstOutputMs(record: LatencyRecord) {
+  const timing = record.stream_timing
+  if (!timing) return record.end_to_end_first_byte_time_ms ?? record.first_byte_time_ms
+  return timing.first_output_wait_ms
+}
+
+export function recordTotalMs(record: LatencyRecord) {
+  if (isInProgress(record.status)) {
+    return record.stream_timing?.total_ms ?? record.stream_timing?.confirmed_elapsed_ms
+  }
+  return record.stream_timing ? record.stream_timing.total_ms : record.end_to_end_time_ms ?? record.response_time_ms
+}
+
+export function recordUploadMs(record: UsagePerformanceTiming) {
+  const timing = record.stream_timing
+  if (timing?.upload_ms != null) return timing.upload_ms
+  if (timing?.upload_tracking && isInProgress(record.status)) return undefined
+  return timing?.client_upload_ms
+}
+
+export function formatRecordLatencyPair(record: LatencyRecord): string {
+  return [recordFirstOutputMs(record), recordTotalMs(record)].map(formatRecordDurationSeconds).join(' / ')
 }
 
 export function formatRecordDurationSeconds(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms)) return '-'
-  return `${(ms / 1000).toFixed(2)}s`
+  return ms == null || !Number.isFinite(ms) || ms < 0 ? '—' : `${(ms / 1000).toFixed(2)}s`
 }
 
-export function hasRecordDisplayLatency(record: UsageRecord): boolean {
-  return record.end_to_end_time_ms != null
-    || record.end_to_end_first_byte_time_ms != null
-    || record.response_time_ms != null
-    || record.first_byte_time_ms != null
-}
-
-export function getRecordDisplayOutputRate(record: UsageRecord): number | null {
-  return getDisplayOutputRate({
-    output_tokens: record.output_tokens,
-    response_time_ms: record.response_time_ms,
-    first_byte_time_ms: record.first_byte_time_ms,
-    is_stream: record.is_stream,
-    upstream_is_stream: record.upstream_is_stream,
-  })
-}
-
-export function getRecordPerformanceTitle(record: UsageRecord): string {
-  const outputRate = getRecordDisplayOutputRate(record)
-  return [
-    `端到端首字: ${formatRecordDurationSeconds(record.end_to_end_first_byte_time_ms ?? record.first_byte_time_ms)}`,
-    `端到端总耗时: ${formatRecordDurationSeconds(record.end_to_end_time_ms ?? record.response_time_ms)}`,
-    `成功候选首字: ${formatRecordDurationSeconds(record.first_byte_time_ms)}`,
-    `成功候选耗时: ${formatRecordDurationSeconds(record.response_time_ms)}`,
-    `生成耗时: ${formatRecordDurationSeconds(getGenerationTimeMs(record))}`,
-    `输出速度: ${formatOutputRateTokensPerSecond(outputRate)}`,
-  ].join('\n')
-}
-
-export function formatOutputRateTokensPerSecond(outputRate: number | null | undefined): string {
-  const value = formatOutputRateValue(outputRate)
-  if (value === '-') return value
-  return `${value} tokens/s`
+export function formatRecordUploadAndSpeed(record: UsagePerformanceTiming): string {
+  return `${formatRecordDurationSeconds(recordUploadMs(record))}/${formatMeasuredOutputRate(record)}`
 }
 
 export function formatUserAgent(value: string | null | undefined): string {

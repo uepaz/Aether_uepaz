@@ -19,6 +19,7 @@ import {
   mergeUsageRecordErrorMessage,
   mergeUsageRecordFirstByteTimeMs,
   mergeUsageRecordResponseTiming,
+  mergeUsageStreamTiming,
   parseUsageTimestampMs,
 } from '../utils/recordSync'
 
@@ -644,6 +645,7 @@ export function useUsageData(options: UseUsageDataOptions) {
         cache_read_input_tokens: mergeSparseRecordMetric(existing.cache_read_input_tokens, record.cache_read_input_tokens) ?? record.cache_read_input_tokens,
         cost: mergedCost,
         actual_cost: mergeSparseRecordMetric(existing.actual_cost, record.actual_cost) ?? record.actual_cost,
+        stream_timing: statusProgressed ? mergeUsageStreamTiming(existing.stream_timing, record.stream_timing) : existing.stream_timing,
         response_time_ms: responseTiming.response_time_ms,
         first_byte_time_ms: mergeUsageRecordFirstByteTimeMs(
           existing.first_byte_time_ms,

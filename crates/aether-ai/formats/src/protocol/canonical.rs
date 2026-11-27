@@ -2914,12 +2914,8 @@ pub(crate) fn openai_responses_content_to_blocks(
 }
 
 pub(crate) fn openai_responses_output_to_canonical(
-    output: Option<&Value>,
+    output_items: &[Value],
 ) -> Option<(Vec<CanonicalContentBlock>, BTreeMap<String, Value>)> {
-    let Some(output) = output else {
-        return Some((Vec::new(), BTreeMap::new()));
-    };
-    let output_items = output.as_array()?;
     let mut blocks = Vec::new();
     let mut message_item_provenance = Vec::new();
     for (index, item) in output_items.iter().enumerate() {

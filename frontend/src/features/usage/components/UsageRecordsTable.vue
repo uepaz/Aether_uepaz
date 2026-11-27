@@ -267,7 +267,7 @@
         >
         <col
           v-if="isColumnVisible('performance')"
-          class="w-[9%]"
+          class="w-[8.5rem] [&:lang(en)]:w-[10.5rem]"
         >
         <col
           v-if="isColumnVisible('client_family')"
@@ -313,7 +313,7 @@
         >
         <col
           v-if="isColumnVisible('performance')"
-          class="w-[10%]"
+          class="w-[8.5rem] [&:lang(en)]:w-[10.5rem]"
         >
         <col
           v-if="isColumnVisible('client_family')"
@@ -449,12 +449,15 @@
           </TableHead>
           <TableHead
             v-if="isColumnVisible('performance')"
-            class="h-12 font-semibold w-[9%] text-right"
+            class="h-12 px-1 font-semibold"
           >
-            <div class="flex flex-col items-end text-[11px] leading-3">
-              <span class="whitespace-nowrap">{{ t('ui.endToEnd') }}</span>
-              <span class="whitespace-nowrap">{{ t('ui.firstTokenTotalTime') }}</span>
-              <span class="text-muted-foreground font-normal">{{ t('ui.outputSpeed') }}</span>
+            <div class="grid gap-y-0.5 text-[11px] leading-3">
+              <UsageTimingPair :left="t('ui.firstToken')" :right="t('ui.totalTime')" />
+              <UsageTimingPair
+                class="font-normal text-muted-foreground"
+                :left="t('ui.upload')"
+                :right="t('ui.outputSpeed')"
+              />
             </div>
           </TableHead>
           <SortableTableHead
@@ -666,14 +669,14 @@
               variant="outline"
               class="whitespace-nowrap animate-pulse border-muted-foreground/30 text-muted-foreground"
             >
-              {{ t('ui.waiting') }}
+              {{ t('ui.waitingForOutput') }}
             </Badge>
             <Badge
               v-else-if="getDisplayStatus(record) === 'streaming'"
               variant="outline"
               class="whitespace-nowrap animate-pulse border-primary/50 text-primary"
             >
-              {{ t('ui.transferring') }}
+              {{ t('ui.outputInProgress') }}
             </Badge>
             <Badge
               v-else-if="record.status === 'cancelled'"
@@ -776,40 +779,9 @@
           </TableCell>
           <TableCell
             v-if="isColumnVisible('performance')"
-            class="text-right py-4 w-[9%]"
+            class="px-1 py-4"
           >
-            <!-- pending/streaming 状态：首字与动态总耗时保留在同一行 -->
-            <div
-              v-if="getDisplayStatus(record) === 'pending' || getDisplayStatus(record) === 'streaming'"
-              class="flex flex-col items-end text-xs gap-0.5"
-            >
-              <span class="tabular-nums whitespace-nowrap">
-                <span>{{ formatRecordDurationSeconds(record.first_byte_time_ms) }}</span>
-                <span class="text-muted-foreground"> / </span>
-                <ElapsedTimeText
-                  class="text-primary"
-                  :created-at="record.created_at"
-                  :response-time-updated-at="record.response_time_updated_at ?? null"
-                  :status="getDisplayStatus(record)"
-                  :response-time-ms="record.response_time_ms ?? null"
-                />
-              </span>
-            </div>
-            <!-- 已完成状态：首字 + 总耗时 -->
-            <div
-              v-else-if="hasRecordDisplayLatency(record)"
-              class="flex flex-col items-end text-xs gap-0.5"
-              :title="getRecordPerformanceTitle(record)"
-            >
-              <span class="tabular-nums whitespace-nowrap">{{ formatRecordLatencyPair(record) }}</span>
-              <span class="text-muted-foreground tabular-nums whitespace-nowrap">
-                {{ formatOutputRate(getRecordDisplayOutputRate(record)) }}
-              </span>
-            </div>
-            <span
-              v-else
-              class="text-muted-foreground"
-            >-</span>
+            <UsageRecordTiming :record="record" />
           </TableCell>
           <TableCell
             v-if="isColumnVisible('client_family')"
@@ -885,9 +857,6 @@ import {
 import { Ban, EyeOff, RefreshCcw, Search, ShieldCheck, Shuffle } from 'lucide-vue-next'
 import { formatTokens } from '@/utils/format'
 import {
-  formatOutputRate,
-} from '../performance'
-import {
   isUsageRecordFailed,
   isUsageWebSocket,
 } from '../utils/status'
@@ -908,11 +877,6 @@ import {
   getRecordCacheCreationTokens,
   hasPositiveTokens,
   formatOptionalTokens,
-  formatRecordLatencyPair,
-  formatRecordDurationSeconds,
-  hasRecordDisplayLatency,
-  getRecordDisplayOutputRate,
-  getRecordPerformanceTitle,
   formatUserAgent,
   shouldShowFormatConversion,
   skippedCandidateTooltip,
@@ -923,7 +887,8 @@ import {
 import type { DateRangeParams, UsageRecord } from '../types'
 import { MultiSelect, TimeRangePicker } from '@/components/common'
 import type { MultiSelectOption } from '@/components/common/MultiSelect.vue'
-import ElapsedTimeText from './ElapsedTimeText.vue'
+import UsageRecordTiming from './UsageRecordTiming.vue'
+import UsageTimingPair from './UsageTimingPair.vue'
 import ServerUserSelector from './ServerUserSelector.vue'
 import UsageModelDisplay from './UsageModelDisplay.vue'
 import UsageCostDisplay from './UsageCostDisplay.vue'

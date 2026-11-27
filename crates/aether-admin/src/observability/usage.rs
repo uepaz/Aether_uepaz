@@ -1258,6 +1258,7 @@ fn admin_usage_active_request_json(
     value["routing_group_name"] = json!(item.routing_group_name());
     value["chat_pii_redaction"] = json!(admin_usage_chat_pii_redacted(item));
     value["rate_multiplier"] = json!(item.settlement_rate_multiplier());
+    value["stream_timing"] = json!(item.stream_timing());
     value["end_to_end_time_ms"] = json!(admin_usage_metadata_u64(item, "end_to_end_time_ms"));
     value["end_to_end_first_byte_time_ms"] = json!(admin_usage_metadata_u64(
         item,
@@ -1383,6 +1384,7 @@ pub fn admin_usage_record_json(
         "response_model".to_string(),
         json!(item.provider_response_model()),
     );
+    object.insert("stream_timing".to_string(), json!(item.stream_timing()));
     object.insert(
         "end_to_end_time_ms".to_string(),
         json!(admin_usage_metadata_u64(item, "end_to_end_time_ms")),
@@ -2933,6 +2935,7 @@ mod tests {
             response_time_ms: Some(626),
             first_byte_time_ms: Some(120),
             request_metadata: Some(json!({
+                "stream_timing": {"version": 1, "total_ms": 6600, "private_value": "omit"},
                 "end_to_end_time_ms": 10_626,
                 "end_to_end_first_byte_time_ms": 10_120,
             })),
@@ -2953,6 +2956,7 @@ mod tests {
             assert_eq!(payload["response_time_ms"], 626);
             assert_eq!(payload["first_byte_time_ms"], 120);
             assert_eq!(payload["end_to_end_time_ms"], 10_626);
+            assert_eq!(payload["stream_timing"], json!({"total_ms": 6600}));
             assert_eq!(payload["end_to_end_first_byte_time_ms"], 10_120);
         }
     }

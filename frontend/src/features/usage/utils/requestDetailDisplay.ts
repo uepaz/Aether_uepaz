@@ -104,7 +104,10 @@ export function resolveRequestStateStatus(
   return normalized
 }
 
-export function resolveRequestStateStatusFromDetail(nextDetail: Pick<RequestDetail, 'status' | 'status_code' | 'error_message'>): RequestStateStatus | undefined {
+export function resolveRequestStateStatusFromDetail(nextDetail: Pick<RequestDetail, 'status' | 'status_code' | 'error_message' | 'stream_timing'>): RequestStateStatus | undefined {
+  if (nextDetail.stream_timing?.confirmed_elapsed_ms != null && nextDetail.status) {
+    return normalizeRequestStateStatus(nextDetail.status)
+  }
   return resolveRequestStateStatus(nextDetail.status, nextDetail.status_code, nextDetail.error_message)
 }
 

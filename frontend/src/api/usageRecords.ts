@@ -2,6 +2,34 @@ import type { ImageProgress } from './requestTrace'
 
 export type RequestStatus = 'pending' | 'streaming' | 'completed' | 'failed' | 'cancelled'
 
+/** Performance of the upstream attempt that served the reply. All timestamps are
+ * elapsed milliseconds from the beginning of that attempt. */
+export interface OutputPerformance {
+  output_tokens: number
+  duration_ms: number
+  ttft_ms?: number | null
+  first_text_ms?: number | null
+  first_reasoning_ms?: number | null
+  flow_ms?: number | null
+  reasoning_tokens?: number | null
+  reasoning_hidden?: boolean
+}
+
+export interface StreamTiming {
+  started_at_unix_ms?: number
+  /** Whole-request elapsed time last confirmed by the gateway, in milliseconds. */
+  confirmed_elapsed_ms?: number | null
+  first_output_observed?: boolean
+  upload_tracking?: boolean
+  client_upload_ms?: number | null
+  forward_start_ms?: number | null
+  upload_ms?: number | null
+  first_output_wait_ms?: number | null
+  first_text_wait_ms?: number | null
+  total_ms?: number | null
+  output_performance?: OutputPerformance | null
+}
+
 export interface UsageRecord {
   id: string
   user_id?: string
@@ -47,6 +75,7 @@ export interface UsageRecord {
   billing_cost?: number | null
   response_time_ms?: number | null
   first_byte_time_ms?: number | null  // 首字时间 (TTFB)
+  stream_timing?: StreamTiming | null
   end_to_end_time_ms?: number | null  // 客户端从请求进入网关到完成的总耗时
   end_to_end_first_byte_time_ms?: number | null  // 客户端从请求进入网关到首字节的耗时
   is_stream: boolean

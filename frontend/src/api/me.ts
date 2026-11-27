@@ -1,3 +1,4 @@
+import type { StreamTiming } from './usageRecords'
 import apiClient from './client'
 import type { ImageProgress } from './requestTrace'
 import type { ActivityHeatmap } from '@/types/activity'
@@ -82,6 +83,7 @@ export interface UsageRecordDetail {
   rate_multiplier?: number  // 成本倍率（仅管理员可见）
   response_time_ms?: number | null
   first_byte_time_ms?: number | null
+  stream_timing?: StreamTiming | null
   end_to_end_time_ms?: number | null
   end_to_end_first_byte_time_ms?: number | null
   updated_at?: string | null
@@ -398,6 +400,7 @@ export const meApi = {
       billing_cost?: number | null
       response_time_ms: number | null
       first_byte_time_ms: number | null
+      stream_timing?: StreamTiming | null
       end_to_end_time_ms?: number | null
       end_to_end_first_byte_time_ms?: number | null
       updated_at?: string | null
@@ -450,6 +453,7 @@ export const meApi = {
       billing_cost?: number | null
       response_time_ms: number | null
       first_byte_time_ms: number | null
+      stream_timing?: StreamTiming | null
       end_to_end_time_ms?: number | null
       end_to_end_first_byte_time_ms?: number | null
       updated_at?: string | null

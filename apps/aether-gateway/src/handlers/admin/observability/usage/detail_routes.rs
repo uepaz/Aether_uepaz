@@ -451,7 +451,11 @@ pub(super) async fn maybe_build_local_admin_usage_detail_response(
             let provider_key_name = admin_usage_provider_key_name(&item, &provider_key_names);
 
             let mut detail_item = item.clone();
-            if matches!(detail_item.status.as_str(), "pending" | "streaming")
+            state
+                .app()
+                .live_request_clocks
+                .annotate(std::slice::from_mut(&mut detail_item));
+            if crate::request_diagnostics::needs_candidate_terminal_status(&detail_item)
                 && state.has_request_candidate_data_reader()
             {
                 let candidates = state

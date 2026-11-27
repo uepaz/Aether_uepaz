@@ -124,6 +124,10 @@ impl StreamUsageFallback {
         self.latest_usage.take()
     }
 
+    pub(super) fn take_latest_usage(&mut self) -> Option<StandardizedUsage> {
+        self.latest_usage.take()
+    }
+
     pub(super) fn take_service_tier(&mut self) -> Option<String> {
         self.latest_service_tier.take()
     }

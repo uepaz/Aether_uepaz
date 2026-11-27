@@ -531,6 +531,7 @@ fn build_users_me_usage_record_payload(
         ),
     });
     payload["response_time_updated_at"] = json!(users_me_usage_response_time_updated_at(item));
+    payload["stream_timing"] = json!(item.stream_timing());
     payload["end_to_end_time_ms"] = json!(users_me_usage_metadata_u64(item, "end_to_end_time_ms"));
     payload["routing_group_id"] = json!(item.routing_group_id());
     payload["routing_group_name"] = json!(item.routing_group_name());
@@ -612,6 +613,7 @@ fn build_users_me_usage_active_payload(item: &StoredRequestUsageAudit) -> serde_
     });
     payload["routing_group_id"] = json!(item.routing_group_id());
     payload["routing_group_name"] = json!(item.routing_group_name());
+    payload["stream_timing"] = json!(item.stream_timing());
     payload["end_to_end_time_ms"] = json!(users_me_usage_metadata_u64(item, "end_to_end_time_ms"));
     payload["end_to_end_first_byte_time_ms"] = json!(users_me_usage_metadata_u64(
         item,
@@ -743,7 +745,7 @@ async fn resolve_users_me_usage_active_state_overrides_by_request_id(
 
     let active_request_ids = items
         .iter()
-        .filter(|item| matches!(item.status.as_str(), "pending" | "streaming"))
+        .filter(|item| crate::request_diagnostics::needs_candidate_terminal_status(item))
         .map(|item| item.request_id.clone())
         .collect::<BTreeSet<_>>();
     let mut overrides = BTreeMap::new();
@@ -1264,6 +1266,7 @@ pub(super) async fn handle_users_me_usage_get(
         )
     };
 
+    state.live_request_clocks.annotate(&mut record_items);
     let records = record_items
         .into_iter()
         .map(|item| {
@@ -1382,7 +1385,7 @@ pub(super) async fn handle_users_me_usage_active_get(
         },
     };
 
-    let items = if ids.is_some() {
+    let mut items = if ids.is_some() {
         items
     } else {
         items
@@ -1390,6 +1393,7 @@ pub(super) async fn handle_users_me_usage_active_get(
             .filter(|item| !users_me_usage_is_failed(item))
             .collect::<Vec<_>>()
     };
+    state.live_request_clocks.annotate(&mut items);
     let active_state_overrides =
         match resolve_users_me_usage_active_state_overrides_by_request_id(state, &items).await {
             Ok(value) => value,
@@ -1894,6 +1898,7 @@ mod tests {
             response_time_ms: Some(626),
             first_byte_time_ms: Some(120),
             request_metadata: Some(json!({
+                "stream_timing": {"version": 1, "total_ms": 6600, "private_value": "omit"},
                 "end_to_end_time_ms": 10_626,
                 "end_to_end_first_byte_time_ms": 10_120,
             })),
@@ -1907,6 +1912,7 @@ mod tests {
             assert_eq!(payload["response_time_ms"], 626);
             assert_eq!(payload["first_byte_time_ms"], 120);
             assert_eq!(payload["end_to_end_time_ms"], 10_626);
+            assert_eq!(payload["stream_timing"], json!({"total_ms": 6600}));
             assert_eq!(payload["end_to_end_first_byte_time_ms"], 10_120);
         }
     }

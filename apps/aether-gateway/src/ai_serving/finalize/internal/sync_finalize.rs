@@ -57,6 +57,15 @@ pub(crate) fn maybe_build_local_core_sync_finalize_response(
     };
 
     match product {
+        StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { provider_body_json } => {
+            crate::ai_serving::finalize::common::build_local_conversion_failure_outcome(
+                trace_id,
+                decision,
+                payload,
+                Some(provider_body_json),
+            )
+            .map(Some)
+        }
         StandardSyncFinalizeNormalizedProduct::SuccessBody(body_json) => {
             let Some(body_json) = unwrap_local_finalize_response_value(body_json, report_context)
             else {

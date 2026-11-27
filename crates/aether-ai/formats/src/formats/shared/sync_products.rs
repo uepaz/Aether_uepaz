@@ -55,6 +55,7 @@ struct OpenAiCrossFormatProviderBody {
 pub enum StandardSyncFinalizeNormalizedProduct {
     SuccessBody(Value),
     CrossFormat(StandardCrossFormatSyncProduct),
+    UnconvertibleOutput { provider_body_json: Value },
 }
 
 pub fn maybe_build_standard_cross_format_sync_product_from_normalized_payload(
@@ -64,6 +65,27 @@ pub fn maybe_build_standard_cross_format_sync_product_from_normalized_payload(
     body_json: Option<&Value>,
     body_base64: Option<&str>,
 ) -> Result<Option<StandardCrossFormatSyncProduct>, AiSurfaceFinalizeError> {
+    Ok(
+        match finalize_standard_cross_format_response(
+            report_kind,
+            status_code,
+            report_context,
+            body_json,
+            body_base64,
+        )? {
+            Some(StandardSyncFinalizeNormalizedProduct::CrossFormat(product)) => Some(product),
+            _ => None,
+        },
+    )
+}
+
+fn finalize_standard_cross_format_response(
+    report_kind: &str,
+    status_code: u16,
+    report_context: Option<&Value>,
+    body_json: Option<&Value>,
+    body_base64: Option<&str>,
+) -> Result<Option<StandardSyncFinalizeNormalizedProduct>, AiSurfaceFinalizeError> {
     if status_code >= 400 {
         return Ok(None);
     }
@@ -93,15 +115,41 @@ pub fn maybe_build_standard_cross_format_sync_product_from_normalized_payload(
             {
                 return Ok(None);
             }
+            let strict = strict_format_conversion(report_context).unwrap_or(false);
             let body = try_aggregate_standard_chat_stream_sync_response(
                 &body_bytes,
                 &provider_stream_event_api_format,
-                strict_format_conversion(report_context).unwrap_or(false),
+                strict,
                 crate::formats::shared::stream_core::common::required_stream_end(
                     &provider_stream_event_api_format,
                     report_context,
                 ),
-            )?;
+            );
+            // A strict projection can reject an extension even though the provider sent
+            // a valid terminal usage snapshot. Recover that snapshot solely for billing.
+            let body = match body {
+                Err(error)
+                    if strict
+                        && is_responses_to_gemini(
+                            &provider_stream_event_api_format,
+                            client_api_format,
+                        ) =>
+                {
+                    let provider =
+                        try_aggregate_openai_responses_stream_sync_response(&body_bytes, false);
+                    if let Ok(Some(provider_body_json)) = provider {
+                        if !is_error_like_sync_body(&provider_body_json) {
+                            return Ok(Some(
+                                StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput {
+                                    provider_body_json,
+                                },
+                            ));
+                        }
+                    }
+                    return Err(error);
+                }
+                other => other?,
+            };
             let api_format = body.as_ref().map(|_| provider_stream_event_api_format);
             (body, api_format)
         }
@@ -118,28 +166,43 @@ pub fn maybe_build_standard_cross_format_sync_product_from_normalized_payload(
     if is_error_like_sync_body(&provider_body_json) {
         return Ok(None);
     }
-    let projection_fallback_body = aggregated_from_stream.then(|| provider_body_json.clone());
-
-    let product = maybe_build_standard_cross_format_sync_product(
+    let client_body_json = standard_cross_format_client_body(
         report_kind,
         provider_body_api_format,
         client_api_format,
         report_context,
-        provider_body_json,
-    );
-    if product.is_some() {
-        return Ok(product);
+        &provider_body_json,
+    )
+    .or_else(|| {
+        if !aggregated_from_stream {
+            return None;
+        }
+        project_validated_openai_responses_stream_sync_body(
+            report_kind,
+            provider_body_api_format,
+            client_api_format,
+            report_context,
+            &provider_body_json,
+        )
+    });
+    if let Some(client_body_json) = client_body_json {
+        return Ok(Some(StandardSyncFinalizeNormalizedProduct::CrossFormat(
+            StandardCrossFormatSyncProduct {
+                client_body_json,
+                provider_body_json,
+            },
+        )));
     }
-    let Some(provider_body_json) = projection_fallback_body else {
-        return Ok(None);
-    };
-    Ok(project_validated_openai_responses_stream_sync_product(
-        report_kind,
-        provider_body_api_format,
-        client_api_format,
-        report_context,
-        provider_body_json,
-    ))
+    // A completed Responses reply can contain billable output that Gemini cannot encode.
+    // Keep that provider reply for usage accounting when returning the conversion error.
+    if (is_standard_chat_finalize_kind(report_kind) || is_standard_cli_finalize_kind(report_kind))
+        && is_responses_to_gemini(provider_body_api_format, client_api_format)
+    {
+        return Ok(Some(
+            StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { provider_body_json },
+        ));
+    }
+    Ok(None)
 }
 
 /// Forced-stream Responses upstreams (Codex, xAI) echo request metadata such as
@@ -147,13 +210,13 @@ pub fn maybe_build_standard_cross_format_sync_product_from_normalized_payload(
 /// body, which the strict cross-format response check refuses. The aggregated
 /// body stays the provider body, so the client projection may drop those
 /// provider-only fields — mirroring the OpenAI Chat client path.
-fn project_validated_openai_responses_stream_sync_product(
+fn project_validated_openai_responses_stream_sync_body(
     report_kind: &str,
     provider_api_format: &str,
     client_api_format: &str,
     report_context: &Value,
-    provider_body_json: Value,
-) -> Option<StandardCrossFormatSyncProduct> {
+    provider_body_json: &Value,
+) -> Option<Value> {
     let provider_api_format = normalize_openai_responses_family_api_format(provider_api_format);
     if !matches!(
         provider_api_format.as_str(),
@@ -170,16 +233,15 @@ fn project_validated_openai_responses_stream_sync_product(
         return None;
     }
     let client_body_json = project_validated_openai_responses_stream_to_client(
-        &provider_body_json,
+        provider_body_json,
         &client_api_format,
         report_context,
     )?;
-    let client_body_json =
-        client_body_with_report_context_model(client_body_json, report_context, &client_api_format);
-    Some(StandardCrossFormatSyncProduct {
+    Some(client_body_with_report_context_model(
         client_body_json,
-        provider_body_json,
-    })
+        report_context,
+        &client_api_format,
+    ))
 }
 
 pub fn maybe_build_standard_same_format_sync_body_from_normalized_payload(
@@ -611,14 +673,13 @@ pub fn maybe_build_standard_sync_finalize_product_from_normalized_payload(
         )));
     }
 
-    let product = maybe_build_standard_cross_format_sync_product_from_normalized_payload(
+    let product = finalize_standard_cross_format_response(
         report_kind,
         status_code,
         report_context,
         body_json,
         body_base64,
-    )?
-    .map(StandardSyncFinalizeNormalizedProduct::CrossFormat);
+    )?;
     if capture_envelope_used && product.is_none() {
         return Err(AiSurfaceFinalizeError::new(
             "Provider stream capture envelope cannot be finalized losslessly",
@@ -1176,6 +1237,11 @@ fn api_format_is_gemini_generate_content(api_format: &str) -> bool {
     aether_ai_formats::normalize_api_format_alias(api_format) == "gemini:generate_content"
 }
 
+fn is_responses_to_gemini(provider_format: &str, client_format: &str) -> bool {
+    api_format_is_gemini_generate_content(client_format)
+        && is_openai_responses_family_api_format(provider_format)
+}
+
 pub fn maybe_build_standard_cross_format_sync_product(
     report_kind: &str,
     provider_api_format: &str,
@@ -1183,34 +1249,50 @@ pub fn maybe_build_standard_cross_format_sync_product(
     report_context: &Value,
     provider_body_json: Value,
 ) -> Option<StandardCrossFormatSyncProduct> {
+    let client_body_json = standard_cross_format_client_body(
+        report_kind,
+        provider_api_format,
+        client_api_format,
+        report_context,
+        &provider_body_json,
+    )?;
+    Some(StandardCrossFormatSyncProduct {
+        client_body_json,
+        provider_body_json,
+    })
+}
+
+fn standard_cross_format_client_body(
+    report_kind: &str,
+    provider_api_format: &str,
+    client_api_format: &str,
+    report_context: &Value,
+    provider_body_json: &Value,
+) -> Option<Value> {
     let provider_api_format = provider_api_format.trim().to_ascii_lowercase();
     let client_api_format = client_api_format.trim().to_ascii_lowercase();
 
     if provider_api_format == "openai:image" && client_api_format == "gemini:generate_content" {
-        let client_body_json = match (
+        return match (
             provider_body_json.get("data").and_then(Value::as_array),
             provider_body_json.get("output").and_then(Value::as_array),
         ) {
             (Some(_), None) => crate::formats::shared::image_bridge::build_gemini_image_response_from_openai_image_response(
-                &provider_body_json,
+                provider_body_json,
                 Some(report_context),
-            )?,
+            ),
             (None, Some(_)) => crate::formats::shared::image_bridge::build_gemini_image_response_from_openai_responses_image_response(
-                &provider_body_json,
+                provider_body_json,
                 Some(report_context),
-            )?,
-            _ => return None,
+            ),
+            _ => None,
         };
-        return Some(StandardCrossFormatSyncProduct {
-            client_body_json,
-            provider_body_json,
-        });
     }
 
     let client_body_json = if is_standard_chat_finalize_kind(report_kind) {
         sync_chat_response_conversion_kind(&provider_api_format, &client_api_format)?;
         convert_standard_chat_response(
-            &provider_body_json,
+            provider_body_json,
             &provider_api_format,
             &client_api_format,
             report_context,
@@ -1218,7 +1300,7 @@ pub fn maybe_build_standard_cross_format_sync_product(
     } else if is_standard_cli_finalize_kind(report_kind) {
         sync_cli_response_conversion_kind(&provider_api_format, &client_api_format)?;
         convert_standard_cli_response(
-            &provider_body_json,
+            provider_body_json,
             &provider_api_format,
             &client_api_format,
             report_context,
@@ -1226,13 +1308,11 @@ pub fn maybe_build_standard_cross_format_sync_product(
     } else {
         return None;
     };
-    let client_body_json =
-        client_body_with_report_context_model(client_body_json, report_context, &client_api_format);
-
-    Some(StandardCrossFormatSyncProduct {
+    Some(client_body_with_report_context_model(
         client_body_json,
-        provider_body_json,
-    })
+        report_context,
+        &client_api_format,
+    ))
 }
 
 pub fn aggregate_standard_chat_stream_sync_response(
@@ -1604,14 +1684,15 @@ fn convert_openai_responses_canonical_chat_response(
                     convert_openai_responses_response_to_openai_chat(body_json, report_context)?;
                 convert_openai_chat_response_to_claude_chat(&openai_chat, report_context)
             }),
-        "gemini:generate_content" => canonical
-            .as_ref()
-            .and_then(|canonical| canonical_to_gemini_response(canonical, report_context))
-            .or_else(|| {
-                let openai_chat =
-                    convert_openai_responses_response_to_openai_chat(body_json, report_context)?;
-                convert_openai_chat_response_to_gemini_chat(&openai_chat, report_context)
-            }),
+        "gemini:generate_content" => {
+            let canonical = canonical.or_else(|| {
+                if strict_format_conversion(report_context).unwrap_or(false) {
+                    return None;
+                }
+                crate::formats::openai::responses::response::recover_partial_output(body_json)
+            })?;
+            canonical_to_gemini_response(&canonical, report_context)
+        }
         _ => None,
     }
 }
@@ -1661,23 +1742,11 @@ fn convert_openai_responses_canonical_responses_response(
                     convert_openai_chat_response_to_claude_chat(&openai_chat, report_context)
                 })
         }
-        "gemini:generate_content" => {
-            let canonical =
-                from_openai_responses_to_canonical_response(body_json).map(|mut canonical| {
-                    apply_report_context_model_fallback(&mut canonical.model, report_context);
-                    canonical
-                });
-            canonical
-                .as_ref()
-                .and_then(|canonical| canonical_to_gemini_response(canonical, report_context))
-                .or_else(|| {
-                    let openai_chat = convert_openai_responses_response_to_openai_chat(
-                        body_json,
-                        report_context,
-                    )?;
-                    convert_openai_chat_response_to_gemini_chat(&openai_chat, report_context)
-                })
-        }
+        "gemini:generate_content" => convert_openai_responses_canonical_chat_response(
+            body_json,
+            client_api_format,
+            report_context,
+        ),
         _ => None,
     }
 }
@@ -4222,6 +4291,149 @@ mod tests {
     use aether_ai_formats::{sync_cli_response_conversion_kind, SyncCliResponseConversionKind};
     use base64::Engine as _;
     use serde_json::json;
+
+    #[test]
+    fn responses_to_gemini_keeps_each_representable_output_alongside_unknown_items() {
+        let context = json!({"provider_api_format":"openai:responses",
+            "client_api_format":"gemini:generate_content","needs_conversion":true});
+        let unknown = json!({"type":"provider_extension", "payload":"opaque"});
+        for (item, expected_part) in [
+            (
+                json!({"type":"message","role":"assistant","content":[
+                    {"type":"provider_part","data":"opaque"}, {"type":"output_text","text":"hello"}
+                ]}),
+                json!({"text":"hello"}),
+            ),
+            (
+                json!({"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}),
+                json!({"functionCall":{"id":"call_1","name":"lookup","args":{}}}),
+            ),
+            (
+                json!({"type":"reasoning","summary":[{"type":"summary_text","text":"reasoning summary"}]}),
+                json!({"thought":true,"text":"reasoning summary"}),
+            ),
+            (
+                json!({"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I cannot answer that."}]}),
+                json!({"text":"I cannot answer that."}),
+            ),
+        ] {
+            let provider = json!({"status":"completed","output":[unknown, item, unknown]});
+            let result = maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                "gemini_chat_sync_finalize",
+                200,
+                Some(&context),
+                Some(&provider),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let StandardSyncFinalizeNormalizedProduct::CrossFormat(product) = result else {
+                panic!("representable output must reach the Gemini client");
+            };
+            assert_eq!(
+                product.client_body_json["candidates"][0]["content"]["parts"],
+                json!([expected_part])
+            );
+            assert_eq!(product.provider_body_json, provider);
+        }
+    }
+
+    #[test]
+    fn responses_to_gemini_recovers_valid_parts_around_an_incomplete_image_and_invalid_part() {
+        let provider = json!({"status":"completed","output":[
+            {"type":"image_generation_call","id":"unfinished","status":"incomplete"},
+            {"type":"message","content":[null, {"type":"output_text","text":"still usable"}]}
+        ]});
+        let context = json!({"provider_api_format":"openai:responses", "client_api_format":"gemini:generate_content", "needs_conversion":true});
+        let result = maybe_build_standard_sync_finalize_product_from_normalized_payload(
+            "gemini_chat_sync_finalize",
+            200,
+            Some(&context),
+            Some(&provider),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let StandardSyncFinalizeNormalizedProduct::CrossFormat(product) = result else {
+            panic!("one malformed item must not discard unrelated text");
+        };
+        assert_eq!(
+            product.client_body_json["candidates"][0]["content"]["parts"],
+            json!([{"text":"still usable"}])
+        );
+        assert_eq!(product.provider_body_json, provider);
+    }
+
+    #[test]
+    fn responses_to_gemini_reports_omitted_output_but_preserves_a_content_filter_finish() {
+        let context = json!({"provider_api_format":"openai:responses",
+            "client_api_format":"gemini:generate_content","needs_conversion":true});
+        for output in [
+            json!([]),
+            json!([{"type":"message","content":[{"type":"output_text","text":""}]}]),
+            json!([{"type":"future_output","value":123}]),
+            json!([{"type":"message","content":[{"type":"future_part"},{"type":"output_text","text":""}]}]),
+            json!([{"type":"reasoning","encrypted_content":"opaque","summary":[]}]),
+        ] {
+            let provider = json!({"status":"completed","output":output,"usage":{"input_tokens":8}});
+            let result = maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                "gemini_chat_sync_finalize",
+                200,
+                Some(&context),
+                Some(&provider),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                result,
+                Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput {
+                    provider_body_json: provider,
+                })
+            );
+        }
+        let filtered = json!({"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]});
+        let result = convert_standard_chat_response(
+            &filtered,
+            "openai:responses",
+            "gemini:generate_content",
+            &context,
+        )
+        .unwrap();
+        assert_eq!(result["candidates"][0]["finishReason"], "SAFETY");
+    }
+
+    #[test]
+    fn strict_responses_to_gemini_keeps_completed_usage_after_rejecting_an_extension() {
+        let context = json!({
+            "provider_api_format":"openai:responses", "client_api_format":"gemini:generate_content",
+            "routing_execution_policy":{"strict_format_conversion":true}, "needs_conversion":true
+        });
+        let extension = "data: {\"type\":\"response.vendor_extension\",\"data\":\"opaque\"}\n\n";
+        let response = json!({"id":"resp_strict","object":"response","status":"completed",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"known text"}]}],
+            "usage":{"input_tokens":7,"output_tokens":2,"total_tokens":9}});
+        let terminal = json!({"type":"response.completed","response":response});
+        let finalize = |sse: &str| {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(sse);
+            maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                "gemini_chat_sync_finalize",
+                200,
+                Some(&context),
+                None,
+                Some(&encoded),
+            )
+        };
+        let result = finalize(&format!("{extension}data: {terminal}\n\n"))
+            .unwrap()
+            .unwrap();
+        let StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { provider_body_json } =
+            result
+        else {
+            panic!("strict mode must reject the extension");
+        };
+        assert_eq!(provider_body_json["usage"], response["usage"]);
+        assert!(finalize(extension).is_err());
+    }
 
     #[test]
     fn native_memories_response_keeps_output_array_and_future_fields() {

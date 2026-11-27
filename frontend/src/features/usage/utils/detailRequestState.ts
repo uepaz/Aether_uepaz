@@ -1,5 +1,5 @@
 import type { ImageProgress } from '@/api/requestTrace'
-import type { RequestStatus } from '../types'
+import type { RequestStatus, UsageRecord } from '../types'
 import { normalizeRequestStatus } from './status'
 
 // 请求详情抽屉回传的状态更新与列表记录之间的比较与归一化
@@ -21,11 +21,13 @@ export function sameImageProgress(left?: ImageProgress | null, right?: ImageProg
 
 export function resolveDetailUpdateStatus(update: {
   status?: RequestStatus
+  streamTiming?: UsageRecord['stream_timing']
   statusCode?: number | null
   imageProgress?: ImageProgress | null
   errorMessage?: string | null
 }): RequestStatus | undefined {
   const status = normalizeRequestStatus(update.status)
+  if (status && update.streamTiming?.confirmed_elapsed_ms != null) return status
   const hasFailureSignal =
     (typeof update.statusCode === 'number' && update.statusCode >= 400) ||
     (typeof update.errorMessage === 'string' && update.errorMessage.trim().length > 0) ||

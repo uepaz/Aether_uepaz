@@ -17,9 +17,9 @@ use aether_scheduler_core::{ClientSessionAffinity, SchedulerRankingOutcome};
 use serde_json::{Map, Value};
 
 use crate::ai_serving::{
-    request_origin_from_headers, request_path_implies_stream_request, sanitize_request_path,
-    sanitize_request_path_and_query, sanitize_request_query_string, ExecutionRuntimeAuthContext,
-    RequestOrigin,
+    client_trace_id_from_headers, request_origin_from_headers, request_path_implies_stream_request,
+    sanitize_request_path, sanitize_request_path_and_query, sanitize_request_query_string,
+    ExecutionRuntimeAuthContext, RequestOrigin,
 };
 use crate::client_session_affinity::{
     client_session_affinity_report_context_value, CLIENT_SESSION_AFFINITY_REPORT_CONTEXT_FIELD,
@@ -120,9 +120,7 @@ pub(crate) fn build_local_execution_report_context(
     // The execution request ID is gateway-owned. Keep the client correlation ID
     // separately so repeated x-trace-id values never become billing identities.
     extra_fields.remove("trace_id");
-    if let Some(trace_id) =
-        crate::headers::header_value_str(parts.original_headers, crate::constants::TRACE_ID_HEADER)
-    {
+    if let Some(trace_id) = client_trace_id_from_headers(parts.original_headers) {
         extra_fields.insert("trace_id".to_string(), Value::String(trace_id));
     }
     // Always overwrite caller-supplied extras with the planner's immutable policy snapshot.

@@ -1,85 +1,63 @@
+import type { OutputPerformance, StreamTiming } from '@/api/usageRecords'
+
 export interface UsagePerformanceTiming {
-  output_tokens?: number | null
-  response_time_ms?: number | null
-  first_byte_time_ms?: number | null
-  is_stream?: boolean | null
-  upstream_is_stream?: boolean | null
+  stream_timing?: StreamTiming | null
+  status?: string | null
+  status_code?: number | null
+  error_message?: string | null
 }
 
-export function getGenerationTimeMs(timing: UsagePerformanceTiming): number | null {
-  const responseTimeMs = timing.response_time_ms
-  const firstByteTimeMs = timing.first_byte_time_ms
-
-  if (responseTimeMs == null || firstByteTimeMs == null) return null
-  if (!Number.isFinite(responseTimeMs) || !Number.isFinite(firstByteTimeMs)) return null
-  if (responseTimeMs <= 0 || firstByteTimeMs < 0 || firstByteTimeMs >= responseTimeMs) return null
-
-  return responseTimeMs - firstByteTimeMs
+interface OutputSpeed {
+  tps: number
+  lowerBound: boolean
 }
 
-export function isOutputRateUsingGenerationTime(timing: UsagePerformanceTiming): boolean {
-  return timing.upstream_is_stream ?? timing.is_stream ?? false
-}
+// Magpie 6346f383, usage.DecodeOf and usage/page.js's ledRowSpeed / ledFloor_
+// for gateway traffic. Session-file estimates do not apply to gateway requests.
+function gatewayOutputSpeed(perf: OutputPerformance): OutputSpeed | null {
+  const out = perf.output_tokens
+  const duration = perf.duration_ms
+  if (!Number.isSafeInteger(out) || out <= 0 || !Number.isSafeInteger(duration) || duration <= 0) return null
 
-export function getOutputRateDurationMs(timing: UsagePerformanceTiming): number | null {
-  if (isOutputRateUsingGenerationTime(timing)) {
-    return getGenerationTimeMs(timing)
+  const ttft = perf.ttft_ms ?? 0
+  const text = perf.first_text_ms ?? 0
+  const reasoning = perf.reasoning_tokens ?? 0
+  const firstReasoning = perf.first_reasoning_ms ?? 0
+  const flow = perf.flow_ms ?? 0
+  const answer = out - reasoning
+  const hiddenReasoning = reasoning > 0 && firstReasoning <= 0
+  const start = hiddenReasoning ? text : (firstReasoning > 0 ? Math.min(ttft, firstReasoning) : ttft)
+  const tokens = hiddenReasoning ? answer : out
+  const window = duration - start
+  const tail = duration - (reasoning > 0 && text > 0 ? text : ttft)
+  const heldAnswer = flow > 0 && flow * 4 < tail
+  const heldShort = window < 1000 && start > 4 * window
+  const heldAfterThinking = reasoning > 0 && text > 0 && answer * (text - ttft) > 20 * reasoning * tail
+  const unknownStart = perf.reasoning_hidden && text <= 0 && firstReasoning <= 0
+
+  if (ttft > 0 && start > 0 && !unknownStart && reasoning <= out && tokens > 0 &&
+      window >= 100 && tokens * 1000 <= 10000 * window &&
+      !heldAnswer && !heldShort && !heldAfterThinking) {
+    return { tps: tokens / (window / 1000), lowerBound: false }
   }
 
-  const responseTimeMs = timing.response_time_ms
-  if (responseTimeMs == null || !Number.isFinite(responseTimeMs) || responseTimeMs <= 0) return null
-  return responseTimeMs
+  const afterFirst = duration - ttft
+  if (ttft > 0 && reasoning > 0 && text <= 0 && answer >= 100 && afterFirst >= 1000 &&
+      answer * 1000 <= 10000 * afterFirst && !(flow > 0 && flow * 4 < afterFirst)) {
+    return { tps: answer / (afterFirst / 1000), lowerBound: true }
+  }
+  if (out >= 1000 && duration >= 1000 && out * 1000 <= 10000 * duration) {
+    return { tps: out / (duration / 1000), lowerBound: true }
+  }
+  return null
 }
 
-export function calculateOutputRate(timing: UsagePerformanceTiming): number | null {
-  const outputTokens = timing.output_tokens ?? 0
-  const outputRateDurationMs = getOutputRateDurationMs(timing)
-
-  if (!Number.isFinite(outputTokens) || outputTokens <= 0 || outputRateDurationMs == null) return null
-
-  const outputRateSeconds = outputRateDurationMs / 1000
-  if (outputRateSeconds <= 0) return null
-
-  return outputTokens / outputRateSeconds
-}
-
-export function shouldHideOutputRate(
-  outputRate: number | null,
-  timing: UsagePerformanceTiming,
-): boolean {
-  if (!isOutputRateUsingGenerationTime(timing)) return false
-
-  const responseTimeMs = timing.response_time_ms
-  const generationTimeMs = getGenerationTimeMs(timing)
-
-  if (outputRate == null || responseTimeMs == null || generationTimeMs == null) return false
-  if (!Number.isFinite(outputRate) || !Number.isFinite(responseTimeMs) || responseTimeMs <= 0) return true
-
-  return generationTimeMs / responseTimeMs < 0.1 && outputRate > 5000
-}
-
-export function getDisplayOutputRate(timing: UsagePerformanceTiming): number | null {
-  const outputRate = calculateOutputRate(timing)
-  if (shouldHideOutputRate(outputRate, timing)) return null
-  return outputRate
-}
-
-export function formatDurationMs(ms: number | null | undefined, fractionDigits = 2): string {
-  if (ms == null || !Number.isFinite(ms)) return '-'
-  if (ms >= 1000) return `${(ms / 1000).toFixed(fractionDigits)}s`
-  return `${Math.round(ms)}ms`
-}
-
-export function formatOutputRateValue(outputRate: number | null | undefined): string {
-  if (outputRate == null || !Number.isFinite(outputRate)) return '-'
-  if (outputRate >= 1000) return Math.round(outputRate).toLocaleString()
-  if (outputRate >= 100) return `${Math.round(outputRate)}`
-  if (outputRate >= 10) return outputRate.toFixed(1)
-  return outputRate.toFixed(2)
-}
-
-export function formatOutputRate(outputRate: number | null | undefined): string {
-  const value = formatOutputRateValue(outputRate)
-  if (value === '-') return value
-  return `${value} tps`
+export function formatMeasuredOutputRate(record: UsagePerformanceTiming): string {
+  const performance = record.stream_timing?.output_performance
+  if (!performance) return '—'
+  if (record.status && record.status !== 'completed') return '—'
+  if ((record.status_code ?? 0) >= 400 || record.error_message) return '—'
+  const speed = gatewayOutputSpeed(performance)
+  if (!speed) return '—'
+  return `${speed.lowerBound ? '≥' : ''}${Math.round(speed.tps).toLocaleString()} tps`
 }

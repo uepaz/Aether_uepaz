@@ -198,6 +198,7 @@ import {
   mergeUsageRecordFirstByteTimeMs,
   mergeUsageRecordLifecycleSnapshot,
   mergeUsageRecordResponseTiming,
+  mergeUsageStreamTiming,
   parseUsageTimestampMs,
 } from '@/features/usage/utils/recordSync'
 import {
@@ -223,7 +224,7 @@ import {
   isUserLocalOnlyRecordStatus,
   shouldUseServerUserRecordFilters,
 } from '@/features/usage/utils/recordFilterPolicy'
-import type { DateRangeParams, FilterStatusValue, RequestStatus } from '@/features/usage/types'
+import type { DateRangeParams, FilterStatusValue, RequestStatus, UsageRecord } from '@/features/usage/types'
 import type { UserOption } from '@/features/usage/components/UsageRecordsTable.vue'
 import { log } from '@/utils/logger'
 import type { ActivityHeatmap } from '@/types/activity'
@@ -571,6 +572,7 @@ async function pollActiveRequests() {
           record.image_progress = update.image_progress ?? null
         }
         // 进行中状态也需要持续更新（provider/key/TTFB 可能在 streaming 后才落库）
+        if (update.stream_timing) record.stream_timing = mergeUsageStreamTiming(record.stream_timing, update.stream_timing)
         record.input_tokens = update.input_tokens
         record.effective_input_tokens = update.effective_input_tokens ?? record.effective_input_tokens
         record.output_tokens = update.output_tokens
@@ -1216,6 +1218,7 @@ function closeRequestDetail() {
 
 function handleDetailRequestState(update: {
   id: string
+  fromCandidateTrace?: boolean
   status?: RequestStatus
   statusCode?: number | null
   inputTokens?: number | null
@@ -1233,6 +1236,7 @@ function handleDetailRequestState(update: {
   routingGroupId?: string | null
   routingGroupName?: string | null
   responseTimeMs?: number | null
+  streamTiming?: UsageRecord['stream_timing']
   firstByteTimeMs?: number | null
   isStream?: boolean | null
   isWebSocket?: boolean | null
@@ -1260,6 +1264,13 @@ function handleDetailRequestState(update: {
 }) {
   const record = currentRecords.value.find(record => record.id === update.id)
   if (!record) return
+
+  // A candidate may end while the gateway is still sending the response or retrying.
+  if (update.fromCandidateTrace &&
+    (record.stream_timing?.confirmed_elapsed_ms != null || record.stream_timing?.total_ms != null)) {
+    if (update.imageProgress) record.image_progress = update.imageProgress
+    return
+  }
 
   const nextStatus = resolveDetailUpdateStatus(update)
   const lifecycle = mergeUsageRecordLifecycleSnapshot(record, {
@@ -1332,6 +1343,7 @@ function handleDetailRequestState(update: {
     record.response_time_ms = responseTiming.response_time_ms
     record.response_time_updated_at = responseTiming.response_time_updated_at
   }
+  if (update.streamTiming) record.stream_timing = mergeUsageStreamTiming(record.stream_timing, update.streamTiming)
   if ('firstByteTimeMs' in update) {
     record.first_byte_time_ms = mergeUsageRecordFirstByteTimeMs(
       record.first_byte_time_ms,

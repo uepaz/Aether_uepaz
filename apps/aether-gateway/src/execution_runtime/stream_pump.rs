@@ -38,7 +38,7 @@ const UPSTREAM_STREAM_READ_ERROR_MESSAGE: &str = "Upstream response stream faile
 fn upstream_stream_error_category(response: &DirectUpstreamResponse) -> &'static str {
     match response {
         DirectUpstreamResponse::Reqwest(_) => "reqwest_body_read_failed",
-        DirectUpstreamResponse::HyperH2c(_) => "hyper_body_read_failed",
+        DirectUpstreamResponse::Hyper(_) => "hyper_body_read_failed",
         DirectUpstreamResponse::BrowserWreq(_) => "browser_body_read_failed",
         DirectUpstreamResponse::LocalTunnel(_) => "tunnel_body_read_failed",
     }
@@ -47,6 +47,13 @@ fn upstream_stream_error_category(response: &DirectUpstreamResponse) -> &'static
 pub(crate) fn build_direct_execution_frame_stream(
     execution: DirectUpstreamStreamExecution,
 ) -> impl Stream<Item = Result<Bytes, IoError>> + Send + 'static {
+    build_timed_direct_execution_frame_stream(execution).map(|item| item.map(|(_, bytes)| bytes))
+}
+
+// Keep local observation instants out of the NDJSON wire protocol.
+pub(super) fn build_timed_direct_execution_frame_stream(
+    execution: DirectUpstreamStreamExecution,
+) -> impl Stream<Item = Result<(Instant, Bytes), IoError>> + Send + 'static {
     stream! {
         let DirectUpstreamStreamExecution {
             request_id: _,
@@ -57,6 +64,7 @@ pub(crate) fn build_direct_execution_frame_stream(
             provider_api_format,
             stream_summary_report_context,
             prefetched_body,
+            mut prefetched_arrivals,
             stream_precommit_committed: _,
             response,
             started_at,
@@ -108,6 +116,7 @@ pub(crate) fn build_direct_execution_frame_stream(
             .await
             {
                 Ok(buffered) => {
+                    let received_at = Instant::now();
                     let mut response_headers = original_headers;
                     let mut response_body = Bytes::from(buffered.body_bytes);
                     let mut summary = None;
@@ -140,7 +149,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                         response_headers,
                         &response_observation,
                     ) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((Instant::now(), frame)),
                         Err(err) => {
                             yield Err(err);
                             return;
@@ -148,14 +157,14 @@ pub(crate) fn build_direct_execution_frame_stream(
                     }
                     if !response_body.is_empty() {
                         match encode_telemetry_frame(buffered.ttfb_ms, buffered.ttfb_ms, 0) {
-                            Ok(frame) => yield Ok(frame),
+                            Ok(frame) => yield Ok((Instant::now(), frame)),
                             Err(err) => {
                                 yield Err(err);
                                 return;
                             }
                         }
                         match encode_data_frame(&response_body) {
-                            Ok(frame) => yield Ok(frame),
+                            Ok(frame) => yield Ok((received_at, frame)),
                             Err(err) => {
                                 yield Err(err);
                                 return;
@@ -167,14 +176,14 @@ pub(crate) fn build_direct_execution_frame_stream(
                         Some(started_at.elapsed().as_millis() as u64),
                         buffered.upstream_bytes,
                     ) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((Instant::now(), frame)),
                         Err(err) => {
                             yield Err(err);
                             return;
                         }
                     }
                     match encode_stream_frame_ndjson(&StreamFrame::eof_with_summary(summary)) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((Instant::now(), frame)),
                         Err(err) => yield Err(err),
                     }
                 }
@@ -190,7 +199,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                         original_headers,
                         &response_observation,
                     ) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((Instant::now(), frame)),
                         Err(err) => {
                             yield Err(err);
                             return;
@@ -204,7 +213,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                         encode_error_frame(message)
                     };
                     match error_frame {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((Instant::now(), frame)),
                         Err(err) => {
                             yield Err(err);
                             return;
@@ -215,14 +224,14 @@ pub(crate) fn build_direct_execution_frame_stream(
                         Some(started_at.elapsed().as_millis() as u64),
                         upstream_bytes,
                     ) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((Instant::now(), frame)),
                         Err(err) => {
                             yield Err(err);
                             return;
                         }
                     }
                     match encode_stream_frame_ndjson(&StreamFrame::eof_with_summary(None)) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((Instant::now(), frame)),
                         Err(err) => yield Err(err),
                     }
                 }
@@ -235,7 +244,7 @@ pub(crate) fn build_direct_execution_frame_stream(
             headers,
             &response_observation,
         ) {
-            Ok(frame) => yield Ok(frame),
+            Ok(frame) => yield Ok((Instant::now(), frame)),
             Err(err) => {
                 yield Err(err);
                 return;
@@ -247,6 +256,7 @@ pub(crate) fn build_direct_execution_frame_stream(
         let mut first_chunk_telemetry_emitted = false;
         let mut prefetched_body_failed = false;
         for item in prefetched_body {
+            let received_at = prefetched_arrivals.pop_front().unwrap_or_else(Instant::now);
             match item {
                 Ok(chunk) if chunk.is_empty() => continue,
                 Ok(chunk) => {
@@ -256,7 +266,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                     }
                     if !first_chunk_telemetry_emitted {
                         match encode_telemetry_frame(ttfb_ms, ttfb_ms, upstream_bytes) {
-                            Ok(frame) => yield Ok(frame),
+                            Ok(frame) => yield Ok((Instant::now(), frame)),
                             Err(err) => {
                                 yield Err(err);
                                 return;
@@ -273,7 +283,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                         chunk.as_ref(),
                     );
                     match encode_data_frame(&chunk) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((received_at, frame)),
                         Err(err) => {
                             yield Err(err);
                             return;
@@ -290,7 +300,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                         "upstream body stream read error"
                     );
                     match encode_error_frame(UPSTREAM_STREAM_READ_ERROR_MESSAGE.to_string()) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((Instant::now(), frame)),
                         Err(encode_err) => {
                             yield Err(encode_err);
                             return;
@@ -311,7 +321,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                     Ok(item) => item,
                     Err(timeout) => {
                         match encode_first_byte_timeout_frame(timeout) {
-                            Ok(frame) => yield Ok(frame),
+                            Ok(frame) => yield Ok((Instant::now(), frame)),
                             Err(err) => yield Err(err),
                         }
                         break;
@@ -338,7 +348,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                             break;
                         }
                         match encode_idle_timeout_frame(timeout) {
-                            Ok(frame) => yield Ok(frame),
+                            Ok(frame) => yield Ok((Instant::now(), frame)),
                             Err(err) => yield Err(err),
                         }
                         break;
@@ -346,6 +356,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                 }
             };
             let Some(item) = item else { break };
+            let received_at = Instant::now();
             match item {
                 Ok(chunk) => {
                     stream_completion.observe_chunk(&chunk);
@@ -354,7 +365,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                     }
                     if !first_chunk_telemetry_emitted {
                         match encode_telemetry_frame(ttfb_ms, ttfb_ms, upstream_bytes) {
-                            Ok(frame) => yield Ok(frame),
+                            Ok(frame) => yield Ok((Instant::now(), frame)),
                             Err(err) => {
                                 yield Err(err);
                                 return;
@@ -371,7 +382,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                         chunk.as_ref(),
                     );
                     match encode_data_frame(&chunk) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((received_at, frame)),
                         Err(err) => {
                             yield Err(err);
                             return;
@@ -388,7 +399,7 @@ pub(crate) fn build_direct_execution_frame_stream(
                         "upstream body stream read error"
                     );
                     match encode_error_frame(UPSTREAM_STREAM_READ_ERROR_MESSAGE.to_string()) {
-                        Ok(frame) => yield Ok(frame),
+                        Ok(frame) => yield Ok((Instant::now(), frame)),
                         Err(err) => yield Err(err),
                     }
                     break;
@@ -408,14 +419,14 @@ pub(crate) fn build_direct_execution_frame_stream(
             Some(started_at.elapsed().as_millis() as u64),
             upstream_bytes,
         ) {
-            Ok(frame) => yield Ok(frame),
+            Ok(frame) => yield Ok((Instant::now(), frame)),
             Err(err) => {
                 yield Err(err);
                 return;
             }
         }
         match encode_stream_frame_ndjson(&StreamFrame::eof_with_summary(summary)) {
-            Ok(frame) => yield Ok(frame),
+            Ok(frame) => yield Ok((Instant::now(), frame)),
             Err(err) => yield Err(err),
         }
     }

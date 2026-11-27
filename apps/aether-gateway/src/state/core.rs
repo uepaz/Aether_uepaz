@@ -383,6 +383,7 @@ impl AppState {
             runtime_state: runtime_state.clone(),
             internal_gateway_auth,
             usage_runtime: Arc::new(usage::UsageRuntime::disabled()),
+            live_request_clocks: Default::default(),
             request_activity: Arc::new(crate::request_activity::RequestActivity::default()),
             execution_activity: Arc::new(crate::execution_activity::ExecutionActivity::default()),
             video_tasks: Arc::new(VideoTaskService::new(

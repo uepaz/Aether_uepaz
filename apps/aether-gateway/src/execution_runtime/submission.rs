@@ -1,7 +1,8 @@
 use crate::ai_serving::api::{
-    build_core_error_body_for_client_format, core_error_background_report_kind,
-    core_error_default_client_api_format, core_success_background_report_kind,
-    is_core_error_finalize_kind, maybe_compile_sync_finalize_response,
+    build_core_error_body_for_client_format, build_local_conversion_failure_outcome,
+    core_error_background_report_kind, core_error_default_client_api_format,
+    core_success_background_report_kind, is_core_error_finalize_kind,
+    maybe_build_sync_finalize_outcome,
     normalize_provider_private_response_value as unwrap_local_finalize_response_value,
     LocalCoreSyncErrorKind,
 };
@@ -203,69 +204,6 @@ fn local_sync_needs_conversion(payload: &GatewaySyncReportRequest) -> bool {
         .and_then(|value| value.get("needs_conversion"))
         .and_then(|value| value.as_bool())
         .unwrap_or(false)
-}
-
-/// A successful upstream response that needed conversion but could not be
-/// converted must not reach the client in the provider's own format.
-fn maybe_build_unconverted_cross_format_success_response(
-    trace_id: &str,
-    decision: &GatewayControlDecision,
-    payload: &GatewaySyncReportRequest,
-) -> Result<Option<Response<Body>>, GatewayError> {
-    if payload.status_code >= 400
-        || !local_sync_needs_conversion(payload)
-        || !is_core_error_finalize_kind(payload.report_kind.as_str())
-    {
-        return Ok(None);
-    }
-
-    let client_api_format = resolve_local_sync_client_api_format(payload);
-    let provider_api_format = resolve_local_sync_provider_api_format(payload);
-    warn!(
-        event_name = "local_core_finalize_cross_format_success_unconverted",
-        log_type = "event",
-        trace_id = %trace_id,
-        report_kind = %payload.report_kind,
-        status_code = payload.status_code,
-        client_api_format = %client_api_format,
-        provider_api_format = %provider_api_format,
-        "gateway could not convert a successful provider response to the client format"
-    );
-    let message = format!(
-        "Provider returned HTTP {} but its {provider_api_format} response could not be converted to {client_api_format}.",
-        payload.status_code
-    );
-    let body_json = build_core_error_body_for_client_format(
-        &client_api_format,
-        &message,
-        Some("response_conversion_failed"),
-        LocalCoreSyncErrorKind::ServerError,
-    )
-    .unwrap_or_else(|| {
-        serde_json::json!({
-            "error": {
-                "message": message,
-                "type": "server_error",
-                "code": "response_conversion_failed"
-            }
-        })
-    });
-
-    let mut response_headers = payload.headers.clone();
-    response_headers.remove("content-encoding");
-    response_headers.remove("content-length");
-    response_headers.insert("content-type".to_string(), "application/json".to_string());
-    let body_bytes =
-        serde_json::to_vec(&body_json).map_err(|err| GatewayError::Internal(err.to_string()))?;
-    response_headers.insert("content-length".to_string(), body_bytes.len().to_string());
-
-    Ok(Some(build_client_response_from_parts(
-        StatusCode::BAD_GATEWAY.as_u16(),
-        &response_headers,
-        Body::from(body_bytes),
-        trace_id,
-        Some(decision),
-    )?))
 }
 
 fn local_core_sync_finalize_has_invalid_provider_success(
@@ -692,11 +630,16 @@ pub(crate) async fn submit_local_core_error_or_sync_finalize(
     decision: &GatewayControlDecision,
     payload: GatewaySyncReportRequest,
 ) -> Result<Response<Body>, GatewayError> {
+    let submit_outcome = |outcome: crate::ai_serving::api::LocalCoreSyncFinalizeOutcome| {
+        if let Some(report) = outcome.background_report {
+            spawn_sync_report(state.clone(), report);
+        }
+        outcome.response
+    };
+    if let Some(outcome) = maybe_build_sync_finalize_outcome(trace_id, decision, &payload)? {
+        return Ok(submit_outcome(outcome));
+    }
     let response = if let Some(response) =
-        maybe_compile_sync_finalize_response(trace_id, decision, &payload)?
-    {
-        response
-    } else if let Some(response) =
         maybe_build_invalid_provider_success_finalize_response(trace_id, decision, &payload)?
     {
         response
@@ -704,10 +647,13 @@ pub(crate) async fn submit_local_core_error_or_sync_finalize(
         maybe_build_local_core_error_response(trace_id, decision, &payload)?
     {
         response
-    } else if let Some(response) =
-        maybe_build_unconverted_cross_format_success_response(trace_id, decision, &payload)?
+    } else if payload.status_code < 400
+        && local_sync_needs_conversion(&payload)
+        && is_core_error_finalize_kind(&payload.report_kind)
     {
-        response
+        return Ok(submit_outcome(build_local_conversion_failure_outcome(
+            trace_id, decision, &payload, None,
+        )?));
     } else {
         warn!(
             event_name = "local_core_finalize_fallback_raw_response_body",

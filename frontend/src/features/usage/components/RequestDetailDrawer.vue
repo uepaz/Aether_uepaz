@@ -170,7 +170,6 @@
           :pricing-available="detailPricingAvailable"
           :total-cost="detailTotalCostForDisplay"
           :display-input-tokens="displayInputTokens"
-          :output-rate="detailOutputRate"
         />
 
         <!-- 请求链路追踪卡片 -->
@@ -516,9 +515,6 @@ import {
 import { log } from '@/utils/logger'
 import { getEffectiveInputTokens } from '../token-normalization'
 import {
-  getDisplayOutputRate,
-} from '../performance'
-import {
   formatUsageStreamLabel,
   isUsageUpstreamStream,
   isUsageWebSocket,
@@ -555,6 +551,7 @@ const emit = defineEmits<{
   close: []
   requestState: [state: {
     id: string
+    fromCandidateTrace?: boolean
     requestId?: string | null
     status?: RequestStateStatus
     statusCode?: number | null
@@ -573,6 +570,7 @@ const emit = defineEmits<{
     routingGroupId?: string | null
     routingGroupName?: string | null
     responseTimeMs?: number | null
+    streamTiming?: RequestDetail['stream_timing']
     firstByteTimeMs?: number | null
     isStream?: boolean | null
     isWebSocket?: boolean | null
@@ -778,6 +776,7 @@ function emitDetailRequestState(nextDetail: RequestDetail) {
     routingGroupId: nextDetail.routing_group_id ?? null,
     routingGroupName: nextDetail.routing_group_name ?? null,
     responseTimeMs: nextDetail.response_time_ms ?? undefined,
+    streamTiming: nextDetail.stream_timing,
     firstByteTimeMs: nextDetail.first_byte_time_ms ?? null,
     isStream: nextDetail.is_stream ?? null,
     isWebSocket: nextDetail.is_websocket ?? null,
@@ -829,6 +828,7 @@ function handleTraceState(state: {
   emit('requestState', {
     id,
     requestId: detail.value?.request_id || detail.value?.id || null,
+    fromCandidateTrace: true,
     status: imageFailed ? 'failed' : status,
     statusCode: state.statusCode ?? undefined,
     responseTimeMs: state.latencyMs ?? undefined,
@@ -871,22 +871,6 @@ const displayInputTokens = computed(() => {
     cache_read_input_tokens: detail.value.cache_read_input_tokens,
     api_format: detail.value.api_format,
     endpoint_api_format: detail.value.endpoint_api_format,
-  })
-})
-
-const detailOutputTokens = computed(() => {
-  if (!detail.value) return 0
-  return detail.value.tokens?.output ?? detail.value.output_tokens ?? 0
-})
-
-const detailOutputRate = computed(() => {
-  if (!detail.value) return null
-  return getDisplayOutputRate({
-    output_tokens: detailOutputTokens.value,
-    response_time_ms: detail.value.response_time_ms,
-    first_byte_time_ms: detail.value.first_byte_time_ms,
-    is_stream: detail.value.is_stream,
-    upstream_is_stream: detail.value.upstream_is_stream,
   })
 })
 

@@ -10193,7 +10193,18 @@ DO UPDATE SET
     ELSE EXCLUDED.first_byte_time_ms
   END,
   status = 'streaming',
-  request_metadata = COALESCE("usage".request_metadata, EXCLUDED.request_metadata),
+  request_metadata = CASE
+    WHEN EXCLUDED.request_metadata->'stream_timing'->>'first_output_observed' = 'true'
+      OR EXCLUDED.request_metadata #> '{stream_timing,confirmed_elapsed_ms}' IS NOT NULL
+      THEN jsonb_set(COALESCE("usage".request_metadata, EXCLUDED.request_metadata)::jsonb,
+        '{stream_timing}', COALESCE((COALESCE("usage".request_metadata, EXCLUDED.request_metadata)->'stream_timing')::jsonb, '{}'::jsonb)
+          || CASE WHEN EXCLUDED.request_metadata->'stream_timing'->>'first_output_observed' = 'true'
+               THEN (EXCLUDED.request_metadata->'stream_timing')::jsonb ELSE '{}'::jsonb END
+          || jsonb_strip_nulls(jsonb_build_object('confirmed_elapsed_ms', GREATEST(
+               ("usage".request_metadata #> '{stream_timing,confirmed_elapsed_ms}')::jsonb,
+               (EXCLUDED.request_metadata #> '{stream_timing,confirmed_elapsed_ms}')::jsonb))))::json
+    ELSE COALESCE("usage".request_metadata, EXCLUDED.request_metadata)
+  END,
   updated_at_unix_secs = GREATEST(
     COALESCE(NULLIF("usage".updated_at_unix_secs, 0), 0),
     COALESCE(NULLIF(EXCLUDED.updated_at_unix_secs, 0), 0),
@@ -11047,6 +11058,35 @@ impl UsageReadRepository for SqlxUsageReadRepository {
 
 #[async_trait]
 impl UsageWriteRepository for SqlxUsageReadRepository {
+    async fn update_active_stream_timing(
+        &self,
+        request_id: &str,
+        timing: &serde_json::Value,
+    ) -> Result<(), DataLayerError> {
+        sqlx::query(
+            r#"
+            UPDATE usage SET request_metadata = jsonb_set(
+                COALESCE(request_metadata::jsonb, '{}'::jsonb), '{stream_timing}',
+                $2::jsonb || jsonb_strip_nulls(jsonb_build_object(
+                    'started_at_unix_ms', request_metadata #> '{stream_timing,started_at_unix_ms}',
+                    'client_upload_ms', request_metadata #> '{stream_timing,client_upload_ms}',
+                    'confirmed_elapsed_ms', GREATEST(
+                        (request_metadata #> '{stream_timing,confirmed_elapsed_ms}')::jsonb,
+                        $2::jsonb->'confirmed_elapsed_ms')
+                ))
+            )::json
+            WHERE request_id = $1 AND billing_status = 'pending'
+                AND status IN ('pending', 'streaming') AND finalized_at IS NULL
+        "#,
+        )
+        .bind(request_id)
+        .bind(timing)
+        .execute(&self.pool)
+        .await
+        .map_postgres_err()?;
+        Ok(())
+    }
+
     fn supports_first_byte_usage_fast_path(&self) -> bool {
         true
     }

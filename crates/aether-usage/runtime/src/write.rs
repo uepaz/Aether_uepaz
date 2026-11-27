@@ -1125,23 +1125,36 @@ pub fn build_sync_terminal_usage_seed(
     let derived_standardized_usage = provider_response_full
         .as_ref()
         .map(|response| map_usage_from_response(response, context_seed.provider_contract.as_str()));
-    // Context usage here is Kiro's locally simulated input/cache usage. A
-    // standard response may still contribute independently reported output.
-    let token_measurement_source =
-        if standardized_usage.is_some() && context_seed.token_measurement_source != "estimated" {
-            if derived_standardized_usage
-                .as_ref()
-                .is_some_and(|usage| usage.output_tokens > 0 || usage.reasoning_tokens > 0)
+    let (standardized_usage, token_measurement_source) = match standardized_usage {
+        // A failed stream is recorded as a sync error, but may already have reported real usage.
+        Some(usage) if usage.token_source == Some(aether_contracts::UsageTokenSource::Reported) => {
+            (Some(usage), "reported")
+        }
+        context_usage => {
+            // Kiro may simulate input/cache while the provider separately reports output.
+            let source = if context_usage.is_some()
+                && context_seed.token_measurement_source != "estimated"
             {
-                "mixed"
+                if derived_standardized_usage
+                    .as_ref()
+                    .is_some_and(|usage| usage.output_tokens > 0 || usage.reasoning_tokens > 0)
+                {
+                    "mixed"
+                } else {
+                    "estimated"
+                }
             } else {
-                "estimated"
-            }
-        } else {
-            context_seed.token_measurement_source
-        };
-    let standardized_usage =
-        merge_standardized_usage_with_context_cache(standardized_usage, derived_standardized_usage);
+                context_seed.token_measurement_source
+            };
+            (
+                merge_standardized_usage_with_context_cache(
+                    context_usage,
+                    derived_standardized_usage,
+                ),
+                source,
+            )
+        }
+    };
     let terminal_state = infer_sync_terminal_state(
         report_kind.as_str(),
         status_code,
@@ -1646,6 +1659,10 @@ fn build_lifecycle_usage_record_owned(
         request_metadata,
         ..
     } = seed;
+    let mut request_metadata = request_metadata;
+    if is_stream {
+        mark_first_output_observed(&mut request_metadata, first_byte_time_ms);
+    }
     let routing = merge_routing_seed_with_metadata_owned(routing, request_metadata.as_ref());
     let body_refs = merge_body_refs_seed_with_metadata_owned(
         UsageBodyRefsSeed::default(),
@@ -1729,6 +1746,14 @@ fn build_lifecycle_usage_record_owned(
     })
 }
 
+fn mark_first_output_observed(metadata: &mut Option<Value>, first_byte_time_ms: Option<u64>) {
+    if first_byte_time_ms.is_some() {
+        if let Some(timing) = metadata.as_mut().and_then(|m| m.get_mut("stream_timing")) {
+            timing["first_output_observed"] = Value::Bool(true);
+        }
+    }
+}
+
 fn build_lifecycle_usage_record_impl(
     seed: &LifecycleUsageSeed,
     options: LifecycleUsageRecordOptions,
@@ -1749,11 +1774,14 @@ fn build_lifecycle_usage_record_impl(
         &UsageBodyRefsSeed::default(),
         seed.request_metadata.as_ref(),
     );
-    let request_metadata = if trusted_request_metadata {
+    let mut request_metadata = if trusted_request_metadata {
         seed.request_metadata.clone()
     } else {
         sanitize_usage_request_metadata_ref(seed.request_metadata.as_ref())
     };
+    if seed.is_stream {
+        mark_first_output_observed(&mut request_metadata, first_byte_time_ms);
+    }
 
     Ok(UpsertUsageRecord {
         capture_retention: Default::default(),
@@ -2281,6 +2309,14 @@ fn build_runtime_request_metadata_seed_from_parts(
     provider_request_body_base64: Option<&str>,
 ) -> Option<Value> {
     let mut metadata = Map::new();
+    if plan.stream {
+        let timing = context
+            .and_then(|c| c.get("stream_timing"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        metadata.insert("stream_timing".into(), timing);
+    }
+
     // Lifecycle writes need the same immutable routing and billing identity as terminal
     // writes, without retaining the larger report-context payloads.
     let routing_snapshot = Map::from_iter(
@@ -2830,6 +2866,20 @@ fn apply_standardized_usage_seed(
         data.total_tokens = Some(total_tokens);
     }
     apply_standardized_usage_dimensions_seed(usage, data);
+}
+
+pub fn apply_reported_failure_usage(data: &mut UsageEventData, usage: &StandardizedUsage) {
+    if usage.token_source != Some(aether_contracts::UsageTokenSource::Reported) {
+        return;
+    }
+    if let Some(tokens) = reported_usage_snapshot(Some(usage), "reported") {
+        apply_standardized_usage_seed(usage, data, "reported");
+        let metadata = data
+            .request_metadata
+            .get_or_insert_with(|| serde_json::json!({}));
+        metadata[aether_data_contracts::repository::usage::REPORTED_USAGE_METADATA_KEY] =
+            serde_json::to_value(tokens).expect("reported usage serializes");
+    }
 }
 
 fn reported_usage_snapshot(
@@ -6520,6 +6570,29 @@ mod tests {
                 .and_then(Value::as_str),
             Some("internal")
         );
+        assert!(aether_data_contracts::repository::usage::reported_usage(
+            event.data.request_metadata.as_ref()
+        )
+        .is_none());
+
+        // The error body contains no counts. A separate upstream usage observation can settle it.
+        let context = build_terminal_usage_context_seed(&plan, payload.report_context.as_ref());
+        let mut seed = build_sync_terminal_usage_payload_seed(&payload);
+        seed.standardized_usage = Some(StandardizedUsage {
+            token_source: Some(aether_contracts::UsageTokenSource::Reported),
+            input_tokens: 20,
+            output_tokens: 1,
+            ..Default::default()
+        });
+        let event =
+            build_terminal_usage_event_from_seed(build_sync_terminal_usage_seed(context, seed))
+                .unwrap();
+        assert_eq!(event.event_type, UsageEventType::Failed);
+        let reported = aether_data_contracts::repository::usage::reported_usage(
+            event.data.request_metadata.as_ref(),
+        )
+        .unwrap();
+        assert_eq!((reported.input_tokens, reported.output_tokens), (20, 1));
     }
 
     #[test]

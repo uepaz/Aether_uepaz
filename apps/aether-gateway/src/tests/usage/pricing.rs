@@ -12,6 +12,7 @@ use super::{
 };
 use crate::tests::{execution_request_id, response_request_id};
 use aether_data::repository::billing::InMemoryBillingReadRepository;
+use aether_data::repository::settlement::InMemorySettlementRepository;
 use aether_data::repository::wallet::{InMemoryWalletRepository, StoredWalletSnapshot};
 use aether_data_contracts::repository::billing::StoredBillingModelContext;
 use aether_data_contracts::repository::usage::StoredRequestUsageAudit;
@@ -420,27 +421,59 @@ async fn start_local_billing_gateway(
     user_id: &str,
     execution_runtime: Router,
 ) -> StartedGateway {
+    start_local_billing_gateway_for_client(
+        spec,
+        spec.api_format,
+        client_api_key,
+        auth_api_key_id,
+        user_id,
+        execution_runtime,
+        None,
+    )
+    .await
+}
+
+async fn start_local_billing_gateway_for_client(
+    spec: ProviderSpec,
+    client_format: &'static str,
+    client_api_key: &str,
+    auth_api_key_id: &str,
+    user_id: &str,
+    execution_runtime: Router,
+    settlement_wallet: Option<Arc<InMemoryWalletRepository>>,
+) -> StartedGateway {
     let usage_repository = Arc::new(InMemoryUsageReadRepository::default());
     let request_candidate_repository = Arc::new(InMemoryRequestCandidateRepository::default());
     let auth_repository = Arc::new(InMemoryAuthApiKeySnapshotRepository::seed(vec![(
         Some(hash_api_key(client_api_key)),
-        sample_auth_snapshot(spec, auth_api_key_id, user_id),
+        sample_auth_snapshot(
+            ProviderSpec {
+                api_format: client_format,
+                ..spec
+            },
+            auth_api_key_id,
+            user_id,
+        ),
     )]));
     let candidate_selection_repository =
         Arc::new(InMemoryMinimalCandidateSelectionReadRepository::seed(vec![
             sample_candidate_row(spec),
         ]));
+    let mut provider = sample_provider_catalog_provider(spec);
+    provider.enable_format_conversion = client_format != spec.api_format;
     let provider_catalog_repository = Arc::new(InMemoryProviderCatalogReadRepository::seed(
-        vec![sample_provider_catalog_provider(spec)],
+        vec![provider],
         vec![sample_provider_catalog_endpoint(spec)],
         vec![sample_provider_catalog_key(spec)],
     ));
     let billing_repository = Arc::new(InMemoryBillingReadRepository::seed(vec![
         sample_billing_context(spec),
     ]));
-    let wallet_repository = Arc::new(InMemoryWalletRepository::seed(vec![
-        sample_wallet_snapshot(user_id),
-    ]));
+    let wallet_repository = settlement_wallet.clone().unwrap_or_else(|| {
+        Arc::new(InMemoryWalletRepository::seed(vec![
+            sample_wallet_snapshot(user_id),
+        ]))
+    });
 
     let (execution_runtime_url, execution_runtime_handle) = start_server(execution_runtime).await;
     let data_state = GatewayDataState::with_auth_candidate_selection_provider_catalog_request_candidates_usage_billing_and_wallet_for_tests(
@@ -453,6 +486,13 @@ async fn start_local_billing_gateway(
         wallet_repository,
         DEVELOPMENT_ENCRYPTION_KEY,
     );
+    let data_state = if let Some(wallet) = settlement_wallet {
+        data_state.with_settlement_writer_for_tests(Arc::new(
+            InMemorySettlementRepository::from_wallet_repository(wallet),
+        ))
+    } else {
+        data_state
+    };
     let gateway_state = build_state_with_execution_runtime_override(execution_runtime_url)
         .with_data_state_for_tests(data_state)
         .with_usage_runtime_for_tests(UsageRuntimeConfig {
@@ -598,6 +638,175 @@ fn assert_cost_close(actual: f64, expected: f64) {
         (actual - expected).abs() < 1e-9,
         "expected cost {expected}, got {actual}"
     );
+}
+
+#[test]
+fn gateway_bills_reported_usage_when_responses_output_cannot_be_converted_to_gemini() {
+    run_async_test_on_large_stack("gemini-response-conversion-billing", async {
+        use super::{WalletLookupKey, WalletReadRepository};
+        use base64::Engine as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let unknown = json!({"type":"future_output","id":"item_1","payload":"provider-only"});
+        let measured = json!({"id":"resp_123","object":"response","status":"completed",
+            "output":[unknown], "usage":{"input_tokens":1000,"output_tokens":100,"total_tokens":1100,
+                "input_tokens_details":{"cached_tokens":100}}});
+        let mut mixed = measured.clone();
+        mixed["output"].as_array_mut().unwrap().push(json!({
+            "type":"message","role":"assistant","content":[{"type":"output_text","text":"usable answer"}]
+        }));
+        let json_reply = |body: Value| {
+            json!({"status_code":200,"headers":{"content-type":"application/json"},
+            "body":{"json_body":body}})
+        };
+        let sse_reply = |terminal_usage: Option<&Value>| {
+            let item = json!({"type":"response.output_item.done","output_index":0,"item":unknown});
+            let mut terminal =
+                json!({"id":"resp_123","object":"response","status":"completed","output":[]});
+            if let Some(usage) = terminal_usage {
+                terminal["usage"] = usage.clone();
+            }
+            let end = json!({"type":"response.completed","response":terminal});
+            let sse = format!("data: {item}\n\ndata: {end}\n\n");
+            json!({"status_code":200,"headers":{"content-type":"text/event-stream"},
+                "body":{"body_bytes_b64":base64::engine::general_purpose::STANDARD.encode(sse)}})
+        };
+        let tokens = Some((1000u64, 100u64, 100u64)); // input, output, cached input
+        let cases = [
+            (
+                json_reply(measured.clone()),
+                StatusCode::BAD_GATEWAY,
+                tokens,
+            ),
+            (sse_reply(None), StatusCode::BAD_GATEWAY, None),
+            (
+                sse_reply(measured.get("usage")),
+                StatusCode::BAD_GATEWAY,
+                tokens,
+            ),
+            (json_reply(mixed), StatusCode::OK, tokens),
+            (
+                json_reply(json!({"usage":{"input_tokens":1000}})),
+                StatusCode::BAD_GATEWAY,
+                Some((1000, 0, 0)),
+            ),
+        ];
+        let replies: Vec<_> = cases.iter().map(|(reply, _, _)| reply.clone()).collect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let upstream_calls = Arc::clone(&calls);
+        let runtime = Router::new().route(
+            "/v1/execute/sync",
+            any(move |request: Request| {
+                let mut reply = replies[upstream_calls.fetch_add(1, Ordering::SeqCst)].clone();
+                async move {
+                    reply["request_id"] = json!(execution_request_id(request).await);
+                    Json(reply)
+                }
+            }),
+        );
+        let user_id = "conversion-billing-user";
+        let wallet = Arc::new(InMemoryWalletRepository::seed(vec![
+            sample_wallet_snapshot(user_id),
+        ]));
+        let gateway = start_local_billing_gateway_for_client(
+            ProviderSpec {
+                api_format: "openai:responses",
+                ..OPENAI_SPEC
+            },
+            "gemini:generate_content",
+            "conversion-key",
+            "conversion-key-id",
+            user_id,
+            runtime,
+            Some(Arc::clone(&wallet)),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let mut expected_wallet_charge = 0.0;
+        for (index, (_, expected_status, expected_usage)) in cases.into_iter().enumerate() {
+            let response = client
+                .post(format!(
+                    "{}/v1beta/models/gpt-5:generateContent",
+                    gateway.gateway_url
+                ))
+                .header("x-goog-api-key", "conversion-key")
+                .json(&json!({"contents":[{"role":"user","parts":[{"text":"hello"}]}]}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let request_id = response_request_id(response.headers());
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(status, expected_status, "{body}");
+            if expected_status.is_success() {
+                assert_eq!(
+                    body["candidates"][0]["content"]["parts"],
+                    json!([{"text":"usable answer"}])
+                );
+            } else {
+                assert_eq!(body["error"]["code"], 502);
+                assert!(body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("could not be converted"));
+            }
+            assert!(!body.to_string().contains("provider-only"));
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                index + 1,
+                "unexpected upstream retry"
+            );
+            let usage = wait_for_usage_status(
+                gateway.usage_repository.as_ref(),
+                &request_id,
+                if expected_status.is_success() {
+                    "completed"
+                } else {
+                    "failed"
+                },
+            )
+            .await;
+            assert_eq!(usage.status_code, Some(status.as_u16()));
+            let metadata = usage.request_metadata.as_ref().unwrap();
+            if !expected_status.is_success() {
+                assert_eq!(
+                    metadata["analytics_failure"]["reason"],
+                    "response_conversion_failed"
+                );
+            }
+            if let Some((input, output, cached)) = expected_usage {
+                assert_eq!(metadata["reported_usage"]["input_tokens"], input);
+                assert_eq!(metadata["reported_usage"]["output_tokens"], output);
+                assert_eq!(metadata["reported_usage"]["cache_read_tokens"], cached);
+                let charge = billed_cost(input - cached, INPUT_PRICE_PER_1M)
+                    + billed_cost(cached, CACHE_READ_PRICE_PER_1M)
+                    + billed_cost(output, OUTPUT_PRICE_PER_1M);
+                assert_cost_close(usage.total_cost_usd, charge);
+                expected_wallet_charge += charge;
+            } else {
+                assert!(metadata.get("reported_usage").is_none());
+                assert_cost_close(usage.total_cost_usd, 0.0);
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let account = wallet
+                    .find(WalletLookupKey::UserId(user_id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if account.total_consumed >= expected_wallet_charge - 1e-9 {
+                    assert_cost_close(account.total_consumed, expected_wallet_charge);
+                    assert_cost_close(account.balance, 10.0 - expected_wallet_charge);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reported usage should settle against the wallet");
+        gateway.shutdown();
+    });
 }
 
 fn assert_usage_and_pricing(
@@ -967,6 +1176,21 @@ async fn gateway_records_openai_stream_usage_and_pricing_with_cache_tokens_impl(
         wait_for_usage_status(gateway.usage_repository.as_ref(), &request_id, "completed").await;
     assert!(stored_usage.is_stream);
     assert_usage_and_pricing(&stored_usage, expected, 31, Some(11));
+    let timing = stored_usage
+        .stream_timing()
+        .expect("the gateway observed this HTTP request");
+    let ingress = timing["client_upload_ms"]
+        .as_u64()
+        .expect("inbound body was read");
+    assert!(timing.get("upload_ms").is_none());
+    let forward = timing["forward_start_ms"]
+        .as_u64()
+        .expect("runtime dispatch");
+    let wait = timing["first_text_wait_ms"]
+        .as_u64()
+        .expect("first visible text");
+    assert!(forward >= ingress);
+    assert!(timing["total_ms"].as_u64().unwrap() >= forward + wait);
     assert_candidate_success(gateway.request_candidate_repository.as_ref(), &request_id).await;
 
     gateway.shutdown();

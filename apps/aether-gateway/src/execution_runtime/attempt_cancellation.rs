@@ -214,7 +214,7 @@ async fn settle_cancelled_attempt(
 
 impl Drop for AttemptCancellationGuard {
     fn drop(&mut self) {
-        let Some(armed) = self.armed.take() else {
+        let Some(mut armed) = self.armed.take() else {
             return;
         };
         if self
@@ -225,6 +225,11 @@ impl Drop for AttemptCancellationGuard {
             return;
         }
         let state = self.state.clone();
+        // Snapshot while this attempt still owns the live timings, before asynchronous settlement.
+        if let (Some(diagnostics), Some(seed)) = (&armed.request_diagnostics, &mut armed.usage_seed)
+        {
+            diagnostics.snapshot_http_terminal_progress(&mut seed.request_metadata);
+        }
         let error_type = self.error_type;
         let error_message = self.error_message;
         // `Drop` cannot await, and the settlement writes touch the database.
@@ -399,7 +404,11 @@ mod tests {
         )
         .await;
 
-        {
+        let sent_ms = crate::request_diagnostics::scope_request_diagnostics(async {
+            let accepted = Instant::now() - Duration::from_secs(1);
+            crate::request_diagnostics::record_request_accepted_at(accepted);
+            let diagnostics = current_request_diagnostics().unwrap();
+            diagnostics.set_http_timing_publisher(|_| {});
             let mut guard =
                 AttemptCancellationGuard::disarmed(&state, TEST_ERROR_TYPE, TEST_ERROR_MESSAGE);
             guard.arm(
@@ -409,7 +418,16 @@ mod tests {
                 candidate_started_unix_ms,
                 Instant::now(),
             );
-        }
+            let upload = diagnostics
+                .start_http_forward(Instant::now(), true)
+                .unwrap();
+            upload.flushed();
+            let sent = upload.sent_at().unwrap();
+            upload.observe_output(sent + Duration::from_millis(25), false);
+            drop(guard);
+            sent.duration_since(accepted).as_millis() as u64
+        })
+        .await;
 
         let usage = wait_for_usage_status(
             usage_repository.as_ref(),
@@ -422,6 +440,12 @@ mod tests {
         assert_eq!(usage.status_code, Some(CLIENT_CANCELLED_STATUS_CODE));
         assert_eq!(usage.error_category.as_deref(), Some("cancelled"));
         assert!(usage.response_time_ms.is_some());
+        let timing = &usage.request_metadata.as_ref().unwrap()["stream_timing"];
+        assert_eq!(timing["upload_ms"], sent_ms);
+        assert_eq!(timing["first_output_wait_ms"], 25);
+        assert!(timing.get("first_text_wait_ms").is_none());
+        assert!(timing.get("total_ms").is_none());
+        assert!(timing.get("upload_tracking").is_none());
 
         let candidates = request_candidate_repository
             .list_by_request_id("stream-cancel-guard-request")

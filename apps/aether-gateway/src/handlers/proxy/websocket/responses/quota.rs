@@ -311,7 +311,7 @@ pub(super) async fn retry_active_turn_after_quota_exhaustion(
         adapter,
         plan_usage_permit.as_ref(),
         |send_state| {
-            turn.record_upstream_request_state(send_state);
+            turn.record_upstream_request_state(state, send_state);
             if send_state == UpstreamRequestState::PossiblySent {
                 retry.hand_off_usage();
             }

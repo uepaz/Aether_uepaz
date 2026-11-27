@@ -1,3 +1,5 @@
+mod measured_http1;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error as _;
@@ -162,6 +164,8 @@ struct DirectHyperH2cClientCacheKey {
 
 struct DirectReqwestClientCacheEntry {
     clients: Vec<reqwest::Client>,
+    measured_http1: Vec<Arc<OnceLock<measured_http1::Client>>>,
+    next_measured_http1: usize,
     next: AtomicU64,
     target_len: usize,
     warming: bool,
@@ -172,6 +176,8 @@ impl DirectReqwestClientCacheEntry {
     fn new(clients: Vec<reqwest::Client>, target_len: usize, warming: bool) -> Self {
         Self {
             clients,
+            measured_http1: Vec::new(),
+            next_measured_http1: 0,
             next: AtomicU64::new(0),
             target_len: target_len.max(1),
             warming,
@@ -1195,7 +1201,7 @@ struct TunnelTimeoutMetadata {
 
 pub(crate) enum DirectUpstreamResponse {
     Reqwest(reqwest::Response),
-    HyperH2c(hyper::Response<HyperIncomingBody>),
+    Hyper(hyper::Response<HyperIncomingBody>),
     BrowserWreq(wreq::Response),
     LocalTunnel(tunnel::DirectRelayResponse),
 }
@@ -1209,7 +1215,7 @@ pub(crate) fn direct_upstream_response_byte_stream(
             .bytes_stream()
             .map(|item| item.map_err(|err| format_upstream_request_error(&err)))
             .boxed(),
-        DirectUpstreamResponse::HyperH2c(response) => response
+        DirectUpstreamResponse::Hyper(response) => response
             .into_body()
             .into_data_stream()
             .map(|item| item.map_err(|err| format_hyper_error_chain(&err)))
@@ -1247,6 +1253,7 @@ pub(crate) struct DirectUpstreamStreamExecution {
     pub(crate) provider_api_format: String,
     pub(crate) stream_summary_report_context: Value,
     pub(crate) prefetched_body: VecDeque<Result<Bytes, String>>,
+    pub(crate) prefetched_arrivals: VecDeque<Instant>,
     pub(crate) stream_precommit_committed: bool,
     pub(crate) response: DirectUpstreamResponse,
     pub(crate) started_at: Instant,
@@ -1290,7 +1297,7 @@ impl DirectSyncExecutionRuntime {
         let request_started_at_unix_ms = crate::clock::current_unix_ms();
         let request_order_id = uuid::Uuid::now_v7().to_string();
         with_non_stream_total_timeout(plan, async move {
-            let response = send_request_inner(plan, body_bytes, false).await?;
+            let response = send_request_inner(plan, body_bytes, false, None).await?;
             let ttfb_ms = started_at.elapsed().as_millis() as u64;
             let response_headers_observed_at_unix_ms = crate::clock::current_unix_ms();
             let status_code = response.status_code();
@@ -1356,7 +1363,8 @@ impl DirectSyncExecutionRuntime {
         let started_at = Instant::now();
         let request_started_at_unix_ms = crate::clock::current_unix_ms();
         let request_order_id = uuid::Uuid::now_v7().to_string();
-        let response = send_request(plan, body_bytes).await?;
+        let diagnostics = crate::request_diagnostics::current_request_diagnostics();
+        let response = send_request_inner(plan, body_bytes, true, diagnostics.as_ref()).await?;
         observe_gateway_stage_ms(
             "direct_send_headers",
             started_at.elapsed().as_millis() as u64,
@@ -1377,6 +1385,7 @@ impl DirectSyncExecutionRuntime {
             provider_api_format: plan.provider_api_format.clone(),
             stream_summary_report_context,
             prefetched_body: VecDeque::new(),
+            prefetched_arrivals: VecDeque::new(),
             stream_precommit_committed: false,
             response: response.into_direct_upstream_response(),
             started_at,
@@ -1498,6 +1507,7 @@ pub(crate) async fn execute_stream_plan_via_local_tunnel(
     let started_at = Instant::now();
     let request_started_at_unix_ms = crate::clock::current_unix_ms();
     let request_order_id = uuid::Uuid::now_v7().to_string();
+    crate::request_diagnostics::start_http_forward(false);
     let response = state
         .tunnel
         .open_direct_relay_stream(
@@ -1525,6 +1535,7 @@ pub(crate) async fn execute_stream_plan_via_local_tunnel(
         provider_api_format: plan.provider_api_format.clone(),
         stream_summary_report_context: build_stream_summary_report_context(plan),
         prefetched_body: VecDeque::new(),
+        prefetched_arrivals: VecDeque::new(),
         stream_precommit_committed: false,
         response: DirectUpstreamResponse::LocalTunnel(response),
         started_at,
@@ -1832,13 +1843,30 @@ pub(crate) async fn send_request(
     plan: &ExecutionPlan,
     body_bytes: Vec<u8>,
 ) -> Result<DirectHttpResponse, ExecutionRuntimeTransportError> {
-    send_request_inner(plan, body_bytes, true).await
+    send_request_inner(plan, body_bytes, true, None).await
+}
+
+pub(crate) fn can_measure_stream_upload(plan: &ExecutionPlan) -> bool {
+    let controls = direct_reqwest_effective_transport_controls(
+        plan,
+        resolve_execution_transport_controls(&plan.headers),
+    );
+    plan.stream
+        && (controls.http1_only || transport_profile_http1_only(plan.transport_profile.as_ref()))
+        && controls.follow_redirects != Some(true)
+        && plan
+            .proxy
+            .as_ref()
+            .is_none_or(|proxy| proxy.enabled == Some(false))
+        && !transport_profile_uses_browser_wreq(plan.transport_profile.as_ref())
+        && !transport_profile_h2c_prior_knowledge(plan.transport_profile.as_ref())
 }
 
 async fn send_request_inner(
     plan: &ExecutionPlan,
     body_bytes: Vec<u8>,
     apply_request_total_timeout: bool,
+    diagnostics: Option<&Arc<crate::request_diagnostics::RequestDiagnostics>>,
 ) -> Result<DirectHttpResponse, ExecutionRuntimeTransportError> {
     validate_execution_upstream_url(plan.url.as_str())?;
     if let Some(detail) = gateway_frontdoor_self_loop_guard_error(plan.url.as_str()) {
@@ -1864,6 +1892,12 @@ async fn send_request_inner(
         prepare_started_at.elapsed().as_millis() as u64,
     );
 
+    let upload = diagnostics.and_then(|diagnostics| {
+        let tracks_write = can_measure_stream_upload(plan);
+        diagnostics
+            .start_http_forward(Instant::now(), tracks_write)
+            .filter(|_| tracks_write)
+    });
     if transport_profile_uses_browser_wreq(plan.transport_profile.as_ref()) {
         return send_via_browser_wreq_transport(
             plan,
@@ -1904,7 +1938,7 @@ async fn send_request_inner(
             stream_first_byte_timeout,
         )
         .await
-        .map(DirectHttpResponse::HyperH2c);
+        .map(DirectHttpResponse::Hyper);
     }
 
     let client_select_started_at = Instant::now();
@@ -1921,6 +1955,27 @@ async fn send_request_inner(
         client_select_started_at.elapsed().as_millis() as u64,
     );
     let request_build_started_at = Instant::now();
+    if let Some(upload) = upload {
+        let key = direct_reqwest_client_cache_key(
+            &plan.url,
+            &plan.key_id,
+            plan.timeouts.as_ref(),
+            None,
+            plan.transport_profile.as_ref(),
+            direct_transport_controls,
+        );
+        return measured_http1::send(
+            measured_http1::client(&key),
+            method,
+            &plan.url,
+            headers,
+            body_bytes,
+            upload,
+            stream_first_byte_timeout,
+        )
+        .await
+        .map(DirectHttpResponse::Hyper);
+    }
     let mut request = client.request(method, &plan.url);
     request = request.headers(headers).body(body_bytes);
     if let Some(timeout) = total_timeout {
@@ -1937,7 +1992,7 @@ async fn send_request_inner(
 
 pub(crate) enum DirectHttpResponse {
     Reqwest(reqwest::Response),
-    HyperH2c(hyper::Response<HyperIncomingBody>),
+    Hyper(hyper::Response<HyperIncomingBody>),
     BrowserWreq(wreq::Response),
 }
 
@@ -1945,7 +2000,7 @@ impl DirectHttpResponse {
     pub(crate) fn status_code(&self) -> u16 {
         match self {
             DirectHttpResponse::Reqwest(response) => response.status().as_u16(),
-            DirectHttpResponse::HyperH2c(response) => response.status().as_u16(),
+            DirectHttpResponse::Hyper(response) => response.status().as_u16(),
             DirectHttpResponse::BrowserWreq(response) => response.status().as_u16(),
         }
     }
@@ -1953,7 +2008,7 @@ impl DirectHttpResponse {
     pub(crate) fn headers(&self) -> BTreeMap<String, String> {
         match self {
             DirectHttpResponse::Reqwest(response) => collect_response_headers(response.headers()),
-            DirectHttpResponse::HyperH2c(response) => collect_response_headers(response.headers()),
+            DirectHttpResponse::Hyper(response) => collect_response_headers(response.headers()),
             DirectHttpResponse::BrowserWreq(response) => {
                 collect_response_headers(response.headers())
             }
@@ -1963,7 +2018,7 @@ impl DirectHttpResponse {
     pub(crate) fn content_length(&self) -> Option<u64> {
         let value = match self {
             DirectHttpResponse::Reqwest(response) => response.headers().get("content-length"),
-            DirectHttpResponse::HyperH2c(response) => response.headers().get("content-length"),
+            DirectHttpResponse::Hyper(response) => response.headers().get("content-length"),
             DirectHttpResponse::BrowserWreq(response) => response.headers().get("content-length"),
         }?;
         value.to_str().ok()?.trim().parse::<u64>().ok()
@@ -1985,7 +2040,7 @@ impl DirectHttpResponse {
                     .await
                     .map(|(body, _)| body)
             }
-            DirectHttpResponse::HyperH2c(response) => {
+            DirectHttpResponse::Hyper(response) => {
                 collect_hyper_stream_body(response, started_at, None, response_body_limit_bytes)
                     .await
                     .map(|(body, _)| body)
@@ -2022,7 +2077,7 @@ impl DirectHttpResponse {
                 )
                 .await
             }
-            DirectHttpResponse::HyperH2c(response) => {
+            DirectHttpResponse::Hyper(response) => {
                 collect_hyper_stream_body(
                     response,
                     started_at,
@@ -2046,7 +2101,7 @@ impl DirectHttpResponse {
     fn into_direct_upstream_response(self) -> DirectUpstreamResponse {
         match self {
             DirectHttpResponse::Reqwest(response) => DirectUpstreamResponse::Reqwest(response),
-            DirectHttpResponse::HyperH2c(response) => DirectUpstreamResponse::HyperH2c(response),
+            DirectHttpResponse::Hyper(response) => DirectUpstreamResponse::Hyper(response),
             DirectHttpResponse::BrowserWreq(response) => {
                 DirectUpstreamResponse::BrowserWreq(response)
             }
@@ -6683,6 +6738,7 @@ mod tests {
             ExecutionTransportControls::default(),
         );
         assert!(!controls.http1_only);
+        assert!(!super::can_measure_stream_upload(&plan));
 
         plan.transport_profile = None;
         if super::direct_reqwest_stream_http_mode() == super::DirectReqwestStreamHttpMode::Http1 {
@@ -6691,6 +6747,9 @@ mod tests {
                 ExecutionTransportControls::default(),
             );
             assert!(controls.http1_only);
+            assert!(super::can_measure_stream_upload(&plan));
+            plan.proxy = Some(tunnel_proxy_snapshot("http://127.0.0.1".into()));
+            assert!(!super::can_measure_stream_upload(&plan));
         }
     }
 

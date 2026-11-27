@@ -500,6 +500,7 @@ pub(crate) struct AttemptUsageTiming {
     pub(crate) request_started_at: Instant,
     pub(crate) first_client_event_at: Option<Instant>,
     pub(crate) finished_at: Instant,
+    pub(crate) stream_timing: Value,
 }
 
 pub(crate) enum AttemptUsageFinalization {
@@ -525,6 +526,7 @@ impl TerminalAttemptUsage {
             .request_metadata
             .get_or_insert_with(|| Value::Object(Map::new()));
         if let Some(metadata) = metadata.as_object_mut() {
+            metadata.insert("stream_timing".into(), self.timing.stream_timing);
             let elapsed = |at: Instant| {
                 at.saturating_duration_since(self.timing.request_started_at)
                     .as_millis() as u64
@@ -564,8 +566,12 @@ impl DeferredAttemptUsage {
         self.permits_replay
     }
 
-    pub(crate) fn record_client_event(&mut self) {
+    pub(crate) fn record_client_event(&mut self, terminal: bool) {
         if let Some(write) = self.write.as_mut() {
+            if terminal && write.timing.stream_timing.get("total_ms").is_none() {
+                write.timing.stream_timing["total_ms"] =
+                    Value::from(write.timing.request_started_at.elapsed().as_millis() as u64);
+            }
             write
                 .timing
                 .first_client_event_at
@@ -601,6 +607,10 @@ pub(crate) struct ExecutionAttemptLifecycle {
 }
 
 impl ExecutionAttemptLifecycle {
+    pub(crate) fn started_recorded(&self) -> bool {
+        self.started_recorded
+    }
+
     /// Writes the logical turn's pending usage (on first execution) and the
     /// current attempt's pending candidate.
     ///

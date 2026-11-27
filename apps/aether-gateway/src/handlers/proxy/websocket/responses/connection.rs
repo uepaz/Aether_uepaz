@@ -239,6 +239,7 @@ pub(super) async fn relay_bound_connection(
                     close_client_socket(client_socket, CLOSE_INTERNAL_ERROR, "upstream_receive_failed").await;
                     break;
                 };
+                let received_at = std::time::Instant::now();
                 let parsed_upstream_frame = match &upstream_message {
                     WreqWsMessage::Text(text) => {
                         ParsedResponsesWebSocketFrame::parse(text.as_str()).ok()
@@ -361,7 +362,7 @@ pub(super) async fn relay_bound_connection(
                             Some(frame) => bound
                                 .turn_state
                                 .attempt_mut()
-                                .and_then(|turn| turn.observe_upstream_frame(frame, adapter)),
+                                .and_then(|turn| turn.observe_upstream_frame(frame, adapter, received_at)),
                             None => {
                                 if let Some(turn) = bound.turn_state.attempt_mut() {
                                     turn.observe_invalid_upstream_text(text.as_str())
@@ -396,13 +397,7 @@ pub(super) async fn relay_bound_connection(
                 };
                 let mut quota_relay_action = classify_quota_relay(quota_facts);
                 // The original 429 is still internal while considering replay.
-                if quota_relay_action != QuotaRelayAction::AttemptTransparentRetry
-                    && matches!(
-                        observation,
-                        Some(ResponsesWebSocketTurnObservation::Started)
-                            | Some(ResponsesWebSocketTurnObservation::Terminal(_))
-                    )
-                {
+                if quota_relay_action != QuotaRelayAction::AttemptTransparentRetry {
                     if let Some(turn) = bound.turn_state.attempt_mut() {
                         turn.mark_stream_started(state).await;
                     }
@@ -588,11 +583,12 @@ pub(super) async fn relay_bound_connection(
                             }
                         };
                         if let Some(client_frame) = client_frame {
+                            let text = match &client_frame { AxumWsMessage::Text(t) => Some(t.clone()), _=> None };
                             match send_client_message(client_socket, client_frame).await {
                                 Ok(()) => {
                                     if let Some(frame) = parsed_upstream_frame.as_ref() {
                                         capture_delivered_event(
-                                            bound, quota_retry.as_mut(), frame.event(),
+                                            bound, quota_retry.as_mut(), frame.event(), text.as_ref().map(|s|s.as_str()),
                                         );
                                     }
                                 }
@@ -620,14 +616,15 @@ pub(super) async fn relay_bound_connection(
                                     break;
                                 }
                             };
+                            let wire = AxumWsMessage::Text(text.into());
                             match send_client_message(
                                 client_socket,
-                                AxumWsMessage::Text(text.into()),
+                                wire.clone(),
                             )
                             .await
                             {
                                 Ok(()) => {
-                                    capture_delivered_event(bound, quota_retry.as_mut(), event);
+                                    capture_delivered_event(bound, quota_retry.as_mut(), event,wire.to_text().ok());
                                 }
                                 Err(error) => {
                                     relay_send_error = Some(error);
@@ -757,11 +754,12 @@ fn capture_delivered_event(
     bound: &mut BoundResponsesConnection,
     quota_retry: Option<&mut QuotaRetry>,
     event: &Value,
+    wire: Option<&str>,
 ) {
     if let Some(turn) = bound.turn_state.attempt_mut() {
-        turn.capture_client_frame(event);
+        turn.capture_client_frame(event, wire);
     } else if let Some(retry) = quota_retry {
-        retry.record_client_event();
+        retry.record_client_event(super::frame::contains_terminal_event(event));
     }
 }
 

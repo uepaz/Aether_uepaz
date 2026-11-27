@@ -49,7 +49,11 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalResponse> {
     {
         return None;
     }
-    let (content, output_extensions) = openai_responses_output_to_canonical(body.get("output"))?;
+    let output_items = match body.get("output") {
+        Some(output) => output.as_array()?.as_slice(),
+        None => &[],
+    };
+    let (content, output_extensions) = openai_responses_output_to_canonical(output_items)?;
     let has_tool_use = content
         .iter()
         .any(|block| matches!(block, CanonicalContentBlock::ToolUse { .. }));
@@ -68,9 +72,11 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalResponse> {
             "id", "object", "model", "output", "usage", "status", "error",
         ],
     );
+    // Keep the source protocol recognizable even for a minimal usage-only reply.
+    let responses_extension =
+        canonical_extension_object_mut(&mut extensions, OPENAI_RESPONSES_EXTENSION_NAMESPACE);
     if let Some(raw_status) = body.get("status").cloned() {
-        canonical_extension_object_mut(&mut extensions, OPENAI_RESPONSES_EXTENSION_NAMESPACE)
-            .insert("raw_status".to_string(), raw_status);
+        responses_extension.insert("raw_status".to_string(), raw_status);
     }
     if let Some(raw_output) = body.get("output").cloned() {
         canonical_extension_object_mut(&mut extensions, "aether")
@@ -99,6 +105,28 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalResponse> {
         usage: openai_responses_usage_to_canonical(body.get("usage")),
         extensions,
     })
+}
+
+/// For a tolerant client projection, discard only items or parts the Responses parser
+/// cannot read. The finalizer retains the original response for reporting and billing.
+pub(crate) fn recover_partial_output(body: &Value) -> Option<CanonicalResponse> {
+    let mut projection = body.clone();
+    let items = projection.get_mut("output")?.as_array_mut()?;
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("message") {
+            if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+                parts.retain(|part| {
+                    crate::protocol::canonical::openai_responses_part_to_canonical_block(part)
+                        .is_some()
+                });
+            }
+        }
+        if openai_responses_output_to_canonical(std::slice::from_ref(item)).is_none() {
+            // A non-object parses as an unknown item, preserving indexes for the remaining calls.
+            *item = Value::Null;
+        }
+    }
+    from_raw(&projection)
 }
 
 fn openai_responses_incomplete_stop_reason(body: &Map<String, Value>) -> CanonicalStopReason {

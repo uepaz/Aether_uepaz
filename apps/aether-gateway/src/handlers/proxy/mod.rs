@@ -3439,32 +3439,50 @@ mod tests {
 
     #[tokio::test]
     async fn request_body_buffer_without_read_timeout_allows_slow_body_to_complete() {
-        let stream = async_stream::stream! {
-            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"{"));
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"}"));
-        };
-        let mut body = Some(Body::from_stream(stream));
-        let mut headers = HeaderMap::new();
+        crate::request_diagnostics::scope_request_diagnostics(async {
+            let diagnostics = crate::request_diagnostics::current_request_diagnostics().unwrap();
+            crate::request_diagnostics::record_request_accepted_at(std::time::Instant::now());
+            let while_uploading = Arc::clone(&diagnostics);
+            let stream = async_stream::stream! {
+                yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"{"));
+                let mut partial = json!({});
+                while_uploading.attach_client_upload_time(&mut partial);
+                assert!(partial.get("client_upload_ms").is_none());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                yield Ok::<Bytes, std::io::Error>(Bytes::from_static(b"}"));
+            };
+            let mut body = Some(Body::from_stream(stream));
+            let mut headers = HeaderMap::new();
 
-        let buffered = tokio::time::timeout(
-            Duration::from_secs(1),
-            buffer_and_normalize_request_body(
-                &mut body,
-                &mut headers,
-                "test owns body",
-                "trace-body-no-timeout",
-                &Method::POST,
-                "/v1/responses",
-                "test",
-                RequestBodyBufferPolicy::for_tests_without_read_timeout(1024),
-            ),
-        )
-        .await
-        .expect("test body should finish")
-        .expect("disabled read timeout should allow a slow body");
+            let buffered = tokio::time::timeout(
+                Duration::from_secs(1),
+                buffer_and_normalize_request_body(
+                    &mut body,
+                    &mut headers,
+                    "test owns body",
+                    "trace-body-no-timeout",
+                    &Method::POST,
+                    "/v1/responses",
+                    "test",
+                    RequestBodyBufferPolicy::for_tests_without_read_timeout(1024),
+                ),
+            )
+            .await
+            .expect("test body should finish")
+            .expect("disabled read timeout should allow a slow body");
 
-        assert_eq!(buffered.as_ref(), b"{}");
+            assert_eq!(buffered.as_ref(), b"{}");
+            let mut completed = json!({});
+            diagnostics.attach_client_upload_time(&mut completed);
+            assert!(completed["client_upload_ms"].as_u64().unwrap() >= 20);
+            assert!(completed.get("upload_ms").is_none());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            crate::request_diagnostics::record_client_body_received();
+            let mut repeated = json!({});
+            diagnostics.attach_client_upload_time(&mut repeated);
+            assert_eq!(completed, repeated);
+        })
+        .await;
     }
 
     #[tokio::test]

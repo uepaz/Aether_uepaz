@@ -819,7 +819,7 @@ async fn forward_pinned_continuation(
         upstream,
         WreqWsMessage::text(outbound),
         plan_usage_permit.as_ref(),
-        |request_state| turn.record_upstream_request_state(request_state),
+        |request_state| turn.record_upstream_request_state(state, request_state),
     )
     .await
     {
@@ -1066,7 +1066,7 @@ async fn forward_replanned_response_create(
             upstream,
             WreqWsMessage::text(outbound),
             plan_usage_permit.as_ref(),
-            |request_state| turn.record_upstream_request_state(request_state),
+            |request_state| turn.record_upstream_request_state(state, request_state),
         )
         .await
         {
@@ -1153,7 +1153,7 @@ async fn forward_replanned_response_create(
         &client_event,
         adapter,
         plan_usage_permit.as_ref(),
-        |request_state| turn.record_upstream_request_state(request_state),
+        |request_state| turn.record_upstream_request_state(state, request_state),
     )
     .await
     {

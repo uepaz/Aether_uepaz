@@ -3172,8 +3172,49 @@ fn merge_usage_status_code(
     incoming_status_code
 }
 
+fn retain_confirmed_elapsed(stored: &Value, next: &mut Value) {
+    if let Some(previous) = stored["confirmed_elapsed_ms"].as_u64() {
+        if next["confirmed_elapsed_ms"]
+            .as_u64()
+            .is_none_or(|ms| ms < previous)
+        {
+            next["confirmed_elapsed_ms"] = previous.into();
+        }
+    }
+}
+
 #[async_trait]
 impl UsageWriteRepository for InMemoryUsageReadRepository {
+    async fn update_active_stream_timing(
+        &self,
+        request_id: &str,
+        timing: &serde_json::Value,
+    ) -> Result<(), DataLayerError> {
+        let mut rows = self.by_request_id.write().expect("usage repository lock");
+        let Some(row) = rows.get_mut(request_id) else {
+            return Ok(());
+        };
+        if row.billing_status != "pending"
+            || !matches!(row.status.as_str(), "pending" | "streaming")
+            || row.finalized_at_unix_secs.is_some()
+        {
+            return Ok(());
+        }
+        let metadata = row
+            .request_metadata
+            .get_or_insert_with(|| serde_json::json!({}));
+        let stored = &mut metadata["stream_timing"];
+        let mut next = timing.clone();
+        for key in ["started_at_unix_ms", "client_upload_ms"] {
+            if let Some(value) = stored.get(key) {
+                next[key] = value.clone();
+            }
+        }
+        retain_confirmed_elapsed(stored, &mut next);
+        *stored = next;
+        Ok(())
+    }
+
     fn supports_first_byte_usage_fast_path(&self) -> bool {
         // The in-memory repository only implements the general merge path. Do not advertise the
         // lightweight path, whose metadata contract is backend-specific and would replace a
@@ -3289,6 +3330,28 @@ impl UsageWriteRepository for InMemoryUsageReadRepository {
             capture_usage.provider_request_body_state == Some(UsageBodyCaptureState::None);
         let replace_routing_snapshot = usage_status_is_finalized(&usage.status);
         let mut incoming_request_metadata = capture_usage.request_metadata.clone();
+        if !replace_routing_snapshot {
+            let previous = existing
+                .as_ref()
+                .and_then(|row| row.request_metadata.as_ref())
+                .and_then(|metadata| metadata.get("stream_timing"));
+            if let (Some(previous), Some(metadata)) = (previous, incoming_request_metadata.as_mut())
+            {
+                if let (Some(existing), Some(next)) = (
+                    previous.as_object(),
+                    metadata
+                        .get_mut("stream_timing")
+                        .and_then(Value::as_object_mut),
+                ) {
+                    for (key, value) in existing {
+                        next.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+                if previous["confirmed_elapsed_ms"].is_u64() {
+                    retain_confirmed_elapsed(previous, &mut metadata["stream_timing"]);
+                }
+            }
+        }
         if incoming_request_metadata.is_some()
             && (clear_request_body || clear_provider_request_body)
         {

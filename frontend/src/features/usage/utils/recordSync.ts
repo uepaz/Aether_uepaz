@@ -11,6 +11,23 @@ export type UsageRecordResponseTiming = Pick<
   'response_time_ms' | 'response_time_updated_at'
 >
 
+/** A list refresh can arrive after a newer active poll for the same request. */
+export function mergeUsageStreamTiming(
+  previous: UsageRecord['stream_timing'],
+  incoming: UsageRecord['stream_timing'],
+): UsageRecord['stream_timing'] {
+  if (!incoming) return previous
+  if (!previous) return incoming
+
+  const timing = { ...incoming }
+  if (previous.confirmed_elapsed_ms != null &&
+    (timing.confirmed_elapsed_ms == null || timing.confirmed_elapsed_ms < previous.confirmed_elapsed_ms)) {
+    timing.confirmed_elapsed_ms = previous.confirmed_elapsed_ms
+  }
+  if (previous.total_ms != null && timing.total_ms == null) timing.total_ms = previous.total_ms
+  return timing
+}
+
 function finiteNonNegativeDurationMs(value: number | null | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
 }
@@ -23,13 +40,8 @@ export function parseUsageTimestampMs(value: string | null | undefined): number 
 }
 
 /**
- * Merge a live response duration together with the timestamp that anchors it.
- *
- * These fields form one clock snapshot: active elapsed time is projected as
- * `response_time_ms + (now - response_time_updated_at)`. Merging the larger
- * duration with a newer timestamp can therefore manufacture a shorter clock
- * that never existed. Keep the pair atomic and, while active, retain whichever
- * snapshot projects the larger elapsed value.
+ * Keep the legacy response duration and its observation timestamp together.
+ * For competing live snapshots keep the one with the earlier implied start.
  */
 export function mergeUsageRecordResponseTiming(
   existing: UsageRecordResponseTiming,
@@ -51,7 +63,7 @@ export function mergeUsageRecordResponseTiming(
     return nextStartedAtMs <= existingStartedAtMs ? next : existing
   }
 
-  // An anchored snapshot is safer than an unanchored duration for a live clock.
+  // Prefer a snapshot with a known observation time.
   if (existingUpdatedAtMs != null) return existing
   if (nextUpdatedAtMs != null) return next
 

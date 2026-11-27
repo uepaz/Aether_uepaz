@@ -44,6 +44,7 @@ pub(crate) struct DeferredUpstreamResponse;
 pub(crate) struct DeferredUsageContext {
     plan: ExecutionPlan,
     report_context: Option<Value>,
+    reported_usage: Option<aether_contracts::StandardizedUsage>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,9 +94,17 @@ pub(crate) fn attach_deferred_usage_context(
     plan: &ExecutionPlan,
     report_context: Option<&Value>,
 ) {
+    let mut report_context = report_context.cloned();
+    if let Some(diagnostics) = crate::request_diagnostics::current_request_diagnostics() {
+        diagnostics.snapshot_http_terminal_progress(&mut report_context);
+    }
     response.extensions_mut().insert(DeferredUsageContext {
         plan: plan.clone(),
-        report_context: report_context.cloned(),
+        report_context,
+        reported_usage: crate::request_diagnostics::reported_attempt_usage(
+            &plan.request_id,
+            plan.candidate_id.as_deref(),
+        ),
     });
 }
 
@@ -126,6 +135,9 @@ pub(crate) fn record_failed_usage_for_deferred_response<'a>(
             .or_else(|| Some("upstream_error".to_string()));
         data.response_headers = Some(json_header_map());
         data.client_response_headers = Some(json_header_map());
+        if let Some(usage) = context.reported_usage.as_ref() {
+            aether_usage_runtime::apply_reported_failure_usage(&mut data, usage);
+        }
 
         state
             .usage_runtime
@@ -236,7 +248,13 @@ pub(crate) async fn build_local_execution_exhaustion(
         .read_request_candidates_by_request_id(plan.request_id.as_str())
         .await
     {
-        Ok(candidates) => select_last_failed_request_candidate(&candidates).cloned(),
+        // Candidate status writes can lag the executor. If the final attempt is known,
+        // never borrow an earlier attempt's provider, failure, or financial evidence.
+        Ok(candidates) => match plan.candidate_id.as_deref() {
+            Some(id) => candidates.iter().find(|candidate| candidate.id == id),
+            None => select_last_failed_request_candidate(&candidates),
+        }
+        .cloned(),
         Err(err) => {
             warn!(
                 request_id = %plan.request_id,
@@ -262,13 +280,22 @@ pub(crate) async fn build_local_execution_exhaustion(
         attach_runtime_miss_candidate_usage_metadata(&mut data, candidate);
     }
 
+    if let Some(diagnostics) = crate::request_diagnostics::current_request_diagnostics() {
+        // A routing error has no output interval. Keep timed stages so a metered error cannot
+        // fall back to the historical tokens / total duration calculation.
+        diagnostics.snapshot_http_terminal_progress(&mut data.request_metadata);
+    }
     exhaustion.data = data;
-    exhaustion.candidate_id = last_failed_candidate
-        .as_ref()
-        .map(|candidate| candidate.id.clone());
-    exhaustion.candidate_index = last_failed_candidate
-        .as_ref()
-        .map(|candidate| candidate.candidate_index);
+    exhaustion.candidate_id = exhaustion.candidate_id.or_else(|| {
+        last_failed_candidate
+            .as_ref()
+            .map(|candidate| candidate.id.clone())
+    });
+    exhaustion.candidate_index = exhaustion.candidate_index.or_else(|| {
+        last_failed_candidate
+            .as_ref()
+            .map(|candidate| candidate.candidate_index)
+    });
     exhaustion.upstream_status_code = last_failed_candidate
         .as_ref()
         .and_then(|candidate| candidate.status_code);
@@ -277,6 +304,12 @@ pub(crate) async fn build_local_execution_exhaustion(
             .as_ref()
             .and_then(|candidate| candidate.error_type.clone()),
     );
+    if let Some(usage) = crate::request_diagnostics::reported_attempt_usage(
+        &plan.request_id,
+        exhaustion.candidate_id.as_deref(),
+    ) {
+        aether_usage_runtime::apply_reported_failure_usage(&mut exhaustion.data, &usage);
+    }
     exhaustion
 }
 
@@ -583,6 +616,15 @@ pub(crate) async fn record_failed_usage_for_runtime_miss_request(
     data.request_metadata =
         (!request_metadata.is_empty()).then_some(Value::Object(request_metadata));
 
+    if let Some(usage) = crate::request_diagnostics::reported_attempt_usage(
+        request_id,
+        selected_candidate.map(|c| c.candidate.id.as_str()),
+    ) {
+        aether_usage_runtime::apply_reported_failure_usage(&mut data, &usage);
+        if let Some(diagnostics) = crate::request_diagnostics::current_request_diagnostics() {
+            diagnostics.snapshot_http_terminal_progress(&mut data.request_metadata);
+        }
+    }
     state
         .usage_runtime
         .record_terminal_event_direct(

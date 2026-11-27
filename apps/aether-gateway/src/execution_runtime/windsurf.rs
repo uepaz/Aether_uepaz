@@ -416,6 +416,7 @@ async fn prepare_windsurf_cascade(
                 "failed to build Windsurf cascade message".to_string(),
             )
         })?;
+        crate::request_diagnostics::start_http_forward(false);
         match windsurf_grpc_unary(
             ls.port,
             &ls.csrf_token,

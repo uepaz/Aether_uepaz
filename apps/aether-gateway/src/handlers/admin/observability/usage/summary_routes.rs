@@ -268,7 +268,7 @@ async fn resolve_admin_usage_active_candidate_state(
         .collect::<BTreeSet<_>>();
     let active_usage_by_request_id = items
         .iter()
-        .filter(|item| matches!(item.status.as_str(), "pending" | "streaming"))
+        .filter(|item| crate::request_diagnostics::needs_candidate_terminal_status(item))
         .map(|item| (item.request_id.clone(), item))
         .collect::<BTreeMap<_, _>>();
     let mut candidate_state = AdminUsageActiveCandidateState::default();
@@ -868,7 +868,7 @@ pub(super) async fn maybe_build_local_admin_usage_summary_response(
                     })
                     .await?
             };
-            let items = if requested_ids.is_some() {
+            let mut items = if requested_ids.is_some() {
                 items
             } else {
                 items
@@ -876,6 +876,7 @@ pub(super) async fn maybe_build_local_admin_usage_summary_response(
                     .filter(|item| !admin_usage_is_failed(item))
                     .collect::<Vec<_>>()
             };
+            state.app().live_request_clocks.annotate(&mut items);
             let api_key_names = admin_usage_api_key_names(state, &items).await?;
             let provider_key_names = admin_usage_provider_key_names(state, &items).await?;
             let active_candidate_state =
@@ -957,7 +958,7 @@ pub(super) async fn maybe_build_local_admin_usage_summary_response(
             };
             base_query.client_family = active_client_family_filter.map(str::to_owned);
             base_query.exclude_unknown_model_or_provider = hide_unknown_records;
-            let (usage, total, total_is_estimated) = if attempt_status_filter.is_some() {
+            let (mut usage, total, total_is_estimated) = if attempt_status_filter.is_some() {
                 let mut usage = state.list_usage_audits(&base_query).await?;
                 let user_ids: Vec<String> = usage
                     .iter()
@@ -1076,6 +1077,7 @@ pub(super) async fn maybe_build_local_admin_usage_summary_response(
                 }
             };
 
+            state.app().live_request_clocks.annotate(&mut usage);
             let active_candidate_state =
                 resolve_admin_usage_active_candidate_state(state, &usage).await?;
             let usage = usage

@@ -65,10 +65,21 @@ pub(crate) fn request_body_derived_facts_action(
 }
 
 pub(crate) fn build_usage_request_metadata_seed(
-    _plan: &ExecutionPlan,
+    plan: &ExecutionPlan,
     context: Option<&Map<String, Value>>,
 ) -> Option<Value> {
-    strip_reported_usage(context.and_then(project_usage_request_metadata_object))
+    let mut metadata =
+        strip_reported_usage(context.and_then(project_usage_request_metadata_object));
+    if plan.stream {
+        if let Some(map) = metadata
+            .get_or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+        {
+            map.entry("stream_timing")
+                .or_insert_with(|| serde_json::json!({}));
+        }
+    }
+    metadata
 }
 
 pub(crate) fn merge_usage_request_metadata(
@@ -118,6 +129,7 @@ pub(crate) fn retain_first_byte_request_metadata(value: Option<Value>) -> Option
         matches!(
             key.as_str(),
             "trace_id"
+                | "stream_timing"
                 | "client_ip"
                 | "client_family"
                 | USAGE_CLIENT_FAMILY_SOURCE_METADATA_KEY

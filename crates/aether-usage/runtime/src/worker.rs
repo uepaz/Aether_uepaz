@@ -76,6 +76,14 @@ pub trait UsageRecordWriter: Send + Sync {
         record: UpsertUsageRecord,
     ) -> Result<Option<StoredRequestUsageAudit>, DataLayerError>;
 
+    async fn update_active_stream_timing(
+        &self,
+        _request_id: &str,
+        _timing: &serde_json::Value,
+    ) -> Result<(), DataLayerError> {
+        Ok(())
+    }
+
     async fn upsert_first_byte_usage_record(
         &self,
         record: UpsertUsageRecord,

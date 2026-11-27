@@ -1,101 +1,61 @@
 import { describe, expect, it } from 'vitest'
+import type { OutputPerformance } from '@/api/usageRecords'
+import { formatMeasuredOutputRate } from '../performance'
 
-import {
-  calculateOutputRate,
-  formatDurationMs,
-  formatOutputRate,
-  formatOutputRateValue,
-  getDisplayOutputRate,
-  getGenerationTimeMs,
-  getOutputRateDurationMs,
-  shouldHideOutputRate,
-} from '../performance'
+const baseline: OutputPerformance = { output_tokens: 300, duration_ms: 4000, ttft_ms: 1000 }
 
-describe('usage performance metrics', () => {
-  it('calculates generation time after first byte', () => {
-    expect(getGenerationTimeMs({
-      response_time_ms: 1000,
-      first_byte_time_ms: 250,
-    })).toBe(750)
+function speed(facts: Partial<OutputPerformance>, status = 'completed') {
+  return formatMeasuredOutputRate({ status, stream_timing: { output_performance: { ...baseline, ...facts } } })
+}
+
+describe('gateway output speed', () => {
+  it('times all billed output from the first content or earlier reasoning marker to upstream finish', () => {
+    expect(speed({})).toBe('100 tps')
+    expect(speed({ reasoning_tokens: 200, first_reasoning_ms: 500, first_text_ms: 1500 })).toBe('86 tps')
+    expect(speed({ reasoning_tokens: 200, first_reasoning_ms: 500, reasoning_hidden: true })).toBe('86 tps')
+    expect(speed({ reasoning_tokens: 200, first_text_ms: 2000 })).toBe('50 tps')
+    expect(speed({ output_tokens: 40, reasoning_hidden: true })).toBe('—')
   })
 
-  it('calculates stream output tokens per generated second after first byte', () => {
-    expect(calculateOutputRate({
-      output_tokens: 50,
-      response_time_ms: 1000,
-      first_byte_time_ms: 500,
-      upstream_is_stream: true,
-    })).toBe(100)
+  it('applies the decode-window and burst thresholds with inclusive boundaries', () => {
+    expect(speed({ output_tokens: 10, ttft_ms: 20, duration_ms: 119 })).toBe('—')
+    expect(speed({ output_tokens: 10, ttft_ms: 20, duration_ms: 120 })).toBe('100 tps')
+    expect(speed({ output_tokens: 1000, ttft_ms: 20, duration_ms: 120 })).toBe('10,000 tps')
+    expect(speed({ output_tokens: 1001, ttft_ms: 20, duration_ms: 120 })).toBe('—')
+    expect(speed({ flow_ms: 749 })).toBe('—')
+    expect(speed({ flow_ms: 750 })).toBe('100 tps')
+    expect(speed({ ttft_ms: 801, duration_ms: 1001 })).toBe('—')
+    expect(speed({ ttft_ms: 800, duration_ms: 1000 })).toBe('1,500 tps')
+    expect(speed({ output_tokens: 211, reasoning_tokens: 10, first_text_ms: 2000, duration_ms: 3000 })).toBe('—')
+    expect(speed({ output_tokens: 210, reasoning_tokens: 10, first_text_ms: 2000, duration_ms: 3000 })).toBe('200 tps')
   })
 
-  it('calculates standard output tokens per total response second', () => {
-    const timing = {
-      output_tokens: 50,
-      response_time_ms: 1000,
-      first_byte_time_ms: 500,
-      upstream_is_stream: false,
-    }
-
-    expect(getOutputRateDurationMs(timing)).toBe(1000)
-    expect(calculateOutputRate(timing)).toBe(50)
-    expect(getDisplayOutputRate(timing)).toBe(50)
+  it('uses the answer lower bound before the whole-request lower bound', () => {
+    expect(speed({ reasoning_tokens: 200 })).toBe('≥33 tps')
+    expect(speed({ reasoning_tokens: 201 })).toBe('—')
+    expect(speed({ reasoning_tokens: 200, duration_ms: 1999 })).toBe('—')
+    expect(speed({ reasoning_tokens: 200, flow_ms: 749 })).toBe('—')
+    expect(speed({ output_tokens: 1500, reasoning_tokens: 900, flow_ms: 1 })).toBe('≥375 tps')
+    expect(speed({ output_tokens: 1000, ttft_ms: null })).toBe('≥250 tps')
+    expect(speed({ output_tokens: 999, ttft_ms: null })).toBe('—')
+    expect(speed({ output_tokens: 1000, duration_ms: 999, ttft_ms: null })).toBe('—')
+    expect(speed({ output_tokens: 10001, duration_ms: 1000, ttft_ms: null })).toBe('—')
   })
 
-  it('does not calculate output rate without output tokens', () => {
-    expect(calculateOutputRate({
-      output_tokens: 0,
-      response_time_ms: 1000,
-      first_byte_time_ms: 500,
-    })).toBeNull()
+  it.each(['pending', 'streaming', 'failed', 'cancelled'])('shows no exact or floor speed while %s', status => {
+    expect(speed({}, status)).toBe('—')
+    expect(speed({ output_tokens: 1000, ttft_ms: null }, status)).toBe('—')
   })
 
-  it('does not calculate output rate when first byte is not before completion', () => {
-    expect(calculateOutputRate({
-      output_tokens: 50,
-      response_time_ms: 1000,
-      first_byte_time_ms: 1000,
-      upstream_is_stream: true,
-    })).toBeNull()
+  it('hides gateway speeds for an HTTP or protocol error even if the record lacks an explicit state', () => {
+    const stream_timing = { output_performance: baseline }
+    expect(formatMeasuredOutputRate({ stream_timing, status_code: 503 })).toBe('—')
+    expect(formatMeasuredOutputRate({ stream_timing, status_code: 200, error_message: 'stream failed' })).toBe('—')
   })
 
-  it('hides implausible rates from very short generation tails', () => {
-    const timing = {
-      output_tokens: 300,
-      response_time_ms: 1000,
-      first_byte_time_ms: 950,
-      upstream_is_stream: true,
-    }
-    const rate = calculateOutputRate(timing)
-
-    expect(rate).toBe(6000)
-    expect(shouldHideOutputRate(rate, timing)).toBe(true)
-    expect(getDisplayOutputRate(timing)).toBeNull()
-  })
-
-  it('keeps normal output rates visible', () => {
-    const timing = {
-      output_tokens: 50,
-      response_time_ms: 1000,
-      first_byte_time_ms: 500,
-      upstream_is_stream: true,
-    }
-
-    expect(getDisplayOutputRate(timing)).toBe(100)
-  })
-
-  it('calculates standard output rate without first byte timing', () => {
-    expect(getDisplayOutputRate({
-      output_tokens: 50,
-      response_time_ms: 1000,
-      upstream_is_stream: false,
-    })).toBe(50)
-  })
-
-  it('formats durations and output rates for compact UI display', () => {
-    expect(formatDurationMs(456)).toBe('456ms')
-    expect(formatDurationMs(1234)).toBe('1.23s')
-    expect(formatOutputRateValue(87.65)).toBe('87.7')
-    expect(formatOutputRate(87.65)).toBe('87.7 tps')
-    expect(formatOutputRate(1200)).toBe('1,200 tps')
+  it('requires measured output even when a usage record has tokens and latency', () => {
+    const row = { status: 'completed', output_tokens: 50, response_time_ms: 1000, first_byte_time_ms: 100 }
+    expect(formatMeasuredOutputRate(row)).toBe('—')
+    expect(formatMeasuredOutputRate({ ...row, stream_timing: { total_ms: 1000 } })).toBe('—')
   })
 })

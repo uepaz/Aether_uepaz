@@ -9,6 +9,7 @@ use std::sync::{
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::request_diagnostics::http_lifecycle_usage_seed;
 use aether_ai_serving::{AiAttemptExecutionOutcome, AiAttemptRetryScope};
 use aether_contracts::{
     ExecutionPlan, ExecutionResponseObservation, ExecutionStreamTerminalSummary,
@@ -24,9 +25,9 @@ use aether_scheduler_core::{
 #[cfg(test)]
 use aether_usage_runtime::DEFAULT_USAGE_RESPONSE_BODY_CAPTURE_LIMIT_BYTES;
 use aether_usage_runtime::{
-    build_lifecycle_usage_seed, build_stream_terminal_usage_payload_seed,
-    build_sync_terminal_usage_payload_seed, build_terminal_usage_context_seed, LifecycleUsageSeed,
-    SyncTerminalUsagePayloadSeed, TerminalUsageContextSeed, UsageRequestRecordLevel,
+    build_stream_terminal_usage_payload_seed, build_sync_terminal_usage_payload_seed,
+    build_terminal_usage_context_seed, LifecycleUsageSeed, SyncTerminalUsagePayloadSeed,
+    TerminalUsageContextSeed, UsageRequestRecordLevel,
 };
 use async_stream::stream;
 use axum::body::{Body, Bytes};
@@ -56,6 +57,7 @@ use super::error::{
 };
 use super::first_content::FirstContentObserver;
 use super::usage_fallback::StreamUsageFallback;
+use super::OutputTiming;
 #[path = "execution_failures.rs"]
 mod execution_failures;
 use self::execution_failures::{
@@ -84,6 +86,7 @@ use crate::clock::current_unix_ms as current_request_candidate_unix_ms;
 use crate::constants::{CONTROL_CANDIDATE_ID_HEADER, CONTROL_REQUEST_ID_HEADER};
 use crate::control::GatewayControlDecision;
 use crate::execution_runtime::attempt_cancellation::AttemptCancellationGuard;
+#[cfg(test)]
 use crate::execution_runtime::build_direct_execution_frame_stream;
 use crate::execution_runtime::chatgpt_web_image::maybe_execute_chatgpt_web_image_stream;
 use crate::execution_runtime::grok::maybe_execute_grok_stream;
@@ -98,6 +101,7 @@ use crate::execution_runtime::kiro_web_search::maybe_execute_kiro_web_search_str
 use crate::execution_runtime::oauth_retry::refresh_oauth_plan_auth_for_retry;
 #[cfg(test)]
 use crate::execution_runtime::remote_compat::post_stream_plan_to_remote_execution_runtime;
+use crate::execution_runtime::stream_pump::build_timed_direct_execution_frame_stream;
 use crate::execution_runtime::stream_read_timeout::{
     await_stream_idle_read, resolve_stream_idle_timeout, stream_idle_timeout_message,
 };
@@ -343,18 +347,51 @@ fn report_context_with_stage_trace(
     )
 }
 
-fn report_context_with_request_diagnostics(
+async fn report_context_with_request_diagnostics(
     report_context: Option<Value>,
     diagnostics: Option<&Arc<RequestDiagnostics>>,
     candidate_started_at: Instant,
+    output_timing: &OutputTiming,
+    successful: Option<(&ExecutionPlan, Option<&ExecutionStreamTerminalSummary>)>,
     terminal_telemetry: Option<&ExecutionTelemetry>,
 ) -> Option<Value> {
-    attach_request_diagnostics_and_candidate_start_timing_to_report_context(
+    let mut context = attach_request_diagnostics_and_candidate_start_timing_to_report_context(
         report_context,
         diagnostics,
         Some(candidate_started_at),
         terminal_telemetry.and_then(|telemetry| telemetry.ttfb_ms),
     )
+    .unwrap_or_else(|| serde_json::json!({}));
+    let ended = if let Some(d) = diagnostics {
+        d.downstream_end().await
+    } else {
+        None
+    };
+    context["stream_timing"] = output_timing.metadata(
+        diagnostics.and_then(|d| d.request_accepted_at()),
+        None,
+        ended,
+    );
+    if let Some(d) = diagnostics {
+        d.attach_client_upload_time(&mut context["stream_timing"]);
+        if let (Some(end), Some((plan, summary))) = (ended, successful) {
+            if let Some(facts) = output_timing
+                .counts(summary.and_then(|s| s.standardized_usage.as_ref()))
+                .and_then(|counts| {
+                    d.delivery_facts(
+                        end,
+                        counts,
+                        &plan.provider_api_format,
+                        &plan.client_api_format,
+                        output_timing.upstream_reasoning,
+                    )
+                })
+            {
+                context["stream_timing"]["output_performance"] = facts;
+            }
+        }
+    }
+    Some(context)
 }
 
 fn request_accepted_elapsed_ms(diagnostics: Option<&Arc<RequestDiagnostics>>) -> Option<u64> {
@@ -1172,6 +1209,7 @@ fn finalize_stream_usage_observer(
     observer: &mut Option<StreamingStandardTerminalObserver>,
     report_context: Option<&Value>,
     buffer: &mut StreamUsageObservationBuffer,
+    reported_on_failure: Option<&mut Option<StandardizedUsage>>,
 ) -> Option<ExecutionStreamTerminalSummary> {
     let (Some(observer), Some(report_context)) = (observer.as_mut(), report_context) else {
         return None;
@@ -1193,6 +1231,13 @@ fn finalize_stream_usage_observer(
         }
     };
     let mut fallback_usage = buffer.fallback.finish(report_context);
+    if let Some(slot) = reported_on_failure {
+        // This parser reads provider usage records even when body capture is disabled.
+        *slot = fallback_usage.clone().map(|mut usage| {
+            usage.token_source = Some(UsageTokenSource::Reported);
+            usage
+        });
+    }
     let fallback_tier = buffer.fallback.take_service_tier();
     if let Some(summary) = summary.as_mut() {
         if summary.parser_error.is_some() && fallback_usage.is_some() {
@@ -1212,6 +1257,31 @@ fn finalize_stream_usage_observer(
         ..ExecutionStreamTerminalSummary::default()
     });
     merge_stream_terminal_summary(summary, fallback)
+}
+
+fn reported_failure_usage<'a>(
+    wire_usage: Option<&'a StandardizedUsage>,
+    summary: Option<&'a ExecutionStreamTerminalSummary>,
+) -> Option<&'a StandardizedUsage> {
+    wire_usage
+        .or_else(|| summary?.standardized_usage.as_ref())
+        .filter(|usage| usage.token_source == Some(UsageTokenSource::Reported))
+}
+
+fn remember_stream_error_usage(
+    plan: &ExecutionPlan,
+    raw_body: &[u8],
+    normalized_error: Option<&Value>,
+) {
+    // The public error envelope can omit a sibling usage object in the wire response.
+    let context = json!({"provider_api_format": plan.provider_api_format});
+    let mut observer = StreamUsageFallback::new(crate::MAX_ERROR_BODY_BYTES);
+    observer.observe(&context, raw_body);
+    if let Some(usage) = observer.finish(&context) {
+        crate::request_diagnostics::remember_provider_usage(plan, usage);
+    } else if let Some(body) = normalized_error {
+        crate::request_diagnostics::remember_provider_response_usage(plan, body);
+    }
 }
 
 fn merge_observed_stream_terminal_summary(
@@ -1590,6 +1660,7 @@ async fn prefetch_direct_anthropic_stream_failure(
             continue;
         }
         observed_first_body = true;
+        execution.prefetched_arrivals.push_back(Instant::now());
         execution.prefetched_body.push_back(Ok(chunk.clone()));
         match gate.observe_provider_bytes(&chunk) {
             StreamPrecommitObservation::Pending => {}
@@ -1675,7 +1746,7 @@ async fn next_direct_upstream_response_chunk(
             .chunk()
             .await
             .map_err(|err| format_upstream_request_error(&err)),
-        DirectUpstreamResponse::HyperH2c(response) => loop {
+        DirectUpstreamResponse::Hyper(response) => loop {
             let Some(frame) = response.body_mut().frame().await else {
                 return Ok(None);
             };
@@ -1745,6 +1816,7 @@ async fn prefetch_direct_stream_error_body(
 
         let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(inspected.len());
         inspected.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        execution.prefetched_arrivals.push_back(Instant::now());
         execution.prefetched_body.push_back(Ok(chunk));
 
         let response_text = String::from_utf8_lossy(&inspected);
@@ -1910,6 +1982,7 @@ async fn forward_direct_passthrough_client_chunk(
 struct DirectPassthroughFinalizer {
     core: Option<DirectPassthroughFinalizerCore>,
     first_content: FirstContentObserver,
+    prefetched_arrivals: VecDeque<Instant>,
 }
 
 struct DirectPassthroughFinalizerCore {
@@ -1960,6 +2033,7 @@ impl DirectPassthroughFinalizer {
         Self {
             core: Some(core),
             first_content,
+            prefetched_arrivals: VecDeque::new(),
         }
     }
 
@@ -2061,7 +2135,7 @@ impl DirectPassthroughFinalizer {
     }
 
     fn observe_upstream_chunk(&mut self, chunk: &Bytes, observed_at: Instant) {
-        let has_content = self.first_content.observe(chunk.as_ref());
+        let has_content = self.first_content.observe_at(chunk.as_ref(), observed_at);
         let core = self.core_mut();
         if core.provider_stream_bytes == 0 {
             observe_gateway_stage_trace_ms(
@@ -2195,10 +2269,19 @@ impl DirectPassthroughFinalizer {
         // future while terminal admission is backpressured; the handoff must
         // continue independently so the usage row cannot remain streaming.
         let usage_producer = core.state.usage_runtime.track_producer();
+        let timing = std::mem::take(&mut self.first_content.timing);
+        let tracks_delivery = core
+            .request_diagnostics
+            .as_ref()
+            .is_some_and(|d| d.tracks_downstream());
         let task = tokio::spawn(async move {
             let _usage_producer = usage_producer;
-            core.finalize(downstream_dropped).await;
+            core.finalize(downstream_dropped, timing).await;
         });
+        // The HTTP body must be able to yield EOF before the terminal writer samples it.
+        if tracks_delivery {
+            return;
+        }
         if let Err(_err) = task.await {
             warn!(
                 event_name = "direct_passthrough_terminal_handoff_failed",
@@ -2218,9 +2301,10 @@ impl Drop for DirectPassthroughFinalizer {
         observe_gateway_stage_ms("stream_finalizer_enqueue", 0);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let usage_producer = core.state.usage_runtime.track_producer();
+            let timing = std::mem::take(&mut self.first_content.timing);
             handle.spawn(async move {
                 let _usage_producer = usage_producer;
-                core.finalize(true).await;
+                core.finalize(true, timing).await;
             });
         }
     }
@@ -2293,16 +2377,20 @@ impl DirectPassthroughFinalizerCore {
         }
     }
 
-    async fn finalize(mut self, mut downstream_dropped: bool) {
+    async fn finalize(mut self, mut downstream_dropped: bool, output_timing: OutputTiming) {
         self.record_client_visible_stream_started_if_needed();
         observe_gateway_stage_ms(
             "stream_total",
             stream_elapsed_ms_since(self.stream_started_at),
         );
+        let mut failure_usage = None;
         let stream_terminal_summary = finalize_stream_usage_observer(
             &mut self.stream_usage_observer,
             self.stream_usage_report_context.as_ref(),
             &mut self.stream_usage_observer_buffered,
+            self.terminal_failure
+                .is_some()
+                .then_some(&mut failure_usage),
         );
 
         let DirectPassthroughFinalizerCore {
@@ -2385,8 +2473,11 @@ impl DirectPassthroughFinalizerCore {
                 report_context_for_payload,
                 request_diagnostics.as_ref(),
                 stream_started_at,
+                &output_timing,
+                None,
                 terminal_telemetry.as_ref(),
-            );
+            )
+            .await;
             submit_midstream_stream_failure(
                 &state,
                 &trace_id,
@@ -2397,6 +2488,7 @@ impl DirectPassthroughFinalizerCore {
                 terminal_telemetry,
                 &provider_buffered_body,
                 candidate_started_unix_secs,
+                reported_failure_usage(failure_usage.as_ref(), stream_terminal_summary.as_ref()),
                 failure,
             )
             .await;
@@ -2420,8 +2512,11 @@ impl DirectPassthroughFinalizerCore {
                 report_context_for_payload,
                 request_diagnostics.as_ref(),
                 stream_started_at,
+                &output_timing,
+                None,
                 terminal_telemetry.as_ref(),
-            );
+            )
+            .await;
             let usage_payload = build_stream_usage_payload(
                 trace_id,
                 report_kind.unwrap_or_default(),
@@ -2514,8 +2609,12 @@ impl DirectPassthroughFinalizerCore {
             report_context_for_payload,
             request_diagnostics.as_ref(),
             stream_started_at,
+            &output_timing,
+            (!stream_failed && (200..300).contains(&status_code))
+                .then_some((&plan, stream_terminal_summary.as_ref())),
             terminal_telemetry.as_ref(),
-        );
+        )
+        .await;
         let usage_payload = build_stream_usage_payload(
             trace_id.clone(),
             report_kind.unwrap_or_default(),
@@ -2737,7 +2836,11 @@ impl DirectPassthroughInlineBodyState {
                 continue;
             }
 
-            let observed_at = Instant::now();
+            let observed_at = self
+                .finalizer
+                .as_mut()
+                .and_then(|f| f.prefetched_arrivals.pop_front())
+                .unwrap_or_else(Instant::now);
             let Some(chunk) = self
                 .finalizer
                 .as_mut()
@@ -2994,6 +3097,7 @@ async fn execute_stream_from_direct_passthrough(
         provider_api_format: _,
         stream_summary_report_context: _,
         prefetched_body,
+        mut prefetched_arrivals,
         stream_precommit_committed: _,
         response,
         started_at: upstream_started_at,
@@ -3040,7 +3144,7 @@ async fn execute_stream_from_direct_passthrough(
         seed_kiro_report_context_prompt_cache_usage(state, &plan, &mut report_context).await;
     }
 
-    let lifecycle_seed = build_lifecycle_usage_seed(&plan, report_context.as_ref());
+    let lifecycle_seed = http_lifecycle_usage_seed(state, &plan, report_context.as_ref());
     let max_stream_body_buffer_bytes = resolve_stream_body_buffer_limit(state).await;
     let request_candidate_status_snapshot =
         snapshot_local_request_candidate_status(&plan, report_context.as_ref());
@@ -3115,7 +3219,7 @@ async fn execute_stream_from_direct_passthrough(
             request_diagnostics.as_ref(),
             "frontdoor_to_stream_response_ready",
         );
-        let finalizer = DirectPassthroughFinalizer::new(DirectPassthroughFinalizerCore {
+        let mut finalizer = DirectPassthroughFinalizer::new(DirectPassthroughFinalizerCore {
             state: state.clone(),
             plan,
             trace_id: trace_id.to_string(),
@@ -3158,6 +3262,7 @@ async fn execute_stream_from_direct_passthrough(
             _provider_pool_in_flight_guard: in_flight_guard,
             _upstream_target_permit: upstream_target_permit,
         });
+        finalizer.prefetched_arrivals = prefetched_arrivals;
         let body_stream = build_direct_passthrough_inline_body_stream(
             finalizer,
             prefetched_body,
@@ -3346,6 +3451,7 @@ async fn execute_stream_from_direct_passthrough(
                 continue;
             }
 
+            let observed_at = prefetched_arrivals.pop_front().unwrap_or_else(Instant::now);
             let mut provider_chunk = chunk;
             if requires_anthropic_message_stop {
                 if let Some(terminal_end) = client_stream_completion_tracker
@@ -3356,7 +3462,6 @@ async fn execute_stream_from_direct_passthrough(
                 }
             }
 
-            let observed_at = Instant::now();
             if !observed_first_upstream_body {
                 observed_first_upstream_body = true;
                 observe_gateway_stage_trace_ms(
@@ -3365,7 +3470,8 @@ async fn execute_stream_from_direct_passthrough(
                     stream_elapsed_ms_at(stream_started_at_for_report, observed_at),
                 );
             }
-            let captured_first_content = first_content_observer.observe(provider_chunk.as_ref())
+            let captured_first_content = first_content_observer
+                .observe_at(provider_chunk.as_ref(), observed_at)
                 && maybe_record_first_stream_event_started(
                     &state_for_report,
                     &lifecycle_seed_for_report,
@@ -3538,10 +3644,12 @@ async fn execute_stream_from_direct_passthrough(
         }
         drop(tx);
 
+        let mut failure_usage = None;
         let mut stream_terminal_summary = finalize_stream_usage_observer(
             &mut stream_usage_observer,
             stream_usage_report_context.as_ref(),
             &mut stream_usage_observer_buffered,
+            terminal_failure.is_some().then_some(&mut failure_usage),
         );
 
         if downstream_dropped && client_visible_stream_completed && terminal_failure.is_none() {
@@ -3573,8 +3681,11 @@ async fn execute_stream_from_direct_passthrough(
                 report_context_for_payload,
                 request_diagnostics_for_report.as_ref(),
                 stream_started_at_for_report,
+                &first_content_observer.timing,
+                None,
                 terminal_telemetry.as_ref(),
-            );
+            )
+            .await;
             let usage_payload = build_stream_usage_payload(
                 trace_id_owned,
                 report_kind_owned.unwrap_or_default(),
@@ -3635,8 +3746,11 @@ async fn execute_stream_from_direct_passthrough(
                 report_context_for_payload,
                 request_diagnostics_for_report.as_ref(),
                 stream_started_at_for_report,
+                &first_content_observer.timing,
+                None,
                 terminal_telemetry.as_ref(),
-            );
+            )
+            .await;
             submit_midstream_stream_failure(
                 &state_for_report,
                 &trace_id_owned,
@@ -3647,6 +3761,7 @@ async fn execute_stream_from_direct_passthrough(
                 terminal_telemetry,
                 &provider_buffered_body,
                 candidate_started_unix_secs,
+                reported_failure_usage(failure_usage.as_ref(), stream_terminal_summary.as_ref()),
                 failure,
             )
             .await;
@@ -3702,8 +3817,12 @@ async fn execute_stream_from_direct_passthrough(
             report_context_for_payload,
             request_diagnostics_for_report.as_ref(),
             stream_started_at_for_report,
+            &first_content_observer.timing,
+            (!stream_failed && (200..300).contains(&status_code))
+                .then_some((&plan_for_report, stream_terminal_summary.as_ref())),
             terminal_telemetry.as_ref(),
-        );
+        )
+        .await;
         let usage_payload = build_stream_usage_payload(
             trace_id_owned.clone(),
             report_kind_owned.unwrap_or_default(),
@@ -3969,6 +4088,9 @@ async fn execute_execution_runtime_stream_inner(
     cancellation_guard: &mut AttemptCancellationGuard,
 ) -> Result<Option<Response<Body>>, GatewayError> {
     let stream_started_at = Instant::now();
+    if let Some(diagnostics) = current_request_diagnostics() {
+        diagnostics.reset_http_upload();
+    }
     let mut stage_trace = RequestStageTrace::from_env();
     let candidate_slot_started_at = Instant::now();
     ensure_execution_request_candidate_slot(state, &mut plan, &mut report_context).await;
@@ -4028,8 +4150,18 @@ async fn execute_execution_runtime_stream_inner(
         stream_started_at,
     );
     // 首个数据块可能要等很久；先异步提交 pending，让等待上游的请求也能出现在使用记录中。
-    let lifecycle_seed = build_lifecycle_usage_seed(&plan, report_context.as_ref());
+    let lifecycle_seed = http_lifecycle_usage_seed(state, &plan, report_context.as_ref());
     record_stream_pending_lifecycle(state, &lifecycle_seed, &mut stage_trace).await;
+    if state.usage_runtime.is_enabled() {
+        if let Some(diagnostics) = current_request_diagnostics() {
+            let runtime = Arc::clone(&state.usage_runtime);
+            let data = Arc::clone(state.usage_lifecycle_data_state());
+            let request_id = plan.request_id.clone();
+            diagnostics.set_http_timing_publisher(move |timing| {
+                runtime.record_stream_timing_progress(data.as_ref(), &request_id, timing);
+            });
+        }
+    }
     let lifecycle_pending_recorded = true;
     if let Some(snapshot) = request_candidate_status_snapshot.clone() {
         record_local_request_candidate_status_snapshot(
@@ -4073,7 +4205,7 @@ async fn execute_execution_runtime_stream_inner(
                 stream_started_at,
                 stage_trace,
                 lifecycle_pending_recorded,
-                grok_stream.frame_stream,
+                stamp_frame_stream(grok_stream.frame_stream),
                 false,
                 provider_pool_in_flight_guard.take(),
                 retry_scope_out.as_deref_mut(),
@@ -4146,7 +4278,7 @@ async fn execute_execution_runtime_stream_inner(
                 stream_started_at,
                 stage_trace,
                 lifecycle_pending_recorded,
-                windsurf_stream.frame_stream,
+                stamp_frame_stream(windsurf_stream.frame_stream),
                 false,
                 provider_pool_in_flight_guard.take(),
                 retry_scope_out.as_deref_mut(),
@@ -4219,7 +4351,7 @@ async fn execute_execution_runtime_stream_inner(
                 stream_started_at,
                 stage_trace,
                 lifecycle_pending_recorded,
-                kiro_web_search.frame_stream,
+                stamp_frame_stream(kiro_web_search.frame_stream),
                 false,
                 provider_pool_in_flight_guard.take(),
                 retry_scope_out.as_deref_mut(),
@@ -4292,7 +4424,7 @@ async fn execute_execution_runtime_stream_inner(
                 stream_started_at,
                 stage_trace,
                 lifecycle_pending_recorded,
-                chatgpt_web_image.frame_stream,
+                stamp_frame_stream(chatgpt_web_image.frame_stream),
                 false,
                 provider_pool_in_flight_guard.take(),
                 retry_scope_out.as_deref_mut(),
@@ -4459,7 +4591,7 @@ async fn execute_execution_runtime_stream_inner(
             &execution.response_observation.request_order_id,
         );
         let stream_precommit_committed = execution.stream_precommit_committed;
-        let frame_stream = build_direct_execution_frame_stream(execution).boxed();
+        let frame_stream = build_timed_direct_execution_frame_stream(execution).boxed();
         return execute_stream_from_frame_stream_with_retry_scope(
             state,
             plan,
@@ -4597,7 +4729,7 @@ async fn execute_execution_runtime_stream_inner(
                 &execution.response_observation.request_order_id,
             );
             let stream_precommit_committed = execution.stream_precommit_committed;
-            let frame_stream = build_direct_execution_frame_stream(execution).boxed();
+            let frame_stream = build_timed_direct_execution_frame_stream(execution).boxed();
             return execute_stream_from_frame_stream_with_retry_scope(
                 state,
                 plan,
@@ -4622,6 +4754,7 @@ async fn execute_execution_runtime_stream_inner(
 
         let remote_request_started_at_unix_ms = current_request_candidate_unix_ms();
         let remote_request_order_id = uuid::Uuid::now_v7().to_string();
+        crate::request_diagnostics::start_http_forward(false);
         let response = match post_stream_plan_to_remote_execution_runtime(
             state,
             remote_execution_runtime_base_url,
@@ -4728,7 +4861,7 @@ async fn execute_execution_runtime_stream_inner(
             stream_started_at,
             stage_trace,
             lifecycle_pending_recorded,
-            frame_stream,
+            stamp_frame_stream(frame_stream),
             false,
             provider_pool_in_flight_guard.take(),
             retry_scope_out,
@@ -5525,8 +5658,17 @@ impl PostStopFrameReadBudget {
     }
 }
 
+fn stamp_frame_stream(
+    stream: impl Stream<Item = Result<Bytes, IoError>> + Send + 'static,
+) -> BoxStream<'static, Result<(Instant, Bytes), IoError>> {
+    stream
+        .map(|frame| frame.map(|bytes| (Instant::now(), bytes)))
+        .boxed()
+}
+
 struct PostStopLimitedStreamReader<S> {
     stream: S,
+    received_at: Option<Instant>,
     current: Option<Bytes>,
     budget: PostStopFrameReadBudget,
 }
@@ -5535,6 +5677,7 @@ impl<S> PostStopLimitedStreamReader<S> {
     fn new(stream: S, budget: PostStopFrameReadBudget) -> Self {
         Self {
             stream,
+            received_at: None,
             current: None,
             budget,
         }
@@ -5568,7 +5711,7 @@ impl<S> PostStopLimitedStreamReader<S> {
 
 impl<S> AsyncRead for PostStopLimitedStreamReader<S>
 where
-    S: Stream<Item = Result<Bytes, IoError>> + Unpin,
+    S: Stream<Item = Result<(Instant, Bytes), IoError>> + Unpin,
 {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -5609,14 +5752,15 @@ where
 
             match Pin::new(&mut this.stream).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {
+                Poll::Ready(Some(Ok((_, chunk)))) if chunk.is_empty() => {
                     empty_chunks += 1;
                     if empty_chunks >= POST_STOP_MAX_EMPTY_CHUNKS_PER_POLL {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
                 }
-                Poll::Ready(Some(Ok(chunk))) => {
+                Poll::Ready(Some(Ok((received_at, chunk)))) => {
+                    this.received_at = Some(received_at);
                     this.current = Some(chunk);
                     if remaining != POST_STOP_FRAME_READ_BUDGET_INACTIVE {
                         this.trim_current_to_budget(remaining, true);
@@ -5642,26 +5786,26 @@ fn activate_post_stop_frame_read_budget<S>(
     reader_over_limit || over_limit
 }
 
-async fn read_next_observed_stream_frame<R>(
-    lines: &mut FramedRead<R, LinesCodec>,
+async fn read_next_observed_stream_frame<S>(
+    lines: &mut FramedRead<PostStopLimitedStreamReader<S>, LinesCodec>,
 ) -> Result<Option<ObservedStreamFrame>, GatewayError>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    S: Stream<Item = Result<(Instant, Bytes), IoError>> + Unpin,
 {
     Ok(read_next_frame(lines)
         .await?
         .map(|frame| ObservedStreamFrame {
             frame,
-            observed_at: Instant::now(),
+            observed_at: lines.get_ref().received_at.unwrap_or_else(Instant::now),
         }))
 }
 
-async fn next_stream_frame<R>(
+async fn next_stream_frame<S>(
     buffered_frames: &mut VecDeque<ObservedStreamFrame>,
-    lines: &mut FramedRead<R, LinesCodec>,
+    lines: &mut FramedRead<PostStopLimitedStreamReader<S>, LinesCodec>,
 ) -> Result<Option<ObservedStreamFrame>, GatewayError>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    S: Stream<Item = Result<(Instant, Bytes), IoError>> + Unpin,
 {
     if let Some(frame) = buffered_frames.pop_front() {
         return Ok(Some(frame));
@@ -5885,12 +6029,12 @@ async fn record_prefetch_success_failover(
     .await;
 }
 
-async fn probe_local_stream_success_failover_text<R>(
+async fn probe_local_stream_success_failover_text<S>(
     buffered_frames: &mut VecDeque<ObservedStreamFrame>,
-    lines: &mut FramedRead<R, LinesCodec>,
+    lines: &mut FramedRead<PostStopLimitedStreamReader<S>, LinesCodec>,
 ) -> Result<Option<String>, GatewayError>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    S: Stream<Item = Result<(Instant, Bytes), IoError>> + Unpin,
 {
     while let Some(observed_frame) = read_next_observed_stream_frame(lines).await? {
         let probe_text = match &observed_frame.frame.payload {
@@ -5941,7 +6085,7 @@ async fn execute_stream_from_frame_stream(
         stream_started_at,
         stage_trace,
         lifecycle_pending_recorded,
-        frame_stream,
+        stamp_frame_stream(frame_stream),
         false,
         in_flight_guard,
         None,
@@ -5964,7 +6108,7 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
     stream_started_at: Instant,
     mut stage_trace: RequestStageTrace,
     lifecycle_pending_recorded: bool,
-    frame_stream: BoxStream<'static, Result<Bytes, IoError>>,
+    frame_stream: BoxStream<'static, Result<(Instant, Bytes), IoError>>,
     stream_precommit_committed: bool,
     in_flight_guard: Option<ProviderPoolInFlightGuard>,
     mut retry_scope_out: Option<&mut AiAttemptRetryScope>,
@@ -5976,7 +6120,7 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
     let candidate_id = plan.candidate_id.as_deref();
     let provider_name = plan.provider_name.as_deref().unwrap_or("-");
     let model_name = plan.model_name.as_deref().unwrap_or("-");
-    let lifecycle_seed = build_lifecycle_usage_seed(&plan, report_context.as_ref());
+    let lifecycle_seed = http_lifecycle_usage_seed(state, &plan, report_context.as_ref());
     if !lifecycle_pending_recorded {
         record_stream_pending_lifecycle(state, &lifecycle_seed, &mut stage_trace).await;
     }
@@ -6114,6 +6258,7 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
             } else {
                 decode_stream_error_body(&headers, &provider_error_body)
             };
+        remember_stream_error_usage(&plan, &provider_error_body, provider_body_json.as_ref());
         let client_status_code = stream_client_error_status_code_for_upstream_status(status_code);
         let wrapped_binary_body_json = if provider_private_error_decoded {
             None
@@ -6613,6 +6758,7 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
         .as_ref()
         .filter(|_| !skip_direct_finalize_prefetch)
     {
+        let mut precommit_usage = StreamUsageFallback::new(SSE_TERMINAL_DETECTOR_MAX_LINE_BYTES);
         while (stream_commit_policy.requires_bounded_frame_wait()
             || prefetched_chunks.len() < MAX_STREAM_PREFETCH_FRAMES)
             && prefetched_inspection_body.len() < MAX_STREAM_PREFETCH_BYTES
@@ -6833,6 +6979,14 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                         &mut prefetched_inspection_body_truncated,
                     );
 
+                    // An error can terminate prefetch before the normal stream observer sees
+                    // this frame. Preserve earlier partial usages too (e.g. Claude message_start).
+                    if let Some(context) = stream_usage_report_context.as_ref() {
+                        precommit_usage.observe(context, &chunk);
+                        if let Some(usage) = precommit_usage.take_latest_usage() {
+                            crate::request_diagnostics::remember_provider_usage(&plan, usage);
+                        }
+                    }
                     let semantic_commit_ready =
                         match stream_commit_gate.observe_provider_bytes(&chunk) {
                             StreamPrecommitObservation::Pending => false,
@@ -6996,7 +7150,9 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                                     );
                                     stream_terminal_summary = outcome.terminal_summary;
                                     first_content_observer = FirstContentObserver::new(true);
-                                    if first_content_observer.observe(&outcome.sse_body) {
+                                    if first_content_observer
+                                        .observe_at(&outcome.sse_body, frame_observed_at)
+                                    {
                                         maybe_record_first_stream_event_started(
                                             state,
                                             &lifecycle_seed,
@@ -7080,7 +7236,7 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                     } else {
                         chunk
                     };
-                    if first_content_observer.observe(&normalized_chunk)
+                    if first_content_observer.observe_at(&normalized_chunk, frame_observed_at)
                         && maybe_capture_first_stream_event_telemetry(
                             stream_started_at,
                             frame_observed_at,
@@ -7702,7 +7858,7 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                         } else {
                             chunk
                         };
-                        if first_content_observer.observe(&normalized_chunk)
+                        if first_content_observer.observe_at(&normalized_chunk, frame_observed_at)
                             && maybe_capture_first_stream_event_telemetry(
                                 stream_started_at_for_report,
                                 frame_observed_at,
@@ -8198,10 +8354,12 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
         idle_monitor_done.store(true, Ordering::Relaxed);
         idle_monitor_handle.abort();
 
+        let mut failure_usage = None;
         let observed_terminal_summary = finalize_stream_usage_observer(
             &mut stream_usage_observer,
             stream_usage_report_context.as_ref(),
             &mut stream_usage_observer_buffered,
+            terminal_failure.is_some().then_some(&mut failure_usage),
         );
         stream_terminal_summary = merge_observed_stream_terminal_summary(
             stream_terminal_summary,
@@ -8247,8 +8405,11 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                 report_context_for_payload,
                 request_diagnostics_for_report.as_ref(),
                 stream_started_at_for_report,
+                &first_content_observer.timing,
+                None,
                 terminal_telemetry.as_ref(),
-            );
+            )
+            .await;
             let usage_payload = build_stream_usage_payload(
                 trace_id_owned,
                 report_kind_owned.unwrap_or_default(),
@@ -8309,8 +8470,11 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                 report_context_for_payload,
                 request_diagnostics_for_report.as_ref(),
                 stream_started_at_for_report,
+                &first_content_observer.timing,
+                None,
                 terminal_telemetry.as_ref(),
-            );
+            )
+            .await;
             submit_midstream_stream_failure(
                 &state_for_report,
                 &trace_id_owned,
@@ -8321,6 +8485,7 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                 terminal_telemetry,
                 &provider_buffered_body,
                 candidate_started_unix_secs_for_report,
+                reported_failure_usage(failure_usage.as_ref(), stream_terminal_summary.as_ref()),
                 failure,
             )
             .await;
@@ -8377,8 +8542,12 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
             report_context_for_payload,
             request_diagnostics_for_report.as_ref(),
             stream_started_at_for_report,
+            &first_content_observer.timing,
+            (!stream_failed && (200..300).contains(&status_code))
+                .then_some((&plan_for_report, stream_terminal_summary.as_ref())),
             terminal_telemetry.as_ref(),
-        );
+        )
+        .await;
         let usage_payload = build_stream_usage_payload(
             trace_id_owned.clone(),
             report_kind_owned.unwrap_or_default(),
@@ -9042,7 +9211,7 @@ mod tests {
             Instant::now(),
             RequestStageTrace::from_env(),
             true,
-            frame_stream,
+            super::stamp_frame_stream(frame_stream),
             false,
             None,
             Some(&mut retry_scope),
@@ -9135,7 +9304,7 @@ mod tests {
             Instant::now(),
             RequestStageTrace::from_env(),
             true,
-            frame_stream,
+            super::stamp_frame_stream(frame_stream),
             false,
             None,
             Some(&mut retry_scope),
@@ -9283,7 +9452,7 @@ mod tests {
             Instant::now(),
             RequestStageTrace::from_env(),
             true,
-            frames,
+            super::stamp_frame_stream(frames),
             false,
             None,
             Some(&mut scope),
@@ -9896,6 +10065,93 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_stream_uses_wire_usage_once_without_body_capture_or_estimates() {
+        use aether_contracts::UsageTokenSource;
+        let context = json!({"provider_api_format":"openai:responses","client_api_format":"openai:responses"});
+        let estimated = ExecutionStreamTerminalSummary {
+            standardized_usage: Some(StandardizedUsage {
+                token_source: Some(UsageTokenSource::Estimated),
+                output_tokens: 999,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(super::reported_failure_usage(None, Some(&estimated)).is_none());
+        for earlier in [false, true] {
+            let mut observer = Some(super::StreamingStandardTerminalObserver::default());
+            let mut buffer = super::StreamUsageObservationBuffer::new(4096);
+            let usage = json!({"input_tokens":20,"output_tokens":1,"total_tokens":21});
+            let mut failed = json!({"type":"response.failed","response":{"status":"failed","error":{"message":"fixture"}}});
+            if earlier {
+                let interim = json!({"type":"response.in_progress","response":{"usage":usage}});
+                for _ in 0..2 {
+                    super::observe_stream_usage_bytes(
+                        observer.as_mut().unwrap(),
+                        &context,
+                        &mut buffer,
+                        format!("data: {interim}\n\n").as_bytes(),
+                    );
+                }
+            } else {
+                failed["response"]["usage"] = usage;
+            }
+            super::observe_stream_usage_bytes(
+                observer.as_mut().unwrap(),
+                &context,
+                &mut buffer,
+                format!("data: {failed}\n\n").as_bytes(),
+            );
+            let mut reported = None;
+            let summary = super::finalize_stream_usage_observer(
+                &mut observer,
+                Some(&context),
+                &mut buffer,
+                Some(&mut reported),
+            );
+            let measured =
+                super::reported_failure_usage(reported.as_ref(), summary.as_ref()).unwrap();
+            assert_eq!((measured.input_tokens, measured.output_tokens), (20, 1));
+            assert_eq!(measured.token_source, Some(UsageTokenSource::Reported));
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_failure_usage_is_scoped_to_the_request_and_candidate() {
+        use crate::request_diagnostics::{
+            remember_provider_response_usage, reported_attempt_usage, scope_request_diagnostics,
+        };
+        scope_request_diagnostics(async {
+            let mut plan = native_anthropic_stream_plan("metered-retry");
+            let id = plan.candidate_id.clone().unwrap();
+            super::remember_stream_error_usage(
+                &plan,
+                br#"{"error":{"message":"upstream unavailable"},"usage":{"input_tokens":20,"output_tokens":1}}"#,
+                Some(&json!({"error":{"message":"upstream unavailable"}})),
+            );
+            assert_eq!(
+                reported_attempt_usage(&plan.request_id, Some(&id))
+                    .unwrap()
+                    .input_tokens,
+                20
+            );
+            assert!(reported_attempt_usage("different-request", Some(&id)).is_none());
+            plan.candidate_id = Some("next-attempt".into());
+            assert!(
+                reported_attempt_usage(&plan.request_id, plan.candidate_id.as_deref()).is_none()
+            );
+            remember_provider_response_usage(
+                &plan,
+                &json!({"error":{},"usage":{"input_tokens":8,"output_tokens":2}}),
+            );
+            let usage =
+                reported_attempt_usage(&plan.request_id, plan.candidate_id.as_deref()).unwrap();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (8, 2));
+            assert!(reported_attempt_usage(&plan.request_id, Some(&id)).is_none());
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn stream_capture_budget_exhaustion_preserves_inline_bytes_and_terminal_usage() {
         use super::super::capture_budget::{StreamBodyCapture, StreamCaptureBudget};
@@ -9936,6 +10192,7 @@ mod tests {
                 &mut core.stream_usage_observer,
                 core.stream_usage_report_context.as_ref(),
                 &mut core.stream_usage_observer_buffered,
+                None,
             )
             .unwrap();
             assert!(summary.observed_finish);
@@ -9993,7 +10250,7 @@ mod tests {
         super::observe_stream_usage_bytes(observer.as_mut().unwrap(), &context, &mut buffer,
             b"data: {\"\\u0075sage\":{\"prompt_tokens\":100,\"completion_tokens\":500,\"prompt_tokens_details\":{\"cached_tokens\":0}},\"service_tier\":\"priority\"}\n\n");
         let summary =
-            super::finalize_stream_usage_observer(&mut observer, Some(&context), &mut buffer)
+            super::finalize_stream_usage_observer(&mut observer, Some(&context), &mut buffer, None)
                 .unwrap();
         assert!(summary
             .parser_error
@@ -10082,9 +10339,13 @@ mod tests {
             let tail = rewriter.finish().unwrap();
             client.append(&tail, 32 * 1024, &mut client_truncated);
             delivered.extend(tail);
-            let summary =
-                super::finalize_stream_usage_observer(&mut observer, Some(&context), &mut buffer)
-                    .unwrap();
+            let summary = super::finalize_stream_usage_observer(
+                &mut observer,
+                Some(&context),
+                &mut buffer,
+                None,
+            )
+            .unwrap();
             assert!(summary.observed_finish);
             assert!(summary.parser_error.is_none());
             let payload = super::build_stream_usage_payload(
@@ -10464,7 +10725,7 @@ mod tests {
             Instant::now(),
             RequestStageTrace::from_env(),
             true,
-            frame_stream,
+            super::stamp_frame_stream(frame_stream),
             false,
             None,
             Some(&mut retry_scope),
@@ -11155,7 +11416,7 @@ mod tests {
                 Instant::now(),
                 RequestStageTrace::from_env(),
                 true,
-                frame_stream,
+                super::stamp_frame_stream(frame_stream),
                 true,
                 None,
                 None,
@@ -11682,27 +11943,44 @@ mod tests {
 
     #[tokio::test]
     async fn inline_chat_records_pending_before_upstream_headers_and_preserves_created_at() {
-        let request_id = "req-inline-chat-early-pending";
+        assert_inline_chat_timing("req-inline-chat-early-pending", true).await;
+    }
+
+    #[tokio::test]
+    async fn inline_chat_without_a_write_receipt_times_first_output_from_forwarding() {
+        assert_inline_chat_timing("req-inline-chat-inbound-only", false).await;
+    }
+
+    async fn assert_inline_chat_timing(request_id: &'static str, measures_upstream_write: bool) {
         let listener = crate::test_support::bind_loopback_listener().await.unwrap();
         let addr = listener.local_addr().unwrap();
         let request_seen = Arc::new(Notify::new());
         let release_headers = Arc::new(Notify::new());
         let seen_for_route = Arc::clone(&request_seen);
         let release_for_route = Arc::clone(&release_headers);
+        let send_text = Arc::new(Notify::new());
+        let text_for_route = Arc::clone(&send_text);
+        let finish = Arc::new(Notify::new());
+        let finish_for_route = Arc::clone(&finish);
         let server = tokio::spawn(async move {
-            let app = Router::new().route("/v1/chat/completions", any(move || {
+            let app = Router::new().route("/v1/chat/completions", any(move |request: Bytes| {
                 let seen = Arc::clone(&seen_for_route);
                 let release = Arc::clone(&release_for_route);
+                let send_text = Arc::clone(&text_for_route);
+                let finish = Arc::clone(&finish_for_route);
                 async move {
+                    assert!(!request.is_empty());
                     seen.notify_one();
                     release.notified().await;
                     (
                         [(header::CONTENT_TYPE, "text/event-stream")],
-                        concat!(
-                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
-                            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\n",
-                            "data: [DONE]\n\n",
-                        ),
+                        Body::from_stream(stream! {
+                            yield Ok::<_, std::io::Error>(Bytes::from_static(b": keepalive\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan\"}}]}\n\n"));
+                            send_text.notified().await;
+                            yield Ok(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"));
+                            finish.notified().await;
+                            yield Ok(Bytes::from_static(b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" there\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}\n\ndata: [DONE]\n\n"));
+                        }),
                     )
                 }
             }));
@@ -11710,6 +11988,12 @@ mod tests {
         });
         let mut plan =
             direct_stream_test_plan(request_id, format!("http://{addr}/v1/chat/completions"));
+        if !measures_upstream_write {
+            plan.headers.insert(
+                aether_contracts::EXECUTION_REQUEST_FOLLOW_REDIRECTS_HEADER.into(),
+                "true".into(),
+            );
+        }
         plan.client_api_format = "openai:chat".into();
         plan.provider_api_format = "openai:chat".into();
         plan.provider_name = Some("custom".into());
@@ -11730,20 +12014,26 @@ mod tests {
                 enabled: true,
                 ..UsageRuntimeConfig::default()
             });
-        let execution = tokio::spawn(async move {
-            execute_execution_runtime_stream(
-                &state,
-                plan,
-                "trace-inline-chat-early-pending",
-                &test_decision(),
-                OPENAI_CHAT_STREAM_PLAN_KIND,
-                None,
-                Some(
-                    json!({"provider_api_format":"openai:chat", "client_api_format":"openai:chat"}),
-                ),
-            )
-            .await
-        });
+        let execution = tokio::spawn(crate::request_lifecycle::run_request_with_usage(
+            state.usage_runtime.clone(),
+            async move {
+                crate::request_diagnostics::record_request_accepted_at(
+                    Instant::now() - Duration::from_millis(25),
+                );
+                crate::request_diagnostics::record_client_body_received();
+                execute_execution_runtime_stream(
+                    &state,
+                    plan,
+                    "trace-inline-chat-early-pending",
+                    &test_decision(),
+                    OPENAI_CHAT_STREAM_PLAN_KIND,
+                    None,
+                    Some(json!({"provider_api_format":"openai:chat", "client_api_format":"openai:chat"})),
+                )
+                .await
+                .map(|response| response.expect("client response"))
+            },
+        ));
         tokio::time::timeout(Duration::from_secs(2), request_seen.notified())
             .await
             .unwrap();
@@ -11762,16 +12052,102 @@ mod tests {
         .await
         .expect("inline Chat must be visible while waiting for upstream headers");
         assert_eq!(pending.status, "pending");
+        assert!(pending.stream_timing().unwrap()["started_at_unix_ms"].is_u64());
+        let ingress = pending.stream_timing().unwrap()["client_upload_ms"]
+            .as_u64()
+            .unwrap();
+        assert!(ingress >= 25);
         assert!(!execution.is_finished());
 
+        let (forward, upload) = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let row = usage_repository
+                    .find_by_request_id(request_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let timing = row.stream_timing().unwrap();
+                let upload = timing["upload_ms"].as_u64();
+                if let Some(forward) = timing["forward_start_ms"]
+                    .as_u64()
+                    .filter(|_| upload.is_some() || !measures_upstream_write)
+                {
+                    assert_eq!(row.status, "pending");
+                    assert_eq!(timing["client_upload_ms"], ingress);
+                    assert_eq!(upload.is_some(), measures_upstream_write);
+                    assert!(forward >= ingress);
+                    assert!(upload.is_none_or(|ms| ms >= forward));
+                    if !measures_upstream_write {
+                        assert_ne!(timing["upload_tracking"], true);
+                    }
+                    assert!(timing.get("first_output_wait_ms").is_none());
+                    assert!(timing.get("first_text_wait_ms").is_none());
+                    assert!(timing.get("total_ms").is_none());
+                    break (forward, upload);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("forwarding must be visible before upstream sends response headers");
+        tokio::time::sleep(Duration::from_millis(30)).await;
         release_headers.notify_one();
         let response = tokio::time::timeout(Duration::from_secs(2), execution)
             .await
             .unwrap()
             .unwrap()
-            .unwrap()
-            .expect("client response");
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            .unwrap();
+        let reader = tokio::spawn(to_bytes(response.into_body(), usize::MAX));
+        let first_output = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let row = usage_repository
+                    .find_by_request_id(request_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let timing = row.stream_timing().unwrap();
+                if let Some(wait) = timing["first_output_wait_ms"].as_u64() {
+                    assert!(wait >= 30);
+                    assert_eq!(timing["first_output_observed"], true);
+                    assert!(timing.get("first_text_wait_ms").is_none());
+                    assert!(timing.get("total_ms").is_none());
+                    break wait;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(
+            "reasoning must publish first output while the upstream is still waiting to send text",
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        send_text.notify_one();
+        let first_text = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let row = usage_repository
+                    .find_by_request_id(request_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let timing = row.stream_timing().unwrap();
+                let wait = timing["first_text_wait_ms"].as_u64();
+                if let Some(wait) = wait {
+                    assert!(wait > first_output);
+                    assert_eq!(timing["first_output_wait_ms"], first_output);
+                    assert_eq!(timing["forward_start_ms"], forward);
+                    assert_eq!(timing["upload_ms"].as_u64(), upload);
+                    assert_eq!(timing["client_upload_ms"], ingress);
+                    assert!(timing.get("total_ms").is_none());
+                    break wait;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first text must be visible before the end of the stream");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        finish.notify_one();
+        let body = reader.await.unwrap().unwrap();
         assert!(String::from_utf8_lossy(&body).contains("[DONE]"));
         let completed = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -11790,6 +12166,20 @@ mod tests {
         .await
         .expect("completed usage should be persisted");
         assert_eq!(completed.created_at_unix_ms, pending.created_at_unix_ms);
+        assert_eq!(completed.output_tokens, 7);
+        let timing = completed.stream_timing().expect("gateway measurements");
+        assert_eq!(timing["client_upload_ms"], ingress);
+        assert!(timing["total_ms"].is_u64());
+        assert_eq!(timing["first_output_observed"], true);
+        assert_eq!(timing["upload_ms"].as_u64(), upload);
+        assert_eq!(timing["forward_start_ms"], forward);
+        assert_eq!(timing["first_output_wait_ms"], first_output);
+        assert_eq!(timing["first_text_wait_ms"], first_text);
+        assert_eq!(timing["output_performance"]["output_tokens"], 7);
+        assert_eq!(
+            timing["output_performance"]["duration_ms"],
+            timing["total_ms"]
+        );
         assert_eq!(completed.output_tokens, 7);
         assert!(
             completed.first_byte_time_ms.expect("first byte timing")
@@ -12433,7 +12823,7 @@ mod tests {
             Instant::now(),
             RequestStageTrace::from_env(),
             true,
-            frame_stream,
+            super::stamp_frame_stream(frame_stream),
             false,
             None,
             Some(&mut retry_scope),
@@ -12582,7 +12972,7 @@ mod tests {
             }
         });
         let mut reader = Box::pin(PostStopLimitedStreamReader::new(
-            stream,
+            super::stamp_frame_stream(stream),
             PostStopFrameReadBudget::new(),
         ));
         let waker = futures_util::task::noop_waker();
@@ -12616,7 +13006,10 @@ mod tests {
         combined.resize(combined.len() + GIANT_TAIL_BYTES, b'x');
         let frame_stream =
             futures_util::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from(combined))]);
-        let reader = PostStopLimitedStreamReader::new(frame_stream, PostStopFrameReadBudget::new());
+        let reader = PostStopLimitedStreamReader::new(
+            super::stamp_frame_stream(frame_stream),
+            PostStopFrameReadBudget::new(),
+        );
         let mut lines = tokio_util::codec::FramedRead::new(reader, execution_stream_frame_codec());
 
         super::read_next_frame(&mut lines)
@@ -12650,7 +13043,10 @@ mod tests {
     #[test]
     fn post_stop_activation_releases_over_limit_framed_buffer() {
         let frame_stream = futures_util::stream::empty::<Result<Bytes, std::io::Error>>();
-        let reader = PostStopLimitedStreamReader::new(frame_stream, PostStopFrameReadBudget::new());
+        let reader = PostStopLimitedStreamReader::new(
+            super::stamp_frame_stream(frame_stream),
+            PostStopFrameReadBudget::new(),
+        );
         let mut lines = tokio_util::codec::FramedRead::new(reader, execution_stream_frame_codec());
         lines
             .read_buffer_mut()

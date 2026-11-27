@@ -419,30 +419,30 @@ async fn bootstrap_responses_websocket(
     context: &WebSocketRequestContext,
     upgraded_at: std::time::Instant,
 ) -> Option<BoundResponsesConnection> {
-    let (_first_text, first_event) = match receive_initial_response_create(client_socket).await {
-        Ok(value) => value,
-        Err(failure) => {
-            if let Some(client_message) = failure.error.client_message() {
-                log_initial_message_failure(context, &failure, upgraded_at);
-                send_gateway_error_with_stream_id(
-                    client_socket,
-                    failure.error.code(),
-                    client_message,
-                    failure.stream_id.as_deref(),
-                )
-                .await;
-                close_client_socket(
-                    client_socket,
-                    failure.error.close_code(),
-                    "invalid_initial_event",
-                )
-                .await;
+    let (request_started_at, first_event) =
+        match receive_initial_response_create(client_socket).await {
+            Ok(value) => value,
+            Err(failure) => {
+                if let Some(client_message) = failure.error.client_message() {
+                    log_initial_message_failure(context, &failure, upgraded_at);
+                    send_gateway_error_with_stream_id(
+                        client_socket,
+                        failure.error.code(),
+                        client_message,
+                        failure.stream_id.as_deref(),
+                    )
+                    .await;
+                    close_client_socket(
+                        client_socket,
+                        failure.error.close_code(),
+                        "invalid_initial_event",
+                    )
+                    .await;
+                }
+                return None;
             }
-            return None;
-        }
-    };
+        };
 
-    let request_started_at = std::time::Instant::now();
     let initial_previous_response_id = first_event
         .get("previous_response_id")
         .and_then(Value::as_str)
@@ -963,7 +963,7 @@ async fn bootstrap_responses_websocket(
         &first_event,
         adapter,
         plan_usage_permit.as_ref(),
-        |state| first_turn.record_upstream_request_state(state),
+        |send_state| first_turn.record_upstream_request_state(&state, send_state),
     )
     .await
     {
@@ -1197,7 +1197,7 @@ async fn close_terminated_relay(
 /// 但不会重置计时器。防止客户端通过周期性 Ping 无限占用 connection permit。
 async fn receive_initial_response_create(
     client_socket: &mut WebSocket,
-) -> Result<(String, Value), InitialMessageFailure> {
+) -> Result<(std::time::Instant, Value), InitialMessageFailure> {
     receive_initial_response_create_with_deadline(
         client_socket,
         RESPONSES_WEBSOCKET_SESSION_LIMITS.initial_message_timeout,
@@ -1214,7 +1214,7 @@ async fn receive_initial_response_create(
 async fn receive_initial_response_create_with_deadline<S>(
     socket: &mut S,
     deadline_budget: std::time::Duration,
-) -> Result<(String, Value), InitialMessageFailure>
+) -> Result<(std::time::Instant, Value), InitialMessageFailure>
 where
     S: futures_util::Stream<Item = Result<AxumWsMessage, axum::Error>>
         + futures_util::Sink<AxumWsMessage, Error = axum::Error>
@@ -1263,13 +1263,13 @@ where
                 ));
             }
             AxumWsMessage::Text(text) => {
-                let text = text.to_string();
-                let event: Value = serde_json::from_str(&text).map_err(|_| {
+                let received_at = std::time::Instant::now();
+                let event: Value = serde_json::from_str(text.as_str()).map_err(|_| {
                     InitialMessageFailure::new(InitialMessageError::InvalidJson, last_frame)
                 })?;
                 validate_initial_response_create(&event)
                     .map_err(|error| InitialMessageFailure::for_event(error, last_frame, &event))?;
-                return Ok((text, event));
+                return Ok((received_at, event));
             }
         }
     }
@@ -2618,8 +2618,7 @@ mod tests {
             .await
             .expect("handle should finish within 2s")
             .expect("task should not panic");
-        let (text, event) = result.expect("should return Ok");
-        assert_eq!(text, event_text);
+        let (_, event) = result.expect("should return Ok");
         assert_eq!(event["type"], "response.create");
         assert_eq!(event["model"], "gpt-4o");
     }

@@ -113,6 +113,7 @@ const INTERNAL_REPORT_OBSERVATION_FIELDS: &[&str] = &[
     "kiro_simulated_cache_enabled",
     "stage_timings_ms",
     "db_timings_ms",
+    "stream_timing",
     "end_to_end_time_ms",
     "end_to_end_first_byte_time_ms",
     "windsurf_native_runtime",

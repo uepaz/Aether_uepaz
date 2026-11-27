@@ -260,6 +260,7 @@ pub(super) struct ResponsesProviderAttempt {
     request_started_at: Instant,
     first_client_event_at: Option<Instant>,
     request_finished_at: Option<Instant>,
+    live_clock: Option<crate::request_diagnostics::LiveRequestClock>,
     started_at: Instant,
     provider_request_started_at_unix_ms: u64,
     provider_request_order_id: String,
@@ -269,6 +270,11 @@ pub(super) struct ResponsesProviderAttempt {
     client_capture: AttemptBodyCapture,
     upstream_bytes: u64,
     first_event_elapsed_ms: Option<u64>,
+    sent_at: Option<Instant>,
+    text_progress_recorded: bool,
+    downstream_end: Option<Instant>,
+    delivery_timing: crate::execution_runtime::stream::DeliveryTiming,
+    output_timing: crate::execution_runtime::stream::OutputTiming,
     first_event_timeout: Option<Duration>,
     terminal_timeout: Duration,
     admission: Option<ResponsesWebSocketTurnAdmission>,
@@ -738,6 +744,14 @@ pub(super) async fn begin_unowned_responses_websocket_turn(
             .is_some_and(PlanUsagePolicySnapshot::uses_wallet_fallback),
     )
     .await?;
+    crate::request_diagnostics::record_live_usage_start(&mut report_context, request_started_at);
+    let live_clock = state
+        .live_request_clocks
+        .start(&plan.request_id, request_started_at);
+    if let Some(context) = &mut report_context {
+        context["stream_timing"]["upload_tracking"] = true.into();
+        context["stream_timing"]["confirmed_elapsed_ms"] = elapsed_ms(request_started_at).into();
+    }
     let lifecycle = ExecutionAttemptLifecycle::begin(
         state,
         AttemptLifecycleSeed {
@@ -763,6 +777,7 @@ pub(super) async fn begin_unowned_responses_websocket_turn(
         request_started_at,
         first_client_event_at: None,
         request_finished_at: None,
+        live_clock,
         started_at: Instant::now(),
         provider_request_started_at_unix_ms: current_unix_ms(),
         provider_request_order_id: uuid::Uuid::now_v7().to_string(),
@@ -772,6 +787,11 @@ pub(super) async fn begin_unowned_responses_websocket_turn(
         client_capture: AttemptBodyCapture::default(),
         upstream_bytes: 0,
         first_event_elapsed_ms: None,
+        sent_at: None,
+        text_progress_recorded: false,
+        downstream_end: None,
+        delivery_timing: Default::default(),
+        output_timing: Default::default(),
         first_event_timeout,
         terminal_timeout,
         admission: Some(admission),
@@ -976,7 +996,11 @@ impl ResponsesProviderAttempt {
 
     /// Starts the per-turn response deadlines only after the corresponding
     /// `response.create` has been accepted by the upstream socket writer.
-    pub(super) fn record_upstream_request_state(&mut self, state: UpstreamRequestState) {
+    pub(super) fn record_upstream_request_state(
+        &mut self,
+        app: &AppState,
+        state: UpstreamRequestState,
+    ) {
         match state {
             UpstreamRequestState::NotStarted => {
                 debug_assert!(
@@ -990,6 +1014,13 @@ impl ResponsesProviderAttempt {
                     UpstreamRequestState::NotStarted
                 );
                 self.upstream_request_state = state;
+                if !self.owns_terminal_usage {
+                    app.usage_runtime.record_stream_timing_progress(
+                        app.usage_lifecycle_data_state().as_ref(),
+                        &self.lifecycle.plan().request_id,
+                        serde_json::json!({"upload_tracking":true, "confirmed_elapsed_ms":elapsed_ms(self.request_started_at)}),
+                    );
+                }
                 self.owns_terminal_usage = true;
                 self.started_at = Instant::now();
                 self.provider_request_started_at_unix_ms = current_unix_ms();
@@ -1000,6 +1031,14 @@ impl ResponsesProviderAttempt {
                 debug_assert_eq!(
                     self.upstream_request_state,
                     UpstreamRequestState::PossiblySent
+                );
+                let sent = Instant::now();
+                self.sent_at = Some(sent);
+                let upload_ms = sent.duration_since(self.request_started_at).as_millis() as u64;
+                app.usage_runtime.record_stream_timing_progress(
+                    app.usage_lifecycle_data_state().as_ref(),
+                    &self.lifecycle.plan().request_id,
+                    serde_json::json!({"upload_ms":upload_ms, "confirmed_elapsed_ms":upload_ms}),
                 );
                 self.upstream_request_state = state;
             }
@@ -1042,6 +1081,7 @@ impl ResponsesProviderAttempt {
         &mut self,
         frame: &ParsedResponsesWebSocketFrame<'_>,
         adapter: &dyn ResponsesWebSocketProtocolAdapter,
+        received_at: Instant,
     ) -> Option<ResponsesWebSocketTurnObservation> {
         self.upstream_bytes = self
             .upstream_bytes
@@ -1055,6 +1095,7 @@ impl ResponsesProviderAttempt {
         let events = frame.protocol_events();
         let mut report_context = self.lifecycle.take_report_context();
         for event in &events {
+            self.output_timing.observe(event, None, received_at);
             // 观测已经走结构化入口，但捕获仍然必须是 SSE 形状：usage runtime 按
             // `data:` 行解析被捕获的 body 判定终态。
             self.capture_sse_event(event);
@@ -1118,22 +1159,75 @@ impl ResponsesProviderAttempt {
     /// 与 provider 终态分开记录：供应商已经给出终态时，这条事实只影响
     /// candidate 的错误分类和审计里的投递标记，不作废账单。
     pub(super) fn record_client_delivery_aborted(&mut self, reason: &'static str) {
+        self.live_clock.take();
         if matches!(self.client_delivery, AttemptClientDelivery::Complete) {
             self.client_delivery = AttemptClientDelivery::Aborted { reason };
         }
     }
 
-    pub(super) fn capture_client_frame(&mut self, event: &Value) {
-        self.first_client_event_at.get_or_insert_with(Instant::now);
+    pub(super) fn capture_client_frame(&mut self, event: &Value, wire: Option<&str>) {
+        let terminal = super::frame::contains_terminal_event(event);
+        if terminal {
+            self.live_clock.take();
+        }
+        let delivered_at = Instant::now();
+        if let Some(text) = wire {
+            self.delivery_timing
+                .websocket(self.request_started_at, delivered_at, text);
+        }
+        self.first_client_event_at.get_or_insert(delivered_at);
+        if terminal {
+            self.downstream_end.get_or_insert(delivered_at);
+        }
         self.client_capture
             .append(&websocket_event_as_sse_line(event));
     }
 
     pub(super) fn record_request_finished(&mut self) {
+        self.live_clock.take();
         self.request_finished_at.get_or_insert_with(Instant::now);
     }
 
     pub(super) async fn mark_stream_started(&mut self, state: &AppState) {
+        if self.output_timing.first.is_none() {
+            return;
+        }
+        if self.lifecycle.started_recorded() {
+            if !self.text_progress_recorded && self.output_timing.first_text.is_some() {
+                let mut timing =
+                    self.output_timing
+                        .metadata(Some(self.request_started_at), self.sent_at, None);
+                if let (Some(_), Some(text)) = (&self.live_clock, self.output_timing.first_text) {
+                    timing["confirmed_elapsed_ms"] =
+                        (text.duration_since(self.request_started_at).as_millis() as u64).into();
+                }
+                state.usage_runtime.record_stream_timing_progress(
+                    state.usage_lifecycle_data_state().as_ref(),
+                    &self.lifecycle.plan().request_id,
+                    timing,
+                );
+                self.text_progress_recorded = true;
+            }
+            return;
+        }
+        self.text_progress_recorded = self.output_timing.first_text.is_some();
+        let mut context = self
+            .lifecycle
+            .take_report_context()
+            .unwrap_or_else(|| json!({}));
+        context["stream_timing"] =
+            self.output_timing
+                .metadata(Some(self.request_started_at), self.sent_at, None);
+        if let (Some(_), Some(observed)) = (
+            &self.live_clock,
+            self.output_timing.first_text.or(self.output_timing.first),
+        ) {
+            context["stream_timing"]["confirmed_elapsed_ms"] =
+                (observed.duration_since(self.request_started_at).as_millis() as u64).into();
+        }
+        let mut context = Some(context);
+        crate::request_diagnostics::record_live_usage_start(&mut context, self.request_started_at);
+        self.lifecycle.set_report_context(context);
         let telemetry = self.telemetry();
         self.lifecycle
             .mark_started(state, STREAM_STARTED_STATUS_CODE, &telemetry)
@@ -1172,10 +1266,36 @@ impl ResponsesProviderAttempt {
         }
         let summary = self.finish_summary(facts);
         let telemetry = self.telemetry();
+        let mut stream_timing = self.output_timing.metadata(
+            Some(self.request_started_at),
+            self.sent_at,
+            self.downstream_end,
+        );
+        if let (Some(end), Some(counts)) = (
+            self.downstream_end,
+            self.output_timing
+                .counts(summary.standardized_usage.as_ref()),
+        ) {
+            if (200..300).contains(&facts.provider.status_code())
+                && !facts.provider.cancelled_by_provider()
+                && matches!(facts.delivery, AttemptClientDelivery::Complete)
+            {
+                let plan = self.lifecycle.plan();
+                stream_timing["output_performance"] = self.delivery_timing.facts(
+                    self.request_started_at,
+                    end,
+                    counts,
+                    &plan.provider_api_format,
+                    &plan.client_api_format,
+                    self.output_timing.upstream_reasoning,
+                );
+            }
+        }
         let usage_timing = AttemptUsageTiming {
             request_started_at: self.request_started_at,
             first_client_event_at: self.first_client_event_at,
             finished_at: self.request_finished_at.unwrap_or_else(Instant::now),
+            stream_timing,
         };
         let terminal_error_body = self.terminal_error_body.take();
 
@@ -1252,7 +1372,10 @@ impl ResponsesProviderAttempt {
     fn telemetry(&self) -> ExecutionTelemetry {
         let sampled_at = self.request_finished_at.unwrap_or_else(Instant::now);
         ExecutionTelemetry {
-            ttfb_ms: self.first_event_elapsed_ms,
+            ttfb_ms: self
+                .output_timing
+                .first
+                .map(|first| duration_ms(first.saturating_duration_since(self.started_at))),
             elapsed_ms: Some(duration_ms(
                 sampled_at.saturating_duration_since(self.started_at),
             )),

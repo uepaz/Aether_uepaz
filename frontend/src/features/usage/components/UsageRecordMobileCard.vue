@@ -33,14 +33,14 @@
             variant="outline"
             class="whitespace-nowrap animate-pulse border-muted-foreground/30 text-muted-foreground text-[10px] px-1.5 h-4 leading-4 inline-flex items-center flex-shrink-0"
           >
-            {{ t('ui.waiting251bc40') }}
+            {{ t('ui.waitingForOutput') }}
           </Badge>
           <Badge
             v-else-if="getDisplayStatus(record) === 'streaming'"
             variant="outline"
             class="whitespace-nowrap animate-pulse border-primary/50 text-primary text-[10px] px-1.5 h-4 leading-4 inline-flex items-center flex-shrink-0"
           >
-            {{ t('ui.transfer') }}
+            {{ t('ui.outputInProgress') }}
           </Badge>
           <Badge
             v-else-if="record.status === 'cancelled'"
@@ -144,33 +144,7 @@
 
     <!-- 第四行：性能指标 -->
     <div class="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[10px] leading-3.5 text-muted-foreground">
-      <span
-        class="min-w-0 truncate whitespace-nowrap tabular-nums text-foreground"
-        :title="getRecordPerformanceTitle(record)"
-      >
-        <span class="text-muted-foreground">{{ t('ui.durationSpeed') }}</span>
-        <template v-if="getDisplayStatus(record) === 'pending' || getDisplayStatus(record) === 'streaming'">
-          <span class="ml-1">{{ formatRecordDurationSeconds(record.first_byte_time_ms) }}</span>
-          <span class="text-muted-foreground"> / </span>
-          <ElapsedTimeText
-            class="text-primary"
-            :created-at="record.created_at"
-            :response-time-updated-at="record.response_time_updated_at ?? null"
-            :status="getDisplayStatus(record)"
-            :response-time-ms="record.response_time_ms ?? null"
-          />
-          <span class="text-muted-foreground"> / </span>
-          <span>{{ formatOutputRate(getRecordDisplayOutputRate(record)) }}</span>
-        </template>
-        <span
-          v-else-if="hasRecordDisplayLatency(record)"
-          class="ml-1"
-        >{{ formatRecordLatencyPair(record) }} / {{ formatOutputRate(getRecordDisplayOutputRate(record)) }}</span>
-        <span
-          v-else
-          class="ml-1"
-        >- / {{ formatOutputRate(getRecordDisplayOutputRate(record)) }}</span>
-      </span>
+      <UsageRecordTiming :record="record" show-labels />
       <span class="text-muted-foreground/40">·</span>
       <span
         class="min-w-0 truncate whitespace-nowrap tabular-nums text-foreground"
@@ -208,7 +182,6 @@ import { Badge } from '@/components/ui'
 import { formatTokens } from '@/utils/format'
 import { formatApiFormat } from '@/api/endpoints/types/api-format'
 import { useDarkMode } from '@/composables/useDarkMode'
-import { formatOutputRate } from '../performance'
 import { isUsageRecordFailed, isUsageWebSocket } from '../utils/status'
 import { formatUsageWebSocketTransportTitle as getWebSocketTransportTitle } from '../utils/websocketTransport'
 import {
@@ -225,16 +198,11 @@ import {
   formatOptionalTokens,
   hasRecordCacheTokens,
   getRecordCacheTokensTitle,
-  formatRecordLatencyPair,
-  formatRecordDurationSeconds,
-  hasRecordDisplayLatency,
-  getRecordDisplayOutputRate,
-  getRecordPerformanceTitle,
   skippedCandidateTooltip,
   skippedCandidateAriaLabel,
 } from '../utils/usageRecordDisplay'
 import type { UsageRecord } from '../types'
-import ElapsedTimeText from './ElapsedTimeText.vue'
+import UsageRecordTiming from './UsageRecordTiming.vue'
 import UsageModelDisplay from './UsageModelDisplay.vue'
 import UsageCostDisplay from './UsageCostDisplay.vue'
 import UsageProviderDisplay from './UsageProviderDisplay.vue'

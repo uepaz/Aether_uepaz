@@ -18,11 +18,12 @@ pub(crate) use self::adaptation::{
 pub(crate) use self::api::{
     gemini_generate_content_response_has_visible_output, CODEX_RESPONSES_LITE_HEADER,
 };
-pub(crate) use self::finalize::common::LocalCoreSyncFinalizeOutcome;
+pub(crate) use self::finalize::common::{
+    build_local_conversion_failure_outcome, LocalCoreSyncFinalizeOutcome,
+};
 pub(crate) use self::finalize::internal::{
     maybe_bridge_standard_sync_json_to_stream, maybe_build_stream_response_rewriter,
-    maybe_build_sync_finalize_outcome, maybe_compile_sync_finalize_response,
-    SyncToStreamBridgeOutcome,
+    maybe_build_sync_finalize_outcome, SyncToStreamBridgeOutcome,
 };
 pub(crate) use self::planner::openai_responses_reasoning_replay_policy;
 pub(crate) use self::planner::{
@@ -154,6 +155,10 @@ pub(crate) fn collect_control_headers(
     headers: &http::HeaderMap,
 ) -> std::collections::BTreeMap<String, String> {
     crate::headers::collect_control_headers(headers)
+}
+
+pub(crate) fn client_trace_id_from_headers(headers: &http::HeaderMap) -> Option<String> {
+    crate::headers::header_value_str(headers, crate::constants::TRACE_ID_HEADER)
 }
 
 pub(crate) fn request_origin_from_headers(headers: &http::HeaderMap) -> RequestOrigin {

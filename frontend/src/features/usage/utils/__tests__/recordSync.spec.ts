@@ -6,8 +6,19 @@ import {
   mergeUsageRecordFirstByteTimeMs,
   mergeUsageRecordLifecycleSnapshot,
   mergeUsageRecordResponseTiming,
+  mergeUsageStreamTiming,
   syncUsageRecordStreamResolution,
 } from '../recordSync'
+
+describe('mergeUsageStreamTiming', () => {
+  it('keeps the latest confirmed elapsed time when a list refresh races an active poll', () => {
+    const observed = { confirmed_elapsed_ms: 6000, upload_ms: 50 }
+    expect(mergeUsageStreamTiming(observed, { confirmed_elapsed_ms: 2000 })).toEqual({ confirmed_elapsed_ms: 6000 })
+    expect(mergeUsageStreamTiming(observed, {})).toEqual({ confirmed_elapsed_ms: 6000 })
+    expect(mergeUsageStreamTiming(observed, { total_ms: 7000 })).toMatchObject({ total_ms: 7000 })
+    expect(mergeUsageStreamTiming({ total_ms: 7000 }, { confirmed_elapsed_ms: 5000 })).toMatchObject({ total_ms: 7000 })
+  })
+})
 
 function buildUsageRecord(overrides: Partial<UsageRecord> = {}): UsageRecord {
   return {

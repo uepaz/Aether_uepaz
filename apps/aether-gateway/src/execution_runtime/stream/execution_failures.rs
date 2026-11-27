@@ -63,9 +63,9 @@ struct StreamFailureBodyFields<'a> {
     extra_error_fields: &'a Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamFailureHandling {
-    Terminal,
+#[derive(Debug, Clone, Copy)]
+enum StreamFailureHandling<'a> {
+    Terminal(Option<&'a aether_contracts::StandardizedUsage>),
     HonorLocalFailover,
 }
 
@@ -416,7 +416,7 @@ async fn record_stream_sync_failure(
     payload: &GatewaySyncReportRequest,
     candidate_status_code: Option<u16>,
     started_at_unix_ms: Option<u64>,
-    handling: StreamFailureHandling,
+    handling: StreamFailureHandling<'_>,
 ) -> LocalFailoverAnalysis {
     let error_type = stream_failure_body_field(payload, "type").unwrap_or("internal");
     let error_message = stream_failure_body_field(payload, "message").unwrap_or_default();
@@ -532,7 +532,20 @@ async fn record_stream_sync_failure(
                 .as_ref()
                 .or(analytics_context.as_ref()),
         );
-        let payload_seed = build_sync_terminal_usage_payload_seed(payload);
+        let mut payload_seed = build_sync_terminal_usage_payload_seed(payload);
+        let reported = match handling {
+            StreamFailureHandling::Terminal(usage) => usage.cloned(),
+            StreamFailureHandling::HonorLocalFailover => None,
+        }
+        .or_else(|| {
+            crate::request_diagnostics::reported_attempt_usage(
+                &plan.request_id,
+                plan.candidate_id.as_deref(),
+            )
+        });
+        if reported.is_some() {
+            payload_seed.standardized_usage = reported;
+        }
         state
             .usage_runtime
             .record_sync_terminal(
@@ -719,7 +732,7 @@ pub(super) async fn handle_prefetch_stream_failure(
         if honor_local_failover {
             StreamFailureHandling::HonorLocalFailover
         } else {
-            StreamFailureHandling::Terminal
+            StreamFailureHandling::Terminal(None)
         },
     )
     .await;
@@ -819,7 +832,13 @@ async fn handle_prefetch_transport_stream_failure(
                 .as_ref()
                 .or(analytics_context.as_ref()),
         );
-        let payload_seed = build_sync_terminal_usage_payload_seed(&payload);
+        let mut payload_seed = build_sync_terminal_usage_payload_seed(&payload);
+        if let Some(usage) = crate::request_diagnostics::reported_attempt_usage(
+            &plan.request_id,
+            plan.candidate_id.as_deref(),
+        ) {
+            payload_seed.standardized_usage = Some(usage);
+        }
         state
             .usage_runtime
             .record_sync_terminal(
@@ -885,6 +904,7 @@ pub(super) async fn submit_midstream_stream_failure(
     telemetry: Option<ExecutionTelemetry>,
     buffered_body: &[u8],
     started_at_unix_ms: u64,
+    reported_usage: Option<&aether_contracts::StandardizedUsage>,
     failure: StreamFailureReport,
 ) {
     let background_report_kind =
@@ -910,7 +930,7 @@ pub(super) async fn submit_midstream_stream_failure(
         &payload,
         candidate_status_code,
         Some(started_at_unix_ms),
-        StreamFailureHandling::Terminal,
+        StreamFailureHandling::Terminal(reported_usage),
     )
     .await;
     if !submit_background_report {

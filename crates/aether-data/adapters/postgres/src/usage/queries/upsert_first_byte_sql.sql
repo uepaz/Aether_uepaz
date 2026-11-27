@@ -110,7 +110,18 @@ DO UPDATE SET
     ELSE EXCLUDED.first_byte_time_ms
   END,
   status = 'streaming',
-  request_metadata = COALESCE("usage".request_metadata, EXCLUDED.request_metadata),
+  request_metadata = CASE
+    WHEN EXCLUDED.request_metadata->'stream_timing'->>'first_output_observed' = 'true'
+      OR EXCLUDED.request_metadata #> '{stream_timing,confirmed_elapsed_ms}' IS NOT NULL
+      THEN jsonb_set(COALESCE("usage".request_metadata, EXCLUDED.request_metadata)::jsonb,
+        '{stream_timing}', COALESCE((COALESCE("usage".request_metadata, EXCLUDED.request_metadata)->'stream_timing')::jsonb, '{}'::jsonb)
+          || CASE WHEN EXCLUDED.request_metadata->'stream_timing'->>'first_output_observed' = 'true'
+               THEN (EXCLUDED.request_metadata->'stream_timing')::jsonb ELSE '{}'::jsonb END
+          || jsonb_strip_nulls(jsonb_build_object('confirmed_elapsed_ms', GREATEST(
+               ("usage".request_metadata #> '{stream_timing,confirmed_elapsed_ms}')::jsonb,
+               (EXCLUDED.request_metadata #> '{stream_timing,confirmed_elapsed_ms}')::jsonb))))::json
+    ELSE COALESCE("usage".request_metadata, EXCLUDED.request_metadata)
+  END,
   updated_at_unix_secs = GREATEST(
     COALESCE(NULLIF("usage".updated_at_unix_secs, 0), 0),
     COALESCE(NULLIF(EXCLUDED.updated_at_unix_secs, 0), 0),

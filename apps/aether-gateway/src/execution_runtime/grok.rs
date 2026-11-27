@@ -289,6 +289,7 @@ async fn execute_grok_app_chat_stream(
     let upstream_plan = grok_upstream_plan(plan, report_context).await?;
     let request_body = build_request_body(&upstream_plan)?;
     let started_at = Instant::now();
+    crate::request_diagnostics::start_http_forward(false);
     let response = send_request(&upstream_plan, request_body).await?;
     let status_code = response.status_code();
     let headers = response.headers();
@@ -542,7 +543,7 @@ async fn collect_grok_response_stream(
                 )?;
             }
         }
-        DirectHttpResponse::HyperH2c(response) => {
+        DirectHttpResponse::Hyper(response) => {
             let mut stream = response.into_body().into_data_stream();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|err| {
@@ -621,7 +622,7 @@ fn grok_response_body_stream(response: DirectHttpResponse) -> GrokUpstreamBodySt
                 })
             })
             .boxed(),
-        DirectHttpResponse::HyperH2c(response) => response
+        DirectHttpResponse::Hyper(response) => response
             .into_body()
             .into_data_stream()
             .map(|chunk| {

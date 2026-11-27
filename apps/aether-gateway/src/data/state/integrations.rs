@@ -440,6 +440,17 @@ impl UsageRecordWriter for GatewayDataState {
     ) -> Result<(), DataLayerError> {
         GatewayDataState::upsert_pending_usage_many(self, records).await
     }
+
+    async fn update_active_stream_timing(
+        &self,
+        request_id: &str,
+        timing: &serde_json::Value,
+    ) -> Result<(), DataLayerError> {
+        match &self.usage_writer {
+            Some(writer) => writer.update_active_stream_timing(request_id, timing).await,
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]

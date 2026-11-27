@@ -23,6 +23,44 @@ use aether_data_contracts::repository::usage::{
 use serde_json::json;
 
 #[tokio::test]
+async fn active_round_elapsed_survives_delayed_progress_and_retry_resets() {
+    let id = "confirmed-clock";
+    let mut row = sample_usage(id, 1);
+    row.status = "pending".into();
+    row.billing_status = "pending".into();
+    row.finalized_at_unix_secs = None;
+    row.request_metadata =
+        Some(json!({"stream_timing":{"confirmed_elapsed_ms":6000,"upload_ms":500}}));
+    let repository = InMemoryUsageReadRepository::seed(vec![row]);
+    for progress in [json!({"confirmed_elapsed_ms":400}), json!({})] {
+        repository
+            .update_active_stream_timing(id, &progress)
+            .await
+            .unwrap();
+        let stored = repository.find_by_request_id(id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.stream_timing(),
+            Some(json!({"confirmed_elapsed_ms":6000}))
+        );
+    }
+    let mut next = sample_upsert_usage_record(id);
+    next.status = "streaming".into();
+    next.billing_status = "pending".into();
+    next.finalized_at_unix_secs = None;
+    for metadata in [
+        json!({"stream_timing":{"confirmed_elapsed_ms":800}}),
+        json!({"is_stream":true}),
+    ] {
+        next.request_metadata = Some(metadata);
+        let stored = repository.upsert(next.clone()).await.unwrap();
+        assert_eq!(
+            stored.stream_timing().unwrap()["confirmed_elapsed_ms"],
+            6000
+        );
+    }
+}
+
+#[tokio::test]
 async fn customer_billing_statistics_use_frozen_factors_and_preserve_legacy_provider_cost() {
     use aether_data_contracts::repository::usage::*;
     let now = chrono::Utc::now();

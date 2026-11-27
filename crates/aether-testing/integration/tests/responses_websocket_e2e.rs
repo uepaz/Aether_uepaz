@@ -574,6 +574,47 @@ async fn client_disconnect_before_any_provider_output_settles_a_void_row() -> Re
 }
 
 #[tokio::test]
+async fn streamed_reasoning_publishes_first_output_before_websocket_text() -> Result<(), BoxError> {
+    let harness = Harness::start(UpstreamBehavior::ReasoningBeforeText).await?;
+    let (mut client, request_id) = harness.connect_with_request_id().await?;
+    client
+        .send(response_create(json!({"input": "reason before answering"})))
+        .await?;
+    receive_event(&mut client, "response.reasoning_text.delta").await?;
+    let active = harness
+        .usage_audits_where(1, "streaming reasoning before text", |row| {
+            row.request_id == request_id
+                && row.status == "streaming"
+                && row.stream_timing().is_some_and(|t| {
+                    t["first_output_wait_ms"].is_u64() && t.get("first_text_wait_ms").is_none()
+                })
+        })
+        .await?;
+    let live = active[0].stream_timing().unwrap();
+    assert!(live["upload_ms"].is_u64());
+    assert!(live.get("total_ms").is_none());
+    harness.upstream.release_completion.notify_one();
+    receive_event(&mut client, "response.completed").await?;
+    let finished = harness
+        .usage_audits_where(1, "completed reasoning turn", |row| {
+            row.request_id == request_id && row.status == "completed"
+        })
+        .await?;
+    let timing = finished[0].stream_timing().unwrap();
+    assert_eq!(timing["first_output_wait_ms"], live["first_output_wait_ms"]);
+    assert_eq!(timing["upload_ms"], live["upload_ms"]);
+    assert!(timing["first_text_wait_ms"].is_u64());
+    assert!(timing["total_ms"].is_u64());
+    assert!(timing.get("version").is_none());
+    let speed = &timing["output_performance"];
+    assert_eq!(speed["output_tokens"], OUTPUT_TOKENS);
+    assert_eq!(speed["duration_ms"], timing["total_ms"]);
+    assert!(speed["first_text_ms"].as_u64().unwrap() >= speed["ttft_ms"].as_u64().unwrap());
+    assert_eq!(finished[0].output_tokens, OUTPUT_TOKENS);
+    Ok(())
+}
+
+#[tokio::test]
 async fn client_disconnect_defaults_to_completing_and_billing_the_turn() -> Result<(), BoxError> {
     let harness = Harness::start(UpstreamBehavior::CompleteAfterRelease).await?;
     let mut client = harness.connect().await?;
@@ -951,6 +992,21 @@ async fn quota_retry_includes_the_first_attempt_in_end_to_end_timing() -> Result
         .send(response_create(json!({"input": "measure the whole retry"})))
         .await?;
     receive_event(&mut client, "response.created").await?;
+    // A connection-level setup event already arrived. It must not end this turn's output wait.
+    let active = harness
+        .usage_audits_where(1, "replacement upload before output", |row| {
+            row.request_id == request_id
+                && row.stream_timing().is_some_and(|timing| {
+                    timing["upload_ms"]
+                        .as_u64()
+                        .is_some_and(|ms| ms >= QUOTA_DELAY_MS)
+                        && timing.get("first_output_wait_ms").is_none()
+                        && timing.get("total_ms").is_none()
+                })
+        })
+        .await?;
+    let live_upload = active[0].stream_timing().unwrap()["upload_ms"].clone();
+    tokio::time::sleep(Duration::from_millis(100)).await;
     harness.upstream.release_completion.notify_one();
     receive_event(&mut client, "response.completed").await?;
     let audits = harness
@@ -965,6 +1021,28 @@ async fn quota_retry_includes_the_first_attempt_in_end_to_end_timing() -> Result
         .request_metadata
         .as_ref()
         .ok_or("usage metadata unavailable")?;
+    let measured = audit.stream_timing().ok_or("missing retry measurements")?;
+    assert_eq!(measured["upload_ms"], live_upload);
+    let upload = measured["upload_ms"]
+        .as_u64()
+        .ok_or("missing successful flush")?;
+    assert!(upload >= QUOTA_DELAY_MS);
+    let delivered = measured["total_ms"]
+        .as_u64()
+        .ok_or("missing downstream terminal handoff")?;
+    assert!(delivered >= upload);
+    let first_wait = measured["first_output_wait_ms"]
+        .as_u64()
+        .ok_or("missing first effective output")?;
+    assert!(first_wait >= 100);
+    assert!(delivered.saturating_add(1) >= upload + first_wait);
+    let speed = &measured["output_performance"];
+    assert_eq!(speed["output_tokens"], OUTPUT_TOKENS);
+    assert_eq!(speed["duration_ms"], delivered);
+    let client_first = speed["ttft_ms"].as_u64().expect("first delivered delta");
+    assert!(client_first >= QUOTA_DELAY_MS && client_first <= delivered);
+    assert_eq!(audit.output_tokens, OUTPUT_TOKENS);
+
     let first_byte = metadata["end_to_end_first_byte_time_ms"]
         .as_u64()
         .ok_or("missing logical turn first byte timing")?;
@@ -1001,6 +1079,7 @@ async fn quota_retry_includes_the_first_attempt_in_end_to_end_timing() -> Result
         Some(first_byte)
     );
     assert_eq!(recent_metadata["end_to_end_time_ms"].as_u64(), Some(total));
+    assert_eq!(recent.stream_timing(), Some(measured));
     Ok(())
 }
 
@@ -1564,6 +1643,7 @@ enum UpstreamBehavior {
     /// Announce, stream one delta, and complete — the ordinary turn.
     CompleteEveryTurn,
     CompleteAfterRelease,
+    ReasoningBeforeText,
     /// Announce the response and then go quiet, leaving the turn in flight.
     StallAfterCreated,
     /// Announce the response and then hang up mid-turn.
@@ -1705,6 +1785,25 @@ async fn run_mock_upstream(
                             break;
                         }
                     }
+                    UpstreamBehavior::ReasoningBeforeText => {
+                        if send_mock_created(&mut socket, &response_id).await.is_err() {
+                            break;
+                        }
+                        let reasoning = json!({
+                            "type": "response.reasoning_text.delta", "response_id": response_id,
+                            "output_index": 0, "content_index": 0, "delta": "plan"
+                        });
+                        if send_mock_event(&mut socket, reasoning).await.is_err() {
+                            break;
+                        }
+                        state.release_completion.notified().await;
+                        if send_mock_turn_after_created(&mut socket, &response_id, "hello")
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     UpstreamBehavior::StallAfterCreated => {
                         if send_mock_created(&mut socket, &response_id).await.is_err() {
                             break;
@@ -1739,6 +1838,10 @@ async fn run_mock_upstream(
                             break;
                         }
                         state.release_completion.notified().await;
+                        if state.behavior == UpstreamBehavior::DelayedQuotaExhaustion {
+                            let _ = send_counted_retry_output(&mut socket, &response_id).await;
+                            break;
+                        }
                         if send_mock_turn_after_created(&mut socket, &response_id, "hello")
                             .await
                             .is_err()
@@ -1851,6 +1954,37 @@ async fn send_mock_turn_after_created(
         }),
     )
     .await?;
+    send_mock_completion(socket, response_id, json!([])).await
+}
+
+async fn send_counted_retry_output(
+    socket: &mut WebSocket,
+    response_id: &str,
+) -> Result<(), axum::Error> {
+    for text in ["one", " two"] {
+        if text == " two" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        send_mock_event(
+            socket,
+            json!({
+                "type": "response.output_text.delta", "response_id": response_id,
+                "item_id": "msg_retry", "output_index": 0, "content_index": 0,
+            "delta": text
+            }),
+        )
+        .await?;
+    }
+    let output = json!([{"id":"msg_retry","type":"message","role":"assistant",
+        "content":[{"type":"output_text","text":"one two"}]}]);
+    send_mock_completion(socket, response_id, output).await
+}
+
+async fn send_mock_completion(
+    socket: &mut WebSocket,
+    response_id: &str,
+    output: Value,
+) -> Result<(), axum::Error> {
     send_mock_event(
         socket,
         json!({
@@ -1859,7 +1993,7 @@ async fn send_mock_turn_after_created(
                 "id": response_id,
                 "status": "completed",
                 "model": UPSTREAM_MODEL,
-                "output": [],
+                "output": output,
                 "usage": {
                     "input_tokens": INPUT_TOKENS,
                     "output_tokens": OUTPUT_TOKENS,

@@ -388,6 +388,7 @@ pub struct AppState {
     pub(crate) runtime_state: Arc<RuntimeState>,
     pub(crate) internal_gateway_auth: Arc<crate::internal_gateway_auth::InternalGatewayAuthConfig>,
     pub(crate) usage_runtime: Arc<usage::UsageRuntime>,
+    pub(crate) live_request_clocks: crate::request_diagnostics::LiveRequestClocks,
     pub(crate) request_activity: Arc<crate::request_activity::RequestActivity>,
     pub(crate) execution_activity: Arc<crate::execution_activity::ExecutionActivity>,
     pub(crate) video_tasks: Arc<VideoTaskService>,

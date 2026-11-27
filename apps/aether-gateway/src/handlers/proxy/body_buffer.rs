@@ -294,6 +294,8 @@ pub(super) async fn buffer_and_normalize_request_body(
         .collect(request_body.take().expect(body_owner_expectation))
         .await
         .map_err(RequestBodyBufferError::from)?;
+    // Mark the first complete inbound body before decoding, rebuffering or choosing an upstream.
+    crate::request_diagnostics::record_client_body_received();
     let elapsed_ms = buffered.elapsed().as_millis() as u64;
     let retained_input_capacity = buffered
         .requested_bytes()

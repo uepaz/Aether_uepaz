@@ -1,3 +1,4 @@
+import type { StreamTiming } from './usageRecords'
 import apiClient from './client'
 import { cachedRequest, dedupedRequest, buildCacheKey } from '@/utils/cache'
 import type { ActivityHeatmap } from '@/types/activity'
@@ -37,6 +38,7 @@ export interface UsageRecord {
   response_time?: number
   response_time_ms?: number | null
   first_byte_time_ms?: number | null
+  stream_timing?: StreamTiming | null
   end_to_end_time_ms?: number | null
   end_to_end_first_byte_time_ms?: number | null
   is_websocket?: boolean
@@ -628,6 +630,7 @@ export const usageApi = {
       billing_cost?: number | null
       response_time_ms: number | null
       first_byte_time_ms: number | null
+      stream_timing?: StreamTiming | null
       end_to_end_time_ms?: number | null
       end_to_end_first_byte_time_ms?: number | null
       updated_at?: string | null
@@ -705,6 +708,7 @@ export const usageApi = {
       billing_cost?: number | null
       response_time_ms: number | null
       first_byte_time_ms: number | null
+      stream_timing?: StreamTiming | null
       end_to_end_time_ms?: number | null
       end_to_end_first_byte_time_ms?: number | null
       updated_at?: string | null

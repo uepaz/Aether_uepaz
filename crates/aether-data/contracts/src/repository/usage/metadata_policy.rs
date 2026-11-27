@@ -250,6 +250,10 @@ pub fn sanitize_usage_request_metadata_object(source: &Map<String, Value>) -> Op
     ] {
         insert_u64(source, &mut target, key);
     }
+
+    if let Some(timing) = source.get("stream_timing").and_then(project_stream_timing) {
+        target.insert("stream_timing".into(), timing);
+    }
     insert_bounded_u64(source, &mut target, "client_response_status_code", 599);
     if let Some(body_size) = source.get("body_size").and_then(project_body_size) {
         target.insert("body_size".to_string(), body_size);
@@ -1508,6 +1512,42 @@ fn insert_owned_string(target: &mut Map<String, Value>, key: &str, value: Option
     }
 }
 
+pub(super) fn project_stream_timing(value: &Value) -> Option<Value> {
+    let source = value.as_object()?;
+    let mut target = Map::new();
+    for key in [
+        "started_at_unix_ms",
+        "confirmed_elapsed_ms",
+        "client_upload_ms",
+        "forward_start_ms",
+        "upload_ms",
+        "first_output_wait_ms",
+        "first_text_wait_ms",
+        "total_ms",
+    ] {
+        insert_u64(source, &mut target, key);
+    }
+    insert_bool(source, &mut target, "first_output_observed");
+    insert_bool(source, &mut target, "upload_tracking");
+    if let Some(performance) = source.get("output_performance").and_then(Value::as_object) {
+        let mut facts = Map::new();
+        for key in [
+            "output_tokens",
+            "reasoning_tokens",
+            "duration_ms",
+            "ttft_ms",
+            "first_text_ms",
+            "first_reasoning_ms",
+            "flow_ms",
+        ] {
+            insert_u64(performance, &mut facts, key);
+        }
+        insert_bool(performance, &mut facts, "reasoning_hidden");
+        target.insert("output_performance".into(), Value::Object(facts));
+    }
+    Some(Value::Object(target))
+}
+
 fn insert_bool(source: &Map<String, Value>, target: &mut Map<String, Value>, key: &str) {
     if let Some(value) = source.get(key).and_then(Value::as_bool) {
         target.insert(key.to_string(), Value::Bool(value));
@@ -1566,6 +1606,25 @@ mod tests {
         billing_multiplier_snapshot, preserve_usage_routing_group_snapshot,
         sanitize_usage_request_metadata, sanitize_usage_request_metadata_ref,
     };
+
+    #[test]
+    fn projects_delivery_measurements_without_legacy_speed_fields() {
+        let timing = json!({
+            "output_performance": {"output_tokens": 1616, "duration_ms": 24000,
+                "ttft_ms": 1615, "reasoning_hidden": true, "private": "omit"}, "private": "omit"
+        });
+        assert_eq!(
+            super::project_stream_timing(&timing),
+            Some(
+                json!({"output_performance": {"output_tokens": 1616, "duration_ms": 24000,
+                "ttft_ms": 1615, "reasoning_hidden": true}})
+            )
+        );
+        assert_eq!(
+            super::project_stream_timing(&json!({"unknown_field": 3.75})),
+            Some(json!({}))
+        );
+    }
 
     #[test]
     fn wallet_fallback_survives_sparse_video_completion_and_removes_plan_reservation() {

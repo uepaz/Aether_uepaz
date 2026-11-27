@@ -239,7 +239,12 @@ describe('RequestDetailDrawer settlement pricing', () => {
     expect(totals.every(total => total.textContent?.trim() === '不可用')).toBe(true)
   })
 
-  it('shows end-to-end latency while keeping output TPS scoped to candidate timing', async () => {
+  it.each([
+    [undefined, '—'],
+    [{ total_ms: 10626, first_output_wait_ms: 10120, output_performance: {
+      output_tokens: 500, reasoning_tokens: 200, duration_ms: 4000, ttft_ms: 1000,
+    } }, '≥100 tps'],
+  ] as const)('shows request latency and the gateway output speed (%j)', async (timing, speed) => {
     apiMocks.getRequestDetail.mockResolvedValue({
       ...buildEmbeddingDetail(),
       tokens: { input: 100, output: 50, total: 150 },
@@ -252,6 +257,7 @@ describe('RequestDetailDrawer settlement pricing', () => {
       first_byte_time_ms: 100,
       end_to_end_time_ms: 10_626,
       end_to_end_first_byte_time_ms: 10_120,
+      stream_timing: timing,
     } satisfies RequestDetail)
 
     let isOpen!: Ref<boolean>
@@ -278,8 +284,11 @@ describe('RequestDetailDrawer settlement pricing', () => {
       expect(document.body.querySelector('[data-usage-transport="http"]')?.textContent?.trim())
         .toBe('HTTP 流式')
       expect(document.body.textContent).toContain('10.12s / 10.63s')
-      expect(document.body.textContent).toContain('95.1tps')
-      expect(document.body.textContent).not.toContain('98.8tps')
+      const timingLabels = [...document.body.querySelectorAll('span')]
+        .filter(span => span.textContent?.trim() === '首字 / 总耗时')
+      expect(timingLabels).toHaveLength(2)
+      expect(document.body.textContent).toContain(`—/${speed}`)
+      expect(document.body.textContent).not.toContain('98.8 tps')
     })
   })
 

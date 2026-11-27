@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   getUserActiveRequests: vi.fn(),
   useUsageData: vi.fn(),
   loadRecords: vi.fn(),
-  detailUpdate: { id: 'usage-pii', chatPiiRedaction: true },
+  detailUpdate: {} as Record<string, unknown>,
 }))
 
 vi.mock('vue-router', () => ({
@@ -115,6 +115,27 @@ async function mountUsage() {
   app.mount(root)
   await nextTick()
 }
+
+it('keeps polling a tracked round when its drawer reports a finished candidate', async () => {
+  const row = records.value[0]
+  row.stream_timing = { confirmed_elapsed_ms: 6000 }
+  mocks.detailUpdate = {
+    id: row.id, fromCandidateTrace: true, status: 'failed', statusCode: 503, responseTimeMs: 500,
+    imageProgress: { phase: 'failed' },
+  }
+  mocks.getAdminActiveRequests.mockResolvedValue({
+    requests: [{ ...row, status: 'completed', status_code: 200, stream_timing: { total_ms: 7000 } }],
+  })
+  await mountUsage()
+  root.querySelector<HTMLButtonElement>('[data-detail-update]')!.click()
+  await nextTick()
+  expect(row.status).toBe('pending')
+  expect(row.response_time_ms).toBeUndefined()
+  expect(row.image_progress?.phase).toBe('failed')
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(row.status).toBe('completed')
+  expect(row.stream_timing?.total_ms).toBe(7000)
+})
 
 describe('usage PII redaction synchronization', () => {
   it.each(['/admin/usage', '/usage'])('applies active markers without refreshing the list on %s', async (path) => {

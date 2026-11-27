@@ -357,9 +357,42 @@ fn canonical_to_gemini_response(
     } else {
         canonical.outputs.clone()
     };
+    let from_responses = canonical
+        .extensions
+        .contains_key(OPENAI_RESPONSES_EXTENSION_NAMESPACE);
     let mut candidates = Vec::new();
     for output in outputs {
-        let parts = canonical_blocks_to_gemini_parts(&output.content)?;
+        let mut parts: Vec<_> = output
+            .content
+            .iter()
+            .filter_map(canonical_block_to_gemini_part)
+            .collect();
+        // A placeholder for an empty candidate must not hide a lost Responses answer.
+        if from_responses {
+            let has_content = parts.iter().any(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .is_none_or(|text| !text.trim().is_empty())
+            });
+            let has_empty_finish = matches!(
+                output.stop_reason,
+                Some(
+                    CanonicalStopReason::ContentFiltered
+                        | CanonicalStopReason::MaxTokens
+                        | CanonicalStopReason::Refusal
+                )
+            ) && (parts.len() == output.content.len()
+                || gemini_response_output_is_reasoning_exhausted_terminal(
+                    &output,
+                    canonical.usage.as_ref(),
+                ));
+            if !has_content && !has_empty_finish {
+                continue;
+            }
+        }
+        if parts.is_empty() {
+            parts.push(json!({ "text": "" }));
+        }
         let mut candidate = json!({
             "index": output.index,
             "content": {
@@ -384,6 +417,9 @@ fn canonical_to_gemini_response(
             }
         }
         candidates.push(candidate);
+    }
+    if candidates.is_empty() {
+        return None;
     }
 
     let mut response = Map::new();
@@ -420,27 +456,14 @@ fn canonical_to_gemini_response(
     Some(Value::Object(response))
 }
 
-fn canonical_blocks_to_gemini_parts(blocks: &[CanonicalContentBlock]) -> Option<Vec<Value>> {
-    let mut parts = Vec::new();
-    for block in blocks {
-        if let Some(part) = canonical_block_to_gemini_part(block)? {
-            parts.push(part);
-        }
-    }
-    if parts.is_empty() {
-        parts.push(json!({ "text": "" }));
-    }
-    Some(parts)
-}
-
-fn canonical_block_to_gemini_part(block: &CanonicalContentBlock) -> Option<Option<Value>> {
+fn canonical_block_to_gemini_part(block: &CanonicalContentBlock) -> Option<Value> {
     match block {
-        CanonicalContentBlock::Text { text, .. } => Some(Some(json!({ "text": text }))),
+        CanonicalContentBlock::Text { text, .. } => Some(json!({ "text": text })),
         CanonicalContentBlock::Thinking {
             text, signature, ..
         } => {
             if text.trim().is_empty() {
-                return Some(None);
+                return None;
             }
             let mut part = Map::new();
             part.insert("text".to_string(), Value::String(text.clone()));
@@ -451,61 +474,64 @@ fn canonical_block_to_gemini_part(block: &CanonicalContentBlock) -> Option<Optio
                     Value::String(signature.clone()),
                 );
             }
-            Some(Some(Value::Object(part)))
+            Some(Value::Object(part))
         }
         CanonicalContentBlock::ToolUse {
             id, name, input, ..
-        } => Some(Some(json!({
+        } => Some(json!({
             "functionCall": {
                 "id": id,
                 "name": name,
                 "args": gemini_function_args(input),
             }
-        }))),
+        })),
         CanonicalContentBlock::ToolResult {
             tool_use_id,
             name,
             output,
             content_text,
             ..
-        } => Some(Some(json!({
+        } => Some(json!({
             "functionResponse": {
                 "id": tool_use_id,
                 "name": name.clone().unwrap_or_else(|| tool_use_id.clone()),
                 "response": gemini_function_response(output.as_ref(), content_text.as_deref()),
             }
-        }))),
+        })),
         CanonicalContentBlock::Image {
             data,
             url,
             media_type,
             ..
-        } => Some(Some(canonical_media_to_gemini_part(
+        } => canonical_media_to_gemini_part(
             media_type.as_deref().unwrap_or("image/png"),
             data.as_deref(),
             url.as_deref(),
-        ))),
+        ),
         CanonicalContentBlock::File {
             data,
             file_url,
             media_type,
             ..
-        } => Some(Some(canonical_media_to_gemini_part(
+        } => canonical_media_to_gemini_part(
             media_type.as_deref().unwrap_or("application/octet-stream"),
             data.as_deref(),
             file_url.as_deref(),
-        ))),
+        ),
         CanonicalContentBlock::Audio {
             data, media_type, ..
-        } => Some(data.as_ref().map(|data| {
-            json!({
-                "inlineData": {
-                    "mimeType": media_type.clone().unwrap_or_else(|| "audio/mpeg".to_string()),
-                    "data": data,
-                }
-            })
-        })),
-        CanonicalContentBlock::Unknown { .. } => Some(None),
+        } => canonical_media_to_gemini_part(
+            media_type.as_deref().unwrap_or("audio/mpeg"),
+            data.as_deref(),
+            None,
+        ),
+        CanonicalContentBlock::Unknown {
+            raw_type, payload, ..
+        } if raw_type == "refusal" => {
+            let text = payload.get("refusal")?.as_str()?;
+            (!text.trim().is_empty()).then(|| json!({ "text": text }))
+        }
+        CanonicalContentBlock::Unknown { .. } => None,
     }
 }
 
@@ -513,21 +539,21 @@ fn canonical_media_to_gemini_part(
     media_type: &str,
     data: Option<&str>,
     url: Option<&str>,
-) -> Value {
+) -> Option<Value> {
     if let Some(data) = data.filter(|value| !value.is_empty()) {
-        return json!({
+        return Some(json!({
             "inlineData": {
                 "mimeType": media_type,
                 "data": data,
             }
-        });
+        }));
     }
-    json!({
+    Some(json!({
         "fileData": {
             "mimeType": media_type,
-            "fileUri": url.unwrap_or_default(),
+            "fileUri": url.filter(|value| !value.is_empty())?,
         }
-    })
+    }))
 }
 
 fn gemini_function_args(input: &Value) -> Value {

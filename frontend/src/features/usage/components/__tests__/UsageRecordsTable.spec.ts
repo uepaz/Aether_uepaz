@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createApp, defineComponent, h, nextTick, type App } from 'vue'
+import { createApp, defineComponent, h, nextTick, reactive, type App } from 'vue'
 import UsageRecordsTable from '../UsageRecordsTable.vue'
 import type { UsageRecord } from '../../types'
 
@@ -98,15 +98,6 @@ vi.mock('lucide-vue-next', async () => {
     Check: Icon,
   }
 })
-
-vi.mock('../ElapsedTimeText.vue', () => ({
-  default: defineComponent({
-    name: 'ElapsedTimeTextStub',
-    setup() {
-      return () => h('span', 'elapsed')
-    },
-  }),
-}))
 
 vi.mock('../ServerUserSelector.vue', () => ({
   default: defineComponent({
@@ -296,8 +287,204 @@ describe('UsageRecordsTable', () => {
     expect(root.querySelectorAll(field === 'usage_available' ? '[data-usage-unavailable="cost"]' : '[data-usage-unpriced="cost"]')).toHaveLength(2)
   })
 
-  it('shows output TPS after the request completes', () => {
-    const root = mountUsageRecordsTable([buildRecord()])
+  it.each([true, false])('shows measured upload, first output, total and speed on desktop and mobile (admin=%s)', isAdmin => {
+    const root = mountUsageRecordsTable([buildRecord({
+      output_tokens: 296,
+      stream_timing: { upload_ms: 1200, first_output_wait_ms: 3000, total_ms: 6600,
+        output_performance: { output_tokens: 396, duration_ms: 5000, ttft_ms: 3000, reasoning_tokens: 200 } },
+    })], { isAdmin })
+    const labels = [...root.querySelectorAll('thead span, [data-usage-timing] span')]
+      .filter(span => span.textContent?.trim() === '首字 / 总耗时')
+    expect(labels).toHaveLength(2)
+    const cells = [...root.querySelectorAll('[data-usage-timing]')]
+    expect(cells).toHaveLength(2)
+    for (const cell of cells) {
+      expect(cell.textContent).toContain('3.00s / 6.60s')
+      expect(cell.textContent).toContain('1.20s/≥98 tps')
+      expect(cell.hasAttribute('title')).toBe(false)
+      expect(cell.closest('td')?.hasAttribute('title') ?? false).toBe(false)
+      expect(cell.querySelector('[title]')).toBeNull()
+    }
+  })
+
+  it('keeps each timing value on its labelled side of the separator when other metrics are missing', () => {
+    const root = mountUsageRecordsTable([
+      buildRecord({ id: 'upload', stream_timing: { first_output_wait_ms: 14190, total_ms: 22840, upload_ms: 2060 } }),
+      buildRecord({ id: 'speed', stream_timing: { total_ms: 16370,
+        output_performance: { output_tokens: 2220, duration_ms: 16370, ttft_ms: 6370 } } }),
+    ])
+    const parts = (row: Element) => Array.from(row.children, part => part.textContent?.trim())
+    const heading = [...root.querySelectorAll('thead th')].find(th => th.textContent?.includes('输出速度'))!
+    expect(Array.from(heading.firstElementChild!.children, parts)).toEqual([
+      ['首字', '/', '总耗时'], ['上传', '/', '输出速度'],
+    ])
+    const cells = root.querySelectorAll('tbody [data-usage-timing]')
+    expect(Array.from(cells, cell => Array.from(cell.children, parts))).toEqual([
+      [['14.19s', '/', '22.84s'], ['2.06s', '/', '—']],
+      [['—', '/', '16.37s'], ['—', '/', '222 tps']],
+    ])
+  })
+
+  it('leaves speed empty when a row only contains the total duration', () => {
+    const root = mountUsageRecordsTable([buildRecord({
+      stream_timing: { total_ms: 2460 },
+    })])
+    for (const cell of root.querySelectorAll('[data-usage-timing]')) {
+      expect(cell.textContent).toContain('— / 2.46s')
+      expect(cell.textContent).toContain('—/—')
+    }
+  })
+
+  it.each([
+    [{}, '—', '—'],
+    [{ client_upload_ms: 250, forward_start_ms: 1200 }, '—', '0.25s'],
+    [{ client_upload_ms: 0 }, '—', '0.00s'],
+    [{ upload_tracking: true, client_upload_ms: 250 }, '—', '—'],
+    [{ upload_tracking: true, client_upload_ms: 250, first_output_wait_ms: 900 }, '0.90s', '—'],
+    [{ upload_ms: 0, first_output_wait_ms: 0 }, '0.00s', '0.00s'],
+    [{ first_output_observed: true, first_text_wait_ms: 5000 }, '—', '—'],
+  ] as const)('displays the confirmed total and measured milestones in both layouts (%j)', (timing, first, upload) => {
+    const root = mountUsageRecordsTable([buildRecord({
+      status: 'streaming',
+      stream_timing: { confirmed_elapsed_ms: 6300, ...timing },
+    })])
+    for (const cell of root.querySelectorAll('[data-usage-timing]')) {
+      expect(cell.textContent).toContain(`${first} / 6.30s`)
+      expect(cell.textContent).toContain(`${upload}/—`)
+    }
+  })
+
+  it('keeps the first reasoning time when text arrives and only shows speed on completion', async () => {
+    vi.useFakeTimers()
+    const timing = reactive<NonNullable<UsageRecord['stream_timing']>>({
+      confirmed_elapsed_ms: 250, upload_tracking: true, client_upload_ms: 250,
+    })
+    const record = reactive(buildRecord({ status: 'pending', stream_timing: timing }))
+    const root = mountUsageRecordsTable([record])
+    const expectTiming = (top: string, bottom: string) => {
+      const cells = root.querySelectorAll('[data-usage-timing]')
+      expect(cells).toHaveLength(2)
+      for (const cell of cells) {
+        expect(cell.textContent).toContain(top)
+        expect(cell.textContent).toContain(bottom)
+      }
+    }
+    expectTiming('— / 0.25s', '—/—')
+    timing.upload_ms = 1200
+    timing.confirmed_elapsed_ms = 1200
+    await nextTick()
+    expectTiming('— / 0.25s', '1.20s/—')
+    await vi.advanceTimersByTimeAsync(1050)
+    expectTiming('— / 1.20s', '1.20s/—')
+    record.status = 'streaming'
+    Object.assign(timing, { first_output_observed: true, first_output_wait_ms: 2000, confirmed_elapsed_ms: 3200 })
+    await nextTick()
+    expectTiming('2.00s / 1.20s', '1.20s/—')
+    await vi.advanceTimersByTimeAsync(1050)
+    expectTiming('2.00s / 3.20s', '1.20s/—')
+    Object.assign(timing, { first_text_wait_ms: 5000, confirmed_elapsed_ms: 6200, output_performance: { output_tokens: 125, duration_ms: 4500, ttft_ms: 2000 } })
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(1050)
+    expectTiming('2.00s / 6.20s', '1.20s/—')
+    record.status = 'completed'
+    timing.total_ms = 8500
+    await nextTick()
+    expectTiming('2.00s / 8.50s', '1.20s/50 tps')
+  })
+
+  it.each([true, false])('holds the confirmed total while a seven-second completion is delayed (admin=%s)', async isAdmin => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1700000005000) // The browser clock is five seconds ahead of the gateway.
+    const record = reactive(buildRecord({
+      status: 'pending',
+      stream_timing: { started_at_unix_ms: 1700000000000, confirmed_elapsed_ms: 0 },
+    }))
+    const root = mountUsageRecordsTable([record], { isAdmin })
+    const totals = () => [...root.querySelectorAll('[data-usage-timing] .text-primary')].map(el => el.textContent)
+    expect(totals()).toEqual(['0.00s', '0.00s'])
+    vi.advanceTimersByTime(5000)
+    record.status = 'streaming'
+    record.stream_timing = { confirmed_elapsed_ms: 5000 }
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(1050)
+    record.stream_timing = { confirmed_elapsed_ms: 6000 }
+    await nextTick()
+    expect(totals()).toEqual(['5.00s', '5.00s'])
+    let previous = 5
+    for (let sample = 0; sample < 3; sample++) {
+      await vi.advanceTimersByTimeAsync(250)
+      const displayed = totals().map(value => Number.parseFloat(value ?? ''))
+      expect(displayed).toHaveLength(2)
+      for (const seconds of displayed) {
+        expect(seconds).toBeGreaterThan(previous)
+        expect(seconds).toBeLessThan(6)
+      }
+      previous = Math.max(...displayed)
+    }
+    await vi.advanceTimersByTimeAsync(4250)
+    expect(totals()).toEqual(['6.00s', '6.00s'])
+    record.status = 'completed'
+    record.stream_timing = { total_ms: 7000 }
+    await nextTick()
+    for (const cell of root.querySelectorAll('[data-usage-timing]')) {
+      expect(cell.textContent).toContain('— / 7.00s')
+    }
+  })
+
+  it('retargets from the displayed value and snaps to a measured end even before status catches up', async () => {
+    vi.useFakeTimers()
+    const record = reactive(buildRecord({ status: 'streaming', stream_timing: { confirmed_elapsed_ms: 4000 } }))
+    const root = mountUsageRecordsTable([record])
+    const total = () => Number.parseFloat(root.querySelector('[data-usage-timing] .text-primary')!.textContent!)
+    expect(total()).toBe(4)
+    record.stream_timing = { confirmed_elapsed_ms: 5000 }
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(350)
+    const midway = total()
+    expect(midway).toBeGreaterThan(4)
+    expect(midway).toBeLessThan(5)
+    record.stream_timing = { confirmed_elapsed_ms: 6000 }
+    await nextTick()
+    expect(total()).toBe(midway)
+    record.stream_timing = { confirmed_elapsed_ms: 4100 } // A delayed snapshot of the same request.
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(200)
+    expect(total()).toBeGreaterThan(midway)
+    expect(total()).toBeLessThan(6)
+    record.stream_timing = { total_ms: 7000 }
+    await nextTick()
+    expect(total()).toBe(7)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(total()).toBe(7)
+  })
+
+  it('preserves an older cancelled record that saved only the text wait and inbound upload', () => {
+    const root = mountUsageRecordsTable([buildRecord({
+      status: 'cancelled',
+      stream_timing: { upload_tracking: true, client_upload_ms: 240, first_output_wait_ms: 1800 },
+    })])
+    for (const cell of root.querySelectorAll('[data-usage-timing]')) {
+      expect(cell.textContent).toContain('1.80s / —')
+      expect(cell.textContent).toContain('0.24s/—')
+    }
+  })
+
+  it('uses the measured inbound upload on completion without inventing upstream wait', () => {
+    const root = mountUsageRecordsTable([buildRecord({
+      stream_timing: { client_upload_ms: 250, total_ms: 6600,
+        output_performance: { output_tokens: 250, duration_ms: 6600, ttft_ms: 1600 } },
+    })])
+    for (const cell of root.querySelectorAll('[data-usage-timing]')) {
+      expect(cell.textContent).toContain('— / 6.60s')
+      expect(cell.textContent).toContain('0.25s/50 tps')
+    }
+  })
+
+  it.each([true, false])('shows measured output TPS after the request completes (admin=%s)', isAdmin => {
+    const root = mountUsageRecordsTable([buildRecord({
+      stream_timing: { total_ms: 1000, first_output_wait_ms: 500,
+        output_performance: { output_tokens: 50, duration_ms: 1000, ttft_ms: 500 } },
+    })], { isAdmin })
 
     expect(root.textContent).toContain('输出速度')
     expect(root.textContent).toContain('0.50s / 1.00s')
@@ -309,21 +496,10 @@ describe('UsageRecordsTable', () => {
       .filter((element) => element.textContent?.trim() === '100 tps')
     expect(tpsElements.some((element) => element.classList.contains('text-[11px]'))).toBe(false)
 
-    const titles = [...root.querySelectorAll<HTMLElement>('[title]')]
-      .map((element) => element.getAttribute('title'))
-    expect(titles).toContain([
-      '端到端首字: 0.50s',
-      '端到端总耗时: 1.00s',
-      '成功候选首字: 0.50s',
-      '成功候选耗时: 1.00s',
-      '生成耗时: 0.50s',
-      '输出速度: 100 tokens/s',
-    ].join('\n'))
-    expect(titles.join('\n')).not.toContain('500ms')
-    expect(titles.join('\n')).not.toContain('首字后生成耗时')
+    expect(root.querySelector('[data-usage-timing] [title]')).toBeNull()
   })
 
-  it('shows end-to-end latency while keeping output TPS scoped to the successful candidate', () => {
+  it('shows end-to-end latency without estimating speed from historical usage', () => {
     const root = mountUsageRecordsTable([buildRecord({
       output_tokens: 50,
       response_time_ms: 626,
@@ -334,19 +510,9 @@ describe('UsageRecordsTable', () => {
 
     const performanceCell = root.querySelector('table tbody tr td:last-child') as HTMLElement
     expect(performanceCell.textContent).toContain('10.12s / 10.63s')
-    expect(performanceCell.textContent).toContain('95.1 tps')
-    expect(performanceCell.textContent).not.toContain('98.8 tps')
+    expect(performanceCell.textContent).toContain('—/—')
 
-    const titles = [...root.querySelectorAll<HTMLElement>('[title]')]
-      .map((element) => element.getAttribute('title'))
-    expect(titles).toContain([
-      '端到端首字: 10.12s',
-      '端到端总耗时: 10.63s',
-      '成功候选首字: 0.10s',
-      '成功候选耗时: 0.63s',
-      '生成耗时: 0.53s',
-      '输出速度: 95.1 tokens/s',
-    ].join('\n'))
+    expect(root.querySelector('[data-usage-timing] [title]')).toBeNull()
   })
 
   it('shows end-to-end latency when candidate timing fields are unavailable', () => {
@@ -360,16 +526,7 @@ describe('UsageRecordsTable', () => {
     const performanceCell = root.querySelector('table tbody tr td:last-child') as HTMLElement
     expect(performanceCell.textContent).toContain('10.12s / 10.63s')
 
-    const titles = [...root.querySelectorAll<HTMLElement>('[title]')]
-      .map((element) => element.getAttribute('title'))
-    expect(titles).toContain([
-      '端到端首字: 10.12s',
-      '端到端总耗时: 10.63s',
-      '成功候选首字: -',
-      '成功候选耗时: -',
-      '生成耗时: -',
-      '输出速度: -',
-    ].join('\n'))
+    expect(root.querySelector('[data-usage-timing] [title]')).toBeNull()
   })
 
   it('shows an output speed placeholder when the rate is unavailable', () => {
@@ -382,17 +539,19 @@ describe('UsageRecordsTable', () => {
     const performanceCell = root.querySelector('table tbody tr td:last-child') as HTMLElement
     expect(performanceCell.textContent).toContain('0.50s / 1.00s')
     expect([...performanceCell.querySelectorAll<HTMLElement>('.text-muted-foreground')]
-      .some((element) => element.textContent?.trim() === '-')).toBe(true)
+      .some((element) => element.textContent?.trim() === '—/—')).toBe(true)
 
-    const titles = [...root.querySelectorAll<HTMLElement>('[title]')].map((element) => element.title)
-    expect(titles).toContain([
-      '端到端首字: 0.50s',
-      '端到端总耗时: 1.00s',
-      '成功候选首字: 0.50s',
-      '成功候选耗时: 1.00s',
-      '生成耗时: 0.50s',
-      '输出速度: -',
-    ].join('\n'))
+    expect(root.querySelector('[data-usage-timing] [title]')).toBeNull()
+  })
+
+  it.each([[false, '等待输出'], [true, '输出中']] as const)('uses the output observation independently of upload availability (%s)', (observed, label) => {
+    const root = mountUsageRecordsTable([buildRecord({
+      status: 'streaming',
+      first_byte_time_ms: 800,
+      stream_timing: { first_output_observed: observed },
+    })])
+    expect(root.textContent).toContain(label)
+    expect(root.textContent).toContain('— / —')
   })
 
   it('keeps active request latency in one first-byte / live-total line without TPS', () => {
@@ -403,23 +562,21 @@ describe('UsageRecordsTable', () => {
     })])
 
     expect(root.textContent).toContain('0.50s')
-    expect(root.textContent).toContain('elapsed')
-    expect(root.textContent).toContain('0.50s / elapsed')
+    expect(root.textContent).toContain('0.50s / —')
     expect(root.textContent).not.toContain('100 tps')
     expect(root.textContent).not.toContain('生成中')
     expect(root.textContent).not.toContain('等待首字')
     expect(root.querySelector('[data-active-latency-state="streaming"]')).toBeNull()
   })
 
-  it('uses a first-byte placeholder and live total before the first byte arrives', () => {
+  it('leaves unmeasured timing blank before the first byte arrives', () => {
     const root = mountUsageRecordsTable([buildRecord({
       status: 'pending',
       response_time_ms: null,
       first_byte_time_ms: null,
     })])
 
-    expect(root.textContent).toContain('- / elapsed')
-    expect(root.textContent).toContain('elapsed')
+    expect(root.textContent).toContain('— / —')
     expect(root.textContent).not.toContain('等待首字')
     expect(root.querySelector('[data-active-latency-state="waiting-first-byte"]')).toBeNull()
   })
@@ -449,14 +606,6 @@ describe('UsageRecordsTable', () => {
 
     expect(root.textContent).toContain('失败')
     expect(root.textContent).not.toContain('等待中')
-  })
-
-  it('renders output TPS in the non-admin usage table', () => {
-    const root = mountUsageRecordsTable([buildRecord()], { isAdmin: false })
-
-    expect(root.textContent).toContain('100 tps')
-    expect(root.textContent).toContain('0.50s / 1.00s')
-    expect(root.textContent).toContain('gpt-5')
   })
 
   it('keeps the type label as WS after Responses detail enriches transport metadata', () => {

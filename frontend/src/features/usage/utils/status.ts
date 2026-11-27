@@ -15,6 +15,7 @@ type UsageFailureSignal = {
 type UsageDisplayStatusRecord = UsageFailureSignal & {
   status?: RequestStatusLike
   first_byte_time_ms?: number | null
+  stream_timing?: UsageRecord['stream_timing']
 }
 
 function hasLegacyFailureSignal(
@@ -252,11 +253,12 @@ export function normalizeRequestStatus(status: RequestStatusLike): RequestStatus
 export function resolveDisplayRequestStatus(record: UsageDisplayStatusRecord): RequestStatus | undefined {
   const status = normalizeRequestStatus(record.status)
   if ((status === 'pending' || status === 'streaming') &&
+    record.stream_timing?.confirmed_elapsed_ms == null &&
     !hasTerminalSuccessStatusCode(record) &&
     hasAnyFailureSignal(record)) {
     return 'failed'
   }
-  if (status === 'streaming' && record.first_byte_time_ms == null) {
+  if (status === 'streaming' && (record.stream_timing ? !record.stream_timing.first_output_observed : record.first_byte_time_ms == null)) {
     return 'pending'
   }
   return status ?? (hasAnyFailureSignal(record) ? 'failed' : undefined)

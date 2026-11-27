@@ -187,6 +187,7 @@ SELECT
       OR NULLIF(BTRIM("usage".request_metadata->>'user_agent'), '') IS NOT NULL
       OR NULLIF(BTRIM("usage".request_metadata->>'request_path'), '') IS NOT NULL
       OR NULLIF(BTRIM("usage".request_metadata->>'request_path_and_query'), '') IS NOT NULL
+      OR json_typeof("usage".request_metadata->'stream_timing') = 'object'
       OR json_typeof("usage".request_metadata->'end_to_end_time_ms') = 'number'
       OR json_typeof("usage".request_metadata->'end_to_end_first_byte_time_ms') = 'number'
       OR NULLIF(BTRIM("usage".request_metadata->>'requested_reasoning_effort'), '') IS NOT NULL
@@ -222,6 +223,7 @@ SELECT
         NULLIF(BTRIM("usage".request_metadata->>'request_path'), ''),
         'request_path_and_query',
         NULLIF(BTRIM("usage".request_metadata->>'request_path_and_query'), ''),
+        'stream_timing', "usage".request_metadata->'stream_timing',
         'end_to_end_time_ms',
         CASE
           WHEN json_typeof("usage".request_metadata->'end_to_end_time_ms') = 'number'

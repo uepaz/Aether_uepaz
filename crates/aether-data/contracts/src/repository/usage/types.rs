@@ -574,6 +574,12 @@ pub struct StoredRequestUsageAudit {
 }
 
 impl StoredRequestUsageAudit {
+    pub fn stream_timing(&self) -> Option<Value> {
+        super::metadata_policy::project_stream_timing(
+            self.request_metadata.as_ref()?.get("stream_timing")?,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: String,
@@ -2704,6 +2710,13 @@ impl UpsertUsageRecord {
 
 #[async_trait]
 pub trait UsageWriteRepository: Send + Sync {
+    /// Replace the active attempt's milestones, preserving request start and inbound upload time.
+    async fn update_active_stream_timing(
+        &self,
+        request_id: &str,
+        timing: &serde_json::Value,
+    ) -> Result<(), crate::DataLayerError>;
+
     /// Whether lightweight first-byte upserts avoid backend-wide counter rebuilds.
     fn supports_first_byte_usage_fast_path(&self) -> bool {
         false

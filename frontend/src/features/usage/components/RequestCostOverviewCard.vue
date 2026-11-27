@@ -18,15 +18,15 @@
           </span>
           <span class="text-muted-foreground">|</span>
           <span>
-            <span class="text-muted-foreground">{{ t('ui.duration') }}</span>
+            <span class="text-muted-foreground">{{ t('ui.firstTokenTotalTime') }}</span>
             <span class="ml-1 font-bold">
-              {{ formatDurationMs(detail.end_to_end_first_byte_time_ms ?? detail.first_byte_time_ms) }} / {{ formatDurationMs(detail.end_to_end_time_ms ?? detail.response_time_ms) }}
+              {{ formatRecordLatencyPair(detail) }}
             </span>
           </span>
           <span class="text-muted-foreground">|</span>
           <span>
-            <span class="text-muted-foreground">{{ t('ui.outputSpeed') }}</span>
-            <span class="ml-1 font-bold text-primary">{{ formatOutputRateValue(detailOutputRate) }}tps</span>
+            <span class="text-muted-foreground">{{ t('ui.uploadSpeed') }}</span>
+            <span class="ml-1 font-bold text-primary">{{ uploadAndSpeed }}</span>
           </span>
         </div>
         <div class="hidden flex-wrap items-center gap-x-2 gap-y-1 sm:flex">
@@ -44,15 +44,15 @@
           </span>
           <span class="text-muted-foreground">|</span>
           <span class="whitespace-nowrap">
-            <span class="text-muted-foreground">{{ t('ui.duration') }}</span>
+            <span class="text-muted-foreground">{{ t('ui.firstTokenTotalTime') }}</span>
             <span class="ml-1 font-bold">
-              {{ formatDurationMs(detail.end_to_end_first_byte_time_ms ?? detail.first_byte_time_ms) }} / {{ formatDurationMs(detail.end_to_end_time_ms ?? detail.response_time_ms) }}
+              {{ formatRecordLatencyPair(detail) }}
             </span>
           </span>
           <span class="text-muted-foreground">|</span>
           <span class="whitespace-nowrap">
-            <span class="text-muted-foreground">{{ t('ui.outputSpeed') }}</span>
-            <span class="ml-1 font-bold text-primary">{{ formatOutputRateValue(detailOutputRate) }}tps</span>
+            <span class="text-muted-foreground">{{ t('ui.uploadSpeed') }}</span>
+            <span class="ml-1 font-bold text-primary">{{ uploadAndSpeed }}</span>
           </span>
         </div>
         <ServiceTierFacts
@@ -433,7 +433,7 @@ import Separator from '@/components/ui/separator.vue'
 import ServiceTierFacts from './ServiceTierFacts.vue'
 import type { RequestDetail } from '@/api/dashboard'
 import { formatTokens } from '@/utils/format'
-import { formatDurationMs, formatOutputRateValue } from '../performance'
+import { formatRecordLatencyPair, formatRecordUploadAndSpeed } from '../utils/usageRecordDisplay'
 import {
   formatPricePerMillion,
   resolveProcessingTierPriceMultiplier,
@@ -481,19 +481,18 @@ const props = defineProps<{
   pricingAvailable: boolean
   totalCost: number
   displayInputTokens: number
-  outputRate: number | null
 }>()
 
 const { t } = useI18n()
 
 const detail = computed(() => props.detail)
+const uploadAndSpeed = computed(() => formatRecordUploadAndSpeed(props.detail))
 const headerModelRecord = computed(() => props.headerModelRecord)
 const traceRequestMetadata = computed(() => props.traceRequestMetadata)
 const detailUsageAvailable = computed(() => props.usageAvailable)
 const detailPricingAvailable = computed(() => props.pricingAvailable)
 const detailTotalCostForDisplay = computed(() => props.totalCost)
 const displayInputTokens = computed(() => props.displayInputTokens)
-const detailOutputRate = computed(() => props.outputRate)
 
 const serviceTierFacts = computed(() => resolveServiceTierFacts(headerModelRecord.value))
 

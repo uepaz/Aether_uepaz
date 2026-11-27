@@ -3,6 +3,7 @@ use std::io::Error as IoError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::request_diagnostics::http_lifecycle_usage_seed;
 use aether_ai_serving::{AiAttemptExecutionOutcome, AiAttemptRetryScope, UPSTREAM_IS_STREAM_KEY};
 use aether_contracts::{
     ExecutionError, ExecutionErrorKind, ExecutionPhase, ExecutionPlan,
@@ -14,8 +15,8 @@ use aether_scheduler_core::{
     SchedulerRequestCandidateStatusUpdate,
 };
 use aether_usage_runtime::{
-    build_lifecycle_usage_seed, build_sync_terminal_usage_payload_seed,
-    build_terminal_usage_context_seed, build_usage_event_data_seed, UsageEvent, UsageEventType,
+    build_sync_terminal_usage_payload_seed, build_terminal_usage_context_seed,
+    build_usage_event_data_seed, UsageEvent, UsageEventType,
 };
 use async_stream::stream;
 use axum::body::{to_bytes, Body, Bytes};
@@ -597,7 +598,7 @@ fn record_sync_execution_active(
     report_context: Option<&Value>,
     candidate_started_unix_ms: u64,
 ) {
-    let lifecycle_seed = build_lifecycle_usage_seed(plan, report_context);
+    let lifecycle_seed = http_lifecycle_usage_seed(state, plan, report_context);
     state.usage_runtime.record_sync_active_immediate_async(
         state.usage_lifecycle_data_state().as_ref(),
         lifecycle_seed,
@@ -636,21 +637,65 @@ async fn record_sync_terminal_usage(
             candidate_started_at,
             candidate_first_byte_elapsed_ms,
         );
-    let context_seed = build_terminal_usage_context_seed(
+    let mut context_seed = build_terminal_usage_context_seed(
         plan,
         report_context_with_diagnostics
             .as_ref()
             .or(analytics_context.as_ref()),
     );
     let payload_seed = build_sync_terminal_usage_payload_seed(payload);
-    state
-        .usage_runtime
-        .record_sync_terminal(
-            state.usage_lifecycle_data_state().as_ref(),
-            context_seed,
-            payload_seed,
-        )
-        .await;
+    let data = state.usage_lifecycle_data_state().clone();
+    if let Some(diagnostics) = current_request_diagnostics().filter(|d| d.tracks_downstream()) {
+        let usage = state.usage_runtime.clone();
+        let producer = usage.track_producer();
+        let reported_output = payload_seed
+            .provider_response_full
+            .as_ref()
+            .and_then(|body| {
+                crate::execution_runtime::stream::OutputTiming::sync_counts(
+                    body,
+                    &plan.provider_api_format,
+                )
+            });
+        // A complete JSON response has one output sample. Publish its actual handoff
+        // time after the body has left the gateway, including when it was dropped.
+        tokio::spawn(async move {
+            let _producer = producer;
+            let end = diagnostics.downstream_end().await;
+            let mut timing = crate::execution_runtime::stream::OutputTiming::default().metadata(
+                diagnostics.request_accepted_at(),
+                diagnostics
+                    .http_upload()
+                    .and_then(|upload| upload.sent_at()),
+                end,
+            );
+            diagnostics.attach_client_upload_time(&mut timing);
+            if (200..300).contains(&payload_seed.status_code) {
+                if let (Some(end), Some(counts)) = (end, reported_output) {
+                    if let Some(facts) = diagnostics.delivery_facts(
+                        end,
+                        counts,
+                        &context_seed.provider_contract,
+                        &context_seed.client_contract,
+                        Default::default(),
+                    ) {
+                        timing["output_performance"] = facts;
+                    }
+                }
+            }
+            context_seed
+                .request_metadata
+                .get_or_insert_with(|| json!({}))["stream_timing"] = timing;
+            usage
+                .record_sync_terminal(data.as_ref(), context_seed, payload_seed)
+                .await;
+        });
+    } else {
+        state
+            .usage_runtime
+            .record_sync_terminal(data.as_ref(), context_seed, payload_seed)
+            .await;
+    }
 }
 
 async fn record_sync_terminal_usage_and_disarm_guard(
@@ -1462,7 +1507,8 @@ async fn execute_direct_sync_runtime_candidate(
     }
     if !should_track_openai_image_sync_upstream_sse(plan_kind, plan, report_context) {
         let state_for_response_started = state.clone();
-        let response_started_lifecycle_seed = build_lifecycle_usage_seed(plan, report_context);
+        let response_started_lifecycle_seed =
+            http_lifecycle_usage_seed(state, plan, report_context);
         let response_started_candidate_snapshot =
             snapshot_local_request_candidate_status(plan, report_context);
         return DirectSyncExecutionRuntime::new()
@@ -1636,7 +1682,7 @@ async fn execute_openai_image_sync_upstream_sse_candidate(
                     .await;
             }
         }
-        DirectHttpResponse::HyperH2c(response) => {
+        DirectHttpResponse::Hyper(response) => {
             let mut upstream_stream = response.into_body().into_data_stream();
             while let Some(chunk) = upstream_stream.next().await {
                 let chunk = chunk.map_err(|err| {
@@ -1934,7 +1980,9 @@ async fn apply_sync_success_effects(
     report_context: Option<&serde_json::Value>,
     payload: &GatewaySyncReportRequest,
 ) {
-    if let Some(report_context) = report_context {
+    // A conversion error still completes the upstream attempt and releases its key lease.
+    // Only a successful client response can be used for conversation continuation.
+    if let Some(report_context) = report_context.filter(|_| payload.status_code < 400) {
         crate::ai_serving::persist_converted_response_history(
             state,
             report_context,
@@ -2130,7 +2178,7 @@ async fn execute_execution_runtime_sync_impl(
                 return Ok(None);
             }
         };
-    let lifecycle_seed = build_lifecycle_usage_seed(&plan, report_context.as_ref());
+    let lifecycle_seed = http_lifecycle_usage_seed(state, &plan, report_context.as_ref());
     let usage_data = state.usage_lifecycle_data_state().as_ref().clone();
     state
         .usage_runtime
@@ -2846,6 +2894,9 @@ async fn execute_execution_runtime_sync_impl(
         });
     let candidate_failed = result.status_code >= 400 && !video_delete_already_absent;
     if candidate_failed {
+        if let Some(body) = body_json.as_ref() {
+            crate::request_diagnostics::remember_provider_response_usage(&plan, body);
+        }
         apply_local_execution_effect(
             state,
             LocalExecutionEffectContext {
@@ -3117,14 +3168,14 @@ async fn execute_execution_runtime_sync_impl(
         apply_sync_success_effects(
             state,
             &plan,
-            implicit_finalize.payload.report_context.as_ref(),
+            usage_payload.report_context.as_ref(),
             usage_payload,
         )
         .await;
         record_sync_terminal_usage_and_disarm_guard(
             state,
             &plan,
-            implicit_finalize.payload.report_context.as_ref(),
+            usage_payload.report_context.as_ref(),
             usage_payload,
             candidate_started_at,
             candidate_first_byte_elapsed_ms,
@@ -3180,7 +3231,7 @@ async fn execute_execution_runtime_sync_impl(
             record_sync_terminal_usage_and_disarm_guard(
                 state,
                 &plan,
-                payload.report_context.as_ref(),
+                usage_payload.report_context.as_ref(),
                 usage_payload,
                 candidate_started_at,
                 candidate_first_byte_elapsed_ms,
@@ -3732,6 +3783,43 @@ mod tests {
     }
 
     #[test]
+    fn implicit_sync_finalize_keeps_upstream_usage_when_a_gemini_projection_fails() {
+        use base64::Engine as _;
+        let context = Some(json!({"provider_api_format":"openai:responses",
+            "client_api_format":"gemini:generate_content","needs_conversion":true,"upstream_is_stream":true}));
+        let provider = json!({"object":"response","status":"completed",
+            "output":[{"type":"future_output","id":"provider_item"}],"usage":{"input_tokens":27}});
+        // Some streaming upstream plans return one JSON body captured as bytes.
+        let encoded = Some(
+            base64::engine::general_purpose::STANDARD
+                .encode(serde_json::to_vec(&provider).unwrap()),
+        );
+        let finalized = maybe_build_implicit_sync_finalize_outcome(
+            "trace-conversion",
+            &test_decision(),
+            "gemini_chat_sync",
+            &context,
+            200,
+            &BTreeMap::new(),
+            &None,
+            &encoded,
+            &None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(finalized.outcome.response.status(), StatusCode::BAD_GATEWAY);
+        let report = finalized.outcome.background_report.unwrap();
+        assert_eq!(report.status_code, 502);
+        assert_eq!(report.report_kind, "gemini_chat_sync_error");
+        assert_eq!(report.body_json.as_ref(), Some(&provider));
+        assert_eq!(report.client_body_json.unwrap()["error"]["code"], 502);
+        assert_eq!(
+            report.report_context.unwrap()["upstream_response"]["status_code"],
+            200
+        );
+    }
+
+    #[test]
     fn implicit_sync_finalize_leaves_same_format_json_on_passthrough_path() {
         let report_context = Some(json!({
             "provider_api_format": "openai:responses",
@@ -4086,7 +4174,7 @@ mod tests {
         let started_at = current_request_candidate_unix_ms();
         state.usage_runtime.record_pending(
             state.usage_lifecycle_data_state().as_ref(),
-            build_lifecycle_usage_seed(&plan, report_context.as_ref()),
+            http_lifecycle_usage_seed(&state, &plan, report_context.as_ref()),
         );
         record_local_request_candidate_status(
             &state,
@@ -4237,7 +4325,7 @@ mod tests {
             .usage_runtime
             .record_pending_direct(
                 state.usage_lifecycle_data_state().as_ref(),
-                build_lifecycle_usage_seed(&plan, report_context.as_ref()),
+                http_lifecycle_usage_seed(&state, &plan, report_context.as_ref()),
             )
             .await;
         record_local_request_candidate_status(

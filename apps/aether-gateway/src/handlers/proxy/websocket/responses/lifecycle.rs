@@ -232,9 +232,9 @@ impl QuotaRetry {
             .is_some_and(DeferredAttemptUsage::permits_replay)
     }
 
-    pub(super) fn record_client_event(&mut self) {
+    pub(super) fn record_client_event(&mut self, terminal: bool) {
         if let Some(usage) = self.original_usage.as_mut() {
-            usage.record_client_event();
+            usage.record_client_event(terminal);
         }
     }
 

@@ -834,13 +834,19 @@ fn gateway_records_failed_usage_when_all_local_openai_chat_candidates_exhaust_af
     run_async_test_on_large_stack(
         "gateway_records_failed_usage_when_all_local_openai_chat_candidates_exhaust_after_retryable_sync_failure",
         async {
-            assert_exhausted_chat_usage("WorkBuddy", "OpenAI/JS 6.0.0", "workbuddy").await;
-            assert_exhausted_chat_usage("", "Factory-CLI/1.4", "droid").await;
+            assert_exhausted_chat_usage("WorkBuddy", "OpenAI/JS 6.0.0", "workbuddy", [None, None]).await;
+            assert_exhausted_chat_usage("", "Factory-CLI/1.4", "droid", [Some(9), Some(1)]).await;
+            assert_exhausted_chat_usage("", "Factory-CLI/1.4", "droid", [Some(9), None]).await;
         },
     );
 }
 
-async fn assert_exhausted_chat_usage(ide_name: &str, user_agent: &str, client_family: &str) {
+async fn assert_exhausted_chat_usage(
+    ide_name: &str,
+    user_agent: &str,
+    client_family: &str,
+    reported_outputs: [Option<u64>; 2],
+) {
     let usage_repository = Arc::new(InMemoryUsageReadRepository::default());
     let request_candidate_repository = Arc::new(InMemoryRequestCandidateRepository::default());
 
@@ -861,9 +867,19 @@ async fn assert_exhausted_chat_usage(ide_name: &str, user_agent: &str, client_fa
         vec![sample_local_openai_key()],
     ));
 
+    let attempt = std::sync::atomic::AtomicUsize::new(0);
     let gateway_state = crate::AppState::new()
         .expect("gateway should build")
-        .with_execution_runtime_sync_override_for_tests(|plan| {
+        .with_execution_runtime_sync_override_for_tests(move |plan| {
+            let mut body = json!({"error": {"message": "primary unavailable"}});
+            let index = attempt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(output) = reported_outputs[index] {
+                body["usage"] = json!({
+                    "prompt_tokens": 20,
+                    "completion_tokens": output,
+                    "total_tokens": 20 + output,
+                });
+            }
             Ok(aether_contracts::ExecutionResult {
                 request_id: plan.request_id.clone(),
                 candidate_id: plan.candidate_id.clone(),
@@ -874,11 +890,7 @@ async fn assert_exhausted_chat_usage(ide_name: &str, user_agent: &str, client_fa
                 )]),
                 response_observation: None,
                 body: Some(aether_contracts::ResponseBody {
-                    json_body: Some(json!({
-                        "error": {
-                            "message": "primary unavailable"
-                        }
-                    })),
+                    json_body: Some(body),
                     body_bytes_b64: None,
                 }),
                 telemetry: Some(aether_contracts::ExecutionTelemetry {
@@ -936,7 +948,20 @@ async fn assert_exhausted_chat_usage(ide_name: &str, user_agent: &str, client_fa
     let stored_usage =
         wait_for_usage_status(usage_repository.as_ref(), &request_id, "failed").await;
     assert_eq!(stored_usage.status, "failed");
-    assert_eq!(stored_usage.billing_status, "void");
+    let reported = aether_data_contracts::repository::usage::reported_usage(
+        stored_usage.request_metadata.as_ref(),
+    );
+    assert_eq!(
+        reported.map(|u| (u.input_tokens, u.output_tokens)),
+        reported_outputs[1].map(|output| (20, output)),
+    );
+    if reported_outputs[1].is_none() {
+        assert_eq!(stored_usage.billing_status, "void");
+    }
+    let timing = &stored_usage.request_metadata.as_ref().unwrap()["stream_timing"];
+    assert!(timing.get("version").is_none());
+    assert!(timing.get("output_performance").is_none());
+    assert!(timing.get("output_span_ms").is_none());
     assert_eq!(stored_usage.status_code, Some(503));
     assert_eq!(stored_usage.error_category.as_deref(), Some("server_error"));
     assert_eq!(
