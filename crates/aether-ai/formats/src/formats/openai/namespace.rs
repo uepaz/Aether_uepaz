@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -11,16 +12,83 @@ use crate::protocol::canonical::{
 const OPENAI_CHAT_TOOL_NAME_MAX_LEN: usize = 64;
 const HASHED_ALIAS_PREFIX: &str = "aether_ns_";
 const HASH_HEX_LEN: usize = 32;
+const GEMINI_NAME_PREFIX: &str = "aether_gem_";
+
+/// Short aliases are reversible; long aliases are restored from the existing request context.
+/// Reserving the prefix prevents an ordinary declared name from colliding with an alias.
+pub(crate) fn gemini_tool_name(name: &str) -> String {
+    if name.len() <= 64
+        && !name.starts_with(GEMINI_NAME_PREFIX)
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+    {
+        return name.to_string();
+    }
+    let encoded = format!("{GEMINI_NAME_PREFIX}e_{}", URL_SAFE_NO_PAD.encode(name));
+    if encoded.len() <= 64 {
+        return encoded;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"aether-gemini-tool-name\0");
+    hasher.update(name.as_bytes());
+    let hash = hasher
+        .finalize()
+        .iter()
+        .take(24)
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("{GEMINI_NAME_PREFIX}h_{hash}")
+}
+
+pub(crate) fn gemini_original_tool_name(name: &str, report_context: &Value) -> String {
+    if let Some(encoded) = name.strip_prefix("aether_gem_e_") {
+        if let Some(raw) = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .filter(|raw| gemini_tool_name(raw) == name)
+        {
+            return raw;
+        }
+    }
+    if name.starts_with("aether_gem_h_") {
+        // Reuse the original request carried for namespace aliases, including historical tools.
+        // This introduces no global name cache or additional session state.
+        fn find(value: &Value, alias: &str, depth: usize) -> Option<String> {
+            if depth > 64 {
+                return None;
+            }
+            match value {
+                Value::Object(object) => {
+                    if let Some(original) = object
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|original| gemini_tool_name(original) == alias)
+                    {
+                        return Some(original.to_string());
+                    }
+                    object
+                        .values()
+                        .find_map(|value| find(value, alias, depth + 1))
+                }
+                Value::Array(items) => items.iter().find_map(|value| find(value, alias, depth + 1)),
+                _ => None,
+            }
+        }
+        if let Some(original) = find(&report_context["original_request_body"], name, 0) {
+            return original;
+        }
+    }
+    name.to_string()
+}
 
 pub(crate) fn wrapped_custom_input(arguments: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct CustomInput {
-        input: String,
-    }
-    serde_json::from_str::<CustomInput>(arguments)
-        .ok()
-        .map(|value| value.input)
+    crate::provider_compat::custom_tools::custom_input(arguments)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +136,7 @@ pub(crate) struct NamespaceToolAliases {
     namespace_tool_indices: BTreeSet<usize>,
     invalid_namespace_tool_indices: BTreeSet<usize>,
     client_function_tool_names: BTreeSet<String>,
+    client_custom_tool_names: BTreeSet<String>,
 }
 
 impl NamespaceToolAliases {
@@ -180,31 +249,32 @@ impl NamespaceToolAliases {
 
     pub(crate) fn from_report_context(report_context: &Value) -> Self {
         let request = &report_context["original_request_body"];
-        let additional = request["input"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take_while(|item| {
-                crate::formats::registry::is_openai_responses_additional_tools_item(item)
-            })
-            .flat_map(|item| item["tools"].as_array().into_iter().flatten());
-        let combined;
-        let tools = if additional.clone().next().is_some() {
-            combined = Value::Array(
-                additional
-                    .chain(request["tools"].as_array().into_iter().flatten())
-                    .cloned()
-                    .collect(),
-            );
-            &combined
-        } else {
-            &request["tools"]
-        };
+        let combined =
+            Value::Array(crate::provider_compat::tool_search::request_tools_for_aliases(request));
+        let tools = &combined;
         let client_function_tool_names = client_function_tool_names(tools);
         let mut result = openai_responses_tools_to_canonical(Some(tools))
             .map(|canonical| Self::from_canonical_tools(&canonical))
             .unwrap_or_default();
         result.client_function_tool_names = client_function_tool_names;
+        let mut custom = BTreeSet::new();
+        let mut ordinary = BTreeSet::new();
+        for tool in tools.as_array().into_iter().flatten() {
+            let kind = tool
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("function");
+            let definition = tool.get(kind).unwrap_or(tool);
+            if let Some(name) = definition.get("name").and_then(Value::as_str) {
+                if kind == "custom" {
+                    custom.insert(name.to_owned());
+                } else if kind == "function" {
+                    ordinary.insert(name.to_owned());
+                }
+            }
+        }
+        custom.retain(|name| !ordinary.contains(name));
+        result.client_custom_tool_names = custom;
         result
     }
 
@@ -233,9 +303,11 @@ impl NamespaceToolAliases {
     }
 
     pub(crate) fn is_wrapped_custom(&self, chat_name: &str) -> bool {
-        self.tools
-            .iter()
-            .any(|tool| tool.wrapped_custom && tool.chat_name == chat_name)
+        self.client_custom_tool_names.contains(chat_name)
+            || self
+                .tools
+                .iter()
+                .any(|tool| tool.wrapped_custom && tool.chat_name == chat_name)
     }
 
     pub(crate) fn tools_for_source(

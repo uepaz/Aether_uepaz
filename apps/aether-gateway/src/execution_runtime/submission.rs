@@ -10,6 +10,7 @@ use crate::api::response::build_client_response_from_parts;
 use crate::control::GatewayControlDecision;
 use crate::usage::spawn_sync_report;
 use crate::{usage::GatewaySyncReportRequest, AppState, GatewayError};
+use aether_ai_formats::api::build_core_error_body_for_client_format_with_status;
 use aether_usage_runtime::decode_internal_report_body_base64;
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
@@ -20,6 +21,7 @@ struct LocalSyncErrorDetails {
     message: String,
     code: Option<String>,
     kind: LocalCoreSyncErrorKind,
+    status_code: u16,
 }
 
 pub(super) fn maybe_build_local_core_error_response(
@@ -62,6 +64,28 @@ pub(super) fn maybe_build_local_core_error_response(
         trace_id,
         Some(decision),
     )?))
+}
+
+/// A retry-budget fallback must be client-shaped without submitting the attempt again.
+pub(super) fn build_protocol_repair_fallback_response(
+    trace_id: &str,
+    decision: &GatewayControlDecision,
+    payload: &GatewaySyncReportRequest,
+    raw_body: &[u8],
+    request_id: &str,
+    candidate_id: Option<&str>,
+) -> Result<Response<Body>, GatewayError> {
+    let response = match maybe_build_local_core_error_response(trace_id, decision, payload)? {
+        Some(response) => response,
+        None => build_client_response_from_parts(
+            payload.status_code,
+            &payload.headers,
+            Body::from(raw_body.to_vec()),
+            trace_id,
+            Some(decision),
+        )?,
+    };
+    crate::api::response::attach_control_metadata_headers(response, Some(request_id), candidate_id)
 }
 
 fn maybe_resolve_local_sync_response_body_json(
@@ -258,11 +282,12 @@ pub(crate) fn build_best_effort_local_core_error_body(
     }
 
     let details = extract_local_sync_error_details(payload.status_code, body_json);
-    Ok(build_core_error_body_for_client_format(
+    Ok(build_core_error_body_for_client_format_with_status(
         &client_api_format,
         &details.message,
         details.code.as_deref(),
         details.kind,
+        Some(details.status_code),
     ))
 }
 
@@ -300,11 +325,12 @@ pub(crate) fn resolve_local_core_error_response_body_json(
 
     let kind =
         classify_local_sync_error_kind(payload.status_code, None, None, None, body_text.as_str());
-    Ok(build_core_error_body_for_client_format(
+    Ok(build_core_error_body_for_client_format_with_status(
         &client_api_format,
         body_text.as_str(),
         None,
         kind,
+        Some(payload.status_code),
     ))
 }
 
@@ -456,6 +482,7 @@ fn extract_local_sync_error_details(
     );
 
     LocalSyncErrorDetails {
+        status_code: resolved_status_code,
         message,
         code,
         kind,
@@ -491,6 +518,19 @@ fn classify_local_sync_error_kind(
     raw_code: Option<&str>,
     message: &str,
 ) -> LocalCoreSyncErrorKind {
+    // Explicit protocol names and transport statuses outrank message wording.
+    if status_code < 400 {
+        if let Some(kind) = [raw_status, raw_type, raw_code]
+            .into_iter()
+            .flatten()
+            .find_map(LocalCoreSyncErrorKind::from_error_name)
+        {
+            return kind;
+        }
+    }
+    if matches!(status_code, 408 | 409 | 499 | 501 | 502 | 504 | 529) {
+        return LocalCoreSyncErrorKind::from_http_status(status_code);
+    }
     let mut fingerprint = String::new();
     for segment in [raw_type, raw_status, raw_code, Some(message)] {
         if let Some(segment) = segment.map(str::trim).filter(|value| !value.is_empty()) {
@@ -558,18 +598,7 @@ fn classify_local_sync_error_kind(
 }
 
 fn default_status_code_for_local_sync_error_kind(kind: LocalCoreSyncErrorKind) -> u16 {
-    match kind {
-        LocalCoreSyncErrorKind::InvalidRequest | LocalCoreSyncErrorKind::ContextLengthExceeded => {
-            400
-        }
-        LocalCoreSyncErrorKind::RequestTooLarge => 413,
-        LocalCoreSyncErrorKind::Authentication => 401,
-        LocalCoreSyncErrorKind::PermissionDenied => 403,
-        LocalCoreSyncErrorKind::NotFound => 404,
-        LocalCoreSyncErrorKind::RateLimit => 429,
-        LocalCoreSyncErrorKind::Overloaded => 503,
-        LocalCoreSyncErrorKind::ServerError => 500,
-    }
+    kind.default_http_status()
 }
 
 pub(crate) fn strip_utf8_bom_and_ws(mut body: &[u8]) -> &[u8] {
@@ -630,30 +659,36 @@ pub(crate) async fn submit_local_core_error_or_sync_finalize(
     decision: &GatewayControlDecision,
     payload: GatewaySyncReportRequest,
 ) -> Result<Response<Body>, GatewayError> {
-    let submit_outcome = |outcome: crate::ai_serving::api::LocalCoreSyncFinalizeOutcome| {
-        if let Some(report) = outcome.background_report {
-            spawn_sync_report(state.clone(), report);
-        }
-        outcome.response
-    };
-    if let Some(outcome) = maybe_build_sync_finalize_outcome(trace_id, decision, &payload)? {
-        return Ok(submit_outcome(outcome));
+    let outcome = build_local_core_error_or_sync_finalize_outcome(trace_id, decision, &payload)?;
+    if let Some(report) = outcome.background_report {
+        spawn_sync_report(state.clone(), report);
+    }
+    Ok(outcome.response)
+}
+
+/// Prepare the response and its final usage/report status together, before any
+/// terminal accounting or background effects are submitted.
+pub(super) fn build_local_core_error_or_sync_finalize_outcome(
+    trace_id: &str,
+    decision: &GatewayControlDecision,
+    payload: &GatewaySyncReportRequest,
+) -> Result<crate::ai_serving::api::LocalCoreSyncFinalizeOutcome, GatewayError> {
+    if let Some(outcome) = maybe_build_sync_finalize_outcome(trace_id, decision, payload)? {
+        return Ok(outcome);
     }
     let response = if let Some(response) =
-        maybe_build_invalid_provider_success_finalize_response(trace_id, decision, &payload)?
+        maybe_build_invalid_provider_success_finalize_response(trace_id, decision, payload)?
     {
         response
     } else if let Some(response) =
-        maybe_build_local_core_error_response(trace_id, decision, &payload)?
+        maybe_build_local_core_error_response(trace_id, decision, payload)?
     {
         response
     } else if payload.status_code < 400
-        && local_sync_needs_conversion(&payload)
+        && local_sync_needs_conversion(payload)
         && is_core_error_finalize_kind(&payload.report_kind)
     {
-        return Ok(submit_outcome(build_local_conversion_failure_outcome(
-            trace_id, decision, &payload, None,
-        )?));
+        return build_local_conversion_failure_outcome(trace_id, decision, payload, None);
     } else {
         warn!(
             event_name = "local_core_finalize_fallback_raw_response_body",
@@ -667,18 +702,18 @@ pub(crate) async fn submit_local_core_error_or_sync_finalize(
             needs_conversion = payload.report_context.as_ref().and_then(|value| value.get("needs_conversion")).and_then(|value| value.as_bool()).unwrap_or(false),
             "gateway local core finalize fell back to raw response body"
         );
-        build_local_core_sync_finalize_fallback_response(trace_id, decision, &payload)?
+        build_local_core_sync_finalize_fallback_response(trace_id, decision, payload)?
     };
 
     let response_status = response.status();
-    if response_status.is_success() {
+    let mut background_report = if response_status.is_success() {
         if let Some(success_report_kind) =
             core_success_background_report_kind(payload.report_kind.as_str())
         {
             let mut report_payload = payload.clone();
             report_payload.report_kind = success_report_kind.to_string();
             report_payload.status_code = response_status.as_u16();
-            spawn_sync_report(state.clone(), report_payload);
+            Some(report_payload)
         } else {
             warn!(
                 event_name = "local_core_finalize_missing_success_report_mapping",
@@ -687,6 +722,7 @@ pub(crate) async fn submit_local_core_error_or_sync_finalize(
                 report_kind = %payload.report_kind,
                 "gateway built local core finalize success response without background success report mapping"
             );
+            None
         }
     } else if let Some(error_report_kind) =
         resolve_core_error_background_report_kind(payload.report_kind.as_str())
@@ -694,7 +730,7 @@ pub(crate) async fn submit_local_core_error_or_sync_finalize(
         let mut report_payload = payload.clone();
         report_payload.report_kind = error_report_kind;
         report_payload.status_code = response_status.as_u16();
-        spawn_sync_report(state.clone(), report_payload);
+        Some(report_payload)
     } else {
         warn!(
             event_name = "local_core_finalize_missing_error_report_mapping",
@@ -703,9 +739,44 @@ pub(crate) async fn submit_local_core_error_or_sync_finalize(
             report_kind = %payload.report_kind,
             "gateway built local core finalize response without background error report mapping"
         );
-    }
+        None
+    };
 
-    Ok(response)
+    if let Some(report) = background_report.as_mut() {
+        let context = report
+            .report_context
+            .get_or_insert_with(|| serde_json::json!({}));
+        if !context.is_object() {
+            *context = serde_json::json!({});
+        }
+        if let Some(context) = context.as_object_mut() {
+            // Stream failures can already carry a client-facing payload status.
+            // Keep their original upstream evidence, and do not invent a response
+            // status when the transport failed before receiving one.
+            if context
+                .get("transport_error")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            {
+                let upstream = context
+                    .entry("upstream_response")
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(upstream) = upstream.as_object_mut() {
+                    upstream
+                        .entry("status_code")
+                        .or_insert_with(|| payload.status_code.into());
+                }
+            }
+            context.insert(
+                "client_response_status_code".into(),
+                response_status.as_u16().into(),
+            );
+        }
+    }
+    Ok(crate::ai_serving::api::LocalCoreSyncFinalizeOutcome {
+        response,
+        background_report,
+    })
 }
 
 #[cfg(test)]
@@ -720,7 +791,10 @@ mod tests {
     use axum::body::to_bytes;
     use serde_json::json;
 
-    use super::{maybe_build_local_core_error_response, submit_local_core_error_or_sync_finalize};
+    use super::{
+        build_protocol_repair_fallback_response, maybe_build_local_core_error_response,
+        submit_local_core_error_or_sync_finalize,
+    };
     use crate::control::GatewayControlDecision;
     use crate::usage::GatewaySyncReportRequest;
     use crate::AppState;
@@ -757,6 +831,261 @@ mod tests {
             body_base64: None,
             telemetry: None,
         }
+    }
+
+    #[tokio::test]
+    async fn finalized_semantic_error_report_seeds_client_status_and_preserves_upstream_evidence() {
+        for provider in ["openai:chat", "claude:messages"] {
+            for (status, name) in [
+                (504, "DEADLINE_EXCEEDED"),
+                (409, "ABORTED"),
+                (499, "CANCELLED"),
+                (501, "UNIMPLEMENTED"),
+            ] {
+                for numeric_code in [false, true] {
+                    let mut body = json!({"error":{"type":"server_error","status":name,"message":"synthetic failure"}});
+                    if numeric_code {
+                        body["error"]["code"] = json!(status);
+                    }
+                    let mut payload = core_finalize_payload(
+                        "gemini_chat_sync_finalize",
+                        "gemini:generate_content",
+                        provider,
+                        200,
+                        body,
+                    );
+                    payload
+                        .headers
+                        .insert("content-type".into(), "application/json".into());
+                    payload
+                        .headers
+                        .insert("x-provider-probe".into(), "kept".into());
+                    // The captured bytes and parsed JSON describe the same real response.
+                    payload.report_context.as_mut().unwrap()["needs_conversion"] = json!(true);
+                    payload.body_base64 = Some(base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        serde_json::to_vec(payload.body_json.as_ref().unwrap()).unwrap(),
+                    ));
+                    payload.telemetry = Some(aether_contracts::ExecutionTelemetry {
+                        ttfb_ms: Some(7),
+                        elapsed_ms: Some(19),
+                        upstream_bytes: Some(123),
+                    });
+                    payload.report_context.as_mut().unwrap()["upstream_response"] = json!({
+                        "headers":{"x-provider-probe":"kept"}, "body":{"preserved":"evidence"},
+                    });
+                    let outcome = super::build_local_core_error_or_sync_finalize_outcome(
+                        "trace-semantic-error",
+                        &test_decision(),
+                        &payload,
+                    )
+                    .unwrap();
+                    assert_eq!(outcome.response.status().as_u16(), status);
+                    let report = outcome
+                        .background_report
+                        .expect("final report must be prepared before terminal usage");
+                    assert_eq!(report.report_kind, "gemini_chat_sync_error");
+                    assert_eq!(report.status_code, status);
+                    assert_eq!(report.body_json, payload.body_json);
+                    assert_eq!(report.body_base64, payload.body_base64);
+                    assert_eq!(report.headers, payload.headers);
+                    assert_eq!(report.telemetry, payload.telemetry);
+                    let context = report.report_context.as_ref().unwrap();
+                    assert_eq!(context["upstream_response"]["status_code"], 200);
+                    assert_eq!(context["client_response_status_code"], status);
+                    assert_eq!(
+                        context["upstream_response"]["headers"]["x-provider-probe"],
+                        "kept"
+                    );
+                    assert_eq!(
+                        context["upstream_response"]["body"],
+                        json!({"preserved":"evidence"})
+                    );
+                    // This is the same public seed builder used by the production
+                    // record_sync_terminal_usage path before it queues the event.
+                    let seed =
+                        aether_usage_runtime::build_sync_terminal_usage_payload_seed(&report);
+                    assert_eq!(seed.status_code, status);
+                    assert_eq!(seed.provider_response_full, payload.body_json);
+                    assert_eq!(seed.response_time_ms, Some(19));
+                    assert_eq!(seed.first_byte_time_ms, Some(7));
+                    assert_eq!(
+                        payload.status_code, 200,
+                        "the provider payload must remain unchanged"
+                    );
+                    let client: serde_json::Value = serde_json::from_slice(
+                        &to_bytes(outcome.response.into_body(), usize::MAX)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        client,
+                        json!({"error":{"code":status,"status":name,"message":"synthetic failure"}})
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn finalized_report_keeps_native_error_and_success_contracts() {
+        for (status, body) in [
+            (
+                504,
+                json!({"error":{"type":"server_error","message":"native failure","code":"native_code","vendor_field":true}}),
+            ),
+            (
+                200,
+                json!({"id":"chat_native","object":"chat.completion","model":"native-model","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}]}),
+            ),
+        ] {
+            let payload = core_finalize_payload(
+                "openai_chat_sync_finalize",
+                "openai:chat",
+                "openai:chat",
+                status,
+                body.clone(),
+            );
+            let outcome = super::build_local_core_error_or_sync_finalize_outcome(
+                "trace-native-contract",
+                &test_decision(),
+                &payload,
+            )
+            .unwrap();
+            assert_eq!(outcome.response.status().as_u16(), status);
+            let report = outcome
+                .background_report
+                .expect("native report should exist");
+            assert_eq!(report.status_code, status);
+            assert_eq!(
+                aether_usage_runtime::build_sync_terminal_usage_payload_seed(&report).status_code,
+                status
+            );
+            let client: serde_json::Value = serde_json::from_slice(
+                &to_bytes(outcome.response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(client, body);
+        }
+    }
+
+    #[test]
+    fn finalized_report_preserves_existing_upstream_status() {
+        for transport_error in [false, true] {
+            let mut payload = core_finalize_payload(
+                "gemini_chat_sync_finalize",
+                "gemini:generate_content",
+                "openai:chat",
+                502,
+                json!({"error":{"type":"server_error","code":502,"message":"stream failure"}}),
+            );
+            let context = payload.report_context.as_mut().unwrap();
+            context["transport_error"] = json!(transport_error);
+            context["upstream_response"] =
+                json!({"status_code":200,"headers":{"x-provider-probe":"kept"}});
+            let outcome = super::build_local_core_error_or_sync_finalize_outcome(
+                "trace-stream-failure",
+                &test_decision(),
+                &payload,
+            )
+            .unwrap();
+            assert_eq!(outcome.response.status().as_u16(), 502);
+            let report = outcome.background_report.unwrap();
+            assert_eq!(report.status_code, 502);
+            let context = report.report_context.as_ref().unwrap();
+            assert_eq!(
+                context["upstream_response"],
+                json!({"status_code":200,"headers":{"x-provider-probe":"kept"}})
+            );
+            assert_eq!(context["client_response_status_code"], 502);
+        }
+    }
+
+    #[test]
+    fn finalized_transport_error_report_does_not_invent_upstream_status() {
+        for upstream in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(json!({})),
+            Some(json!({"status_code":null})),
+        ] {
+            let mut payload = core_finalize_payload(
+                "gemini_chat_sync_finalize",
+                "gemini:generate_content",
+                "openai:chat",
+                504,
+                json!({"error":{"type":"server_error","code":504,"message":"transport failure"}}),
+            );
+            let context = payload.report_context.as_mut().unwrap();
+            context["transport_error"] = json!(true);
+            if let Some(upstream) = upstream.as_ref() {
+                context["upstream_response"] = upstream.clone();
+            }
+            let outcome = super::build_local_core_error_or_sync_finalize_outcome(
+                "trace-transport-failure",
+                &test_decision(),
+                &payload,
+            )
+            .unwrap();
+            let report = outcome.background_report.unwrap();
+            assert_eq!(report.status_code, 504);
+            let context = report.report_context.as_ref().unwrap();
+            assert_eq!(context.get("upstream_response"), upstream.as_ref());
+            assert_eq!(context["client_response_status_code"], 504);
+        }
+    }
+
+    #[tokio::test]
+    async fn protocol_repair_fallback_converts_client_error_and_preserves_headers_and_ids() {
+        let provider_body = json!({"error":{"message":"Unknown parameter: max_tokens","type":"invalid_request_error"}});
+        let mut payload = core_finalize_payload(
+            "claude_chat_sync_finalize",
+            "claude:messages",
+            "openai:chat",
+            400,
+            provider_body.clone(),
+        );
+        payload
+            .headers
+            .insert("x-operator-policy".into(), "applied".into());
+        payload
+            .headers
+            .insert("content-type".into(), "text/event-stream".into());
+        payload
+            .headers
+            .insert("content-length".into(), "9999".into());
+        payload
+            .headers
+            .insert("content-encoding".into(), "gzip".into());
+        let response = build_protocol_repair_fallback_response(
+            "trace-repair-fallback",
+            &test_decision(),
+            &payload,
+            &serde_json::to_vec(&provider_body).unwrap(),
+            "request-repair",
+            Some("candidate-repair"),
+        )
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["x-operator-policy"], "applied");
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert!(response.headers().get("content-encoding").is_none());
+        assert_eq!(
+            response.headers()[crate::constants::CONTROL_REQUEST_ID_HEADER],
+            "request-repair"
+        );
+        assert_eq!(
+            response.headers()[crate::constants::CONTROL_CANDIDATE_ID_HEADER],
+            "candidate-repair"
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["message"], "Unknown parameter: max_tokens");
     }
 
     #[tokio::test]
@@ -798,6 +1127,57 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[tokio::test]
+    async fn local_core_error_preserves_specific_gemini_http_status() {
+        for (status, name) in [
+            (408, "DEADLINE_EXCEEDED"),
+            (409, "ABORTED"),
+            (422, "INVALID_ARGUMENT"),
+            (499, "CANCELLED"),
+            (501, "UNIMPLEMENTED"),
+            (504, "DEADLINE_EXCEEDED"),
+            (502, "UNAVAILABLE"),
+            (418, "UNKNOWN"),
+        ] {
+            let payload = core_finalize_payload(
+                "gemini_chat_sync_finalize",
+                "gemini:generate_content",
+                "openai:chat",
+                status,
+                json!({"error":{"type":"server_error","message":"specific failure"}}),
+            );
+            let response = maybe_build_local_core_error_response(
+                "trace-specific-error",
+                &test_decision(),
+                &payload,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"]["code"], status);
+            assert_eq!(body["error"]["status"], name);
+        }
+    }
+
+    #[test]
+    fn local_core_error_infers_specific_gemini_semantic_status() {
+        for (name, status) in [
+            ("DEADLINE_EXCEEDED", 504),
+            ("ABORTED", 409),
+            ("CANCELLED", 499),
+            ("UNIMPLEMENTED", 501),
+        ] {
+            let body = json!({"error":{"message":"specific failure","status":name}});
+            assert_eq!(
+                super::resolve_local_sync_error_status_code(200, &body),
+                status
+            );
+        }
     }
 
     #[tokio::test]

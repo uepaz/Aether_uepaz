@@ -10,6 +10,11 @@ use crate::formats::shared::response::{
 use crate::formats::shared::sse::{encode_json_sse, map_claude_stop_reason};
 use crate::formats::shared::stream_core::common::*;
 use crate::formats::shared::AiSurfaceFinalizeError;
+use crate::protocol::canonical::{claude_compatible_tool_use_id, claude_original_tool_use_id};
+
+#[cfg(test)]
+#[path = "citation_delta_tests.rs"]
+mod citation_delta_tests;
 
 #[derive(Default)]
 struct ClaudeProviderToolState {
@@ -27,6 +32,9 @@ pub struct ClaudeProviderState {
     finished: bool,
     usage: Option<CanonicalUsage>,
     tool_calls: BTreeMap<usize, ClaudeProviderToolState>,
+    citation_text_blocks: BTreeSet<usize>,
+    citation_bytes: usize,
+    citation_count: usize,
     /// True while we are inside a thinking content block. Used to emit
     /// `ReasoningSummaryDone` when the block closes, so that downstream
     /// emitters can insert paragraph separators between distinct thinking
@@ -35,6 +43,38 @@ pub struct ClaudeProviderState {
 }
 
 impl ClaudeProviderState {
+    fn citation_frame(
+        &mut self,
+        report_context: &Value,
+        index: usize,
+        citation: &Value,
+    ) -> Result<CanonicalStreamFrame, AiSurfaceFinalizeError> {
+        if !self.citation_text_blocks.contains(&index) {
+            return Err(AiSurfaceFinalizeError::new(
+                "Claude citation does not belong to an open text block",
+            ));
+        }
+        validate_claude_citation(citation)?;
+        self.citation_count += 1;
+        self.citation_bytes = self
+            .citation_bytes
+            .saturating_add(citation.to_string().len());
+        if self.citation_count > 4096 || self.citation_bytes > 8 * 1024 * 1024 {
+            return Err(AiSurfaceFinalizeError::new(
+                "Claude citations exceed the conversion buffer limit",
+            ));
+        }
+        let (id, model) = self.identity(report_context);
+        Ok(CanonicalStreamFrame {
+            id,
+            model,
+            event: CanonicalStreamEvent::ClaudeCitation {
+                block_index: index,
+                citation: citation.clone(),
+            },
+        })
+    }
+
     fn identity(&self, report_context: &Value) -> (String, String) {
         resolve_identity(
             self.message_id.as_deref(),
@@ -111,6 +151,21 @@ impl ClaudeProviderState {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                 {
+                    "citations_delta" => {
+                        let index = event_object
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .and_then(|index| usize::try_from(index).ok())
+                            .ok_or_else(|| {
+                                AiSurfaceFinalizeError::new(
+                                    "Claude citation delta has no valid block index",
+                                )
+                            })?;
+                        let citation = delta.get("citation").ok_or_else(|| {
+                            AiSurfaceFinalizeError::new("Claude citation delta has no citation")
+                        })?;
+                        out.push(self.citation_frame(report_context, index, citation)?);
+                    }
                     "text_delta" => {
                         let Some(piece) = delta.get("text").and_then(Value::as_str) else {
                             return Ok(out);
@@ -221,6 +276,9 @@ impl ClaudeProviderState {
                     .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if block_type != "text" {
+                    self.citation_text_blocks.remove(&index);
+                }
                 if block_type == "thinking" {
                     self.in_thinking_block = true;
                     let Some(piece) = block
@@ -243,19 +301,28 @@ impl ClaudeProviderState {
                     return Ok(out);
                 }
                 if block_type == "text" {
+                    self.citation_text_blocks.insert(index);
                     let Some(text) = block.get("text").and_then(Value::as_str) else {
                         return Ok(out);
                     };
-                    if text.is_empty() {
-                        return Ok(out);
-                    }
                     self.ensure_started(report_context, &mut out);
-                    let (id, model) = self.identity(report_context);
-                    out.push(CanonicalStreamFrame {
-                        id,
-                        model,
-                        event: CanonicalStreamEvent::TextDelta(text.to_string()),
-                    });
+                    if !text.is_empty() {
+                        let (id, model) = self.identity(report_context);
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::TextDelta(text.to_string()),
+                        });
+                    }
+                    if let Some(citations) = block.get("citations").filter(|value| !value.is_null())
+                    {
+                        let citations = citations.as_array().ok_or_else(|| {
+                            AiSurfaceFinalizeError::new("Claude text citations must be an array")
+                        })?;
+                        for citation in citations {
+                            out.push(self.citation_frame(report_context, index, citation)?);
+                        }
+                    }
                     return Ok(out);
                 }
                 if let Some(part) = canonical_content_part_from_claude_block(block) {
@@ -280,8 +347,8 @@ impl ClaudeProviderState {
                 tool_state.call_id = block
                     .get("id")
                     .and_then(Value::as_str)
-                    .unwrap_or(tool_state.call_id.as_str())
-                    .to_string();
+                    .map(claude_original_tool_use_id)
+                    .unwrap_or_else(|| tool_state.call_id.clone());
                 tool_state.name = block
                     .get("name")
                     .and_then(Value::as_str)
@@ -348,6 +415,13 @@ impl ClaudeProviderState {
                 self.finished = true;
             }
             "content_block_stop" => {
+                if let Some(index) = event_object
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok())
+                {
+                    self.citation_text_blocks.remove(&index);
+                }
                 // CPA strategy: when a thinking block closes, emit
                 // ReasoningSummaryDone so downstream emitters can insert
                 // paragraph separators between distinct thinking blocks.
@@ -402,6 +476,62 @@ impl ClaudeProviderState {
         self.merge_usage(usage);
         self.usage.take()
     }
+}
+
+/// Validate only the native citation object; never search model content or tool
+/// arguments for similarly named business fields. Opaque fields remain intact.
+pub(crate) fn validate_claude_citation(citation: &Value) -> Result<(), AiSurfaceFinalizeError> {
+    let invalid = || AiSurfaceFinalizeError::new("unsupported or malformed native Claude citation");
+    let object = citation.as_object().ok_or_else(invalid)?;
+    if object.get("cited_text").and_then(Value::as_str).is_none() {
+        return Err(invalid());
+    }
+    let nullable_string = |key: &str| {
+        object
+            .get(key)
+            .is_none_or(|value| value.is_null() || value.is_string())
+    };
+    let range = |start: &str, end: &str, minimum: u64| {
+        matches!((object.get(start).and_then(Value::as_u64),object.get(end).and_then(Value::as_u64)),
+            (Some(start),Some(end)) if start>=minimum && end>start)
+    };
+    let document = || {
+        object
+            .get("document_index")
+            .and_then(Value::as_u64)
+            .is_some()
+            && nullable_string("document_title")
+            && nullable_string("file_id")
+    };
+    let valid = match object.get("type").and_then(Value::as_str) {
+        Some("char_location") => document() && range("start_char_index", "end_char_index", 0),
+        Some("page_location") => document() && range("start_page_number", "end_page_number", 1),
+        Some("content_block_location") => {
+            document() && range("start_block_index", "end_block_index", 0)
+        }
+        Some("search_result_location") => {
+            object
+                .get("search_result_index")
+                .and_then(Value::as_u64)
+                .is_some()
+                && object.get("source").and_then(Value::as_str).is_some()
+                && nullable_string("title")
+                && range("start_block_index", "end_block_index", 0)
+        }
+        Some("web_search_result_location") => {
+            object
+                .get("encrypted_index")
+                .and_then(Value::as_str)
+                .is_some()
+                && object.get("url").and_then(Value::as_str).is_some()
+                && nullable_string("title")
+        }
+        _ => false,
+    };
+    if !valid || citation.to_string().len() > 8 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 enum ClaudeOpenBlock {
@@ -561,6 +691,7 @@ impl ClaudeClientEmitter {
                 "content_block": {
                     "type": "thinking",
                     "thinking": "",
+                    "signature": "",
                 }
             }),
         )?);
@@ -610,6 +741,7 @@ impl ClaudeClientEmitter {
         call_id: String,
         name: String,
     ) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        let call_id = claude_compatible_tool_use_id(&call_id);
         let mut out = self.ensure_started()?;
         if self.closed_tools.contains(&index) {
             return Err(AiSurfaceFinalizeError::new(
@@ -660,23 +792,34 @@ impl ClaudeClientEmitter {
         name: Option<String>,
         content: String,
     ) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
-        let mut out = self.ensure_started()?;
-        out.extend(self.close_open_block()?);
-        let block_index = self.next_block_index;
-        self.next_block_index += 1;
         let mut content_block = Map::new();
         content_block.insert("type".to_string(), Value::String("tool_result".to_string()));
-        content_block.insert("tool_use_id".to_string(), Value::String(tool_use_id));
+        content_block.insert(
+            "tool_use_id".to_string(),
+            Value::String(claude_compatible_tool_use_id(&tool_use_id)),
+        );
         if let Some(name) = name.filter(|value| !value.trim().is_empty()) {
             content_block.insert("name".to_string(), Value::String(name));
         }
         content_block.insert("content".to_string(), Value::String(content));
+        self.emit_tool_result_value(index, Value::Object(content_block))
+    }
+
+    fn emit_tool_result_value(
+        &mut self,
+        index: usize,
+        content_block: Value,
+    ) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        let mut out = self.ensure_started()?;
+        out.extend(self.close_open_block()?);
+        let block_index = self.next_block_index;
+        self.next_block_index += 1;
         out.extend(encode_json_sse(
             Some("content_block_start"),
             &json!({
                 "type": "content_block_start",
                 "index": block_index,
-                "content_block": Value::Object(content_block),
+                "content_block": content_block,
             }),
         )?);
         out.extend(encode_json_sse(
@@ -694,6 +837,7 @@ impl ClaudeClientEmitter {
         self.update_identity(&frame);
         match frame.event {
             CanonicalStreamEvent::Start => self.ensure_started(),
+            CanonicalStreamEvent::RefusalDelta(_) => Err(AiSurfaceFinalizeError::new("Claude cannot natively encode a refusal content field; runtime projection is required")),
             CanonicalStreamEvent::TextDelta(text) => {
                 let mut out = self.ensure_started()?;
                 out.extend(self.ensure_text_block()?);
@@ -734,6 +878,7 @@ impl ClaudeClientEmitter {
                 )?);
                 Ok(out)
             }
+            CanonicalStreamEvent::TextSignature(_) => Ok(Vec::new()),
             CanonicalStreamEvent::ReasoningSignature(signature) => {
                 let mut out = self.ensure_started()?;
                 out.extend(self.ensure_thinking_block()?);
@@ -755,17 +900,18 @@ impl ClaudeClientEmitter {
                 Ok(out)
             }
             CanonicalStreamEvent::ContentPart(part) => self.emit_content_part(part),
+            CanonicalStreamEvent::AudioOutput { .. } => Err(AiSurfaceFinalizeError::new("Claude Messages cannot represent output audio")),
             CanonicalStreamEvent::ImageGenerationCall { item, .. } => {
                 let Some(part) = content_part_from_openai_image_generation_item(&item) else {
                     return Ok(Vec::new());
                 };
                 self.emit_content_part(part)
             }
-            CanonicalStreamEvent::OpenAiResponsesOutputItem { .. } => Err(
-                AiSurfaceFinalizeError::new(
+            CanonicalStreamEvent::OpenAiResponsesOutputItem { .. } => {
+                Err(AiSurfaceFinalizeError::new(
                     "OpenAI Responses output items cannot be converted losslessly to Claude Messages",
-                ),
-            ),
+                ))
+            }
             CanonicalStreamEvent::ToolCallStart {
                 index,
                 call_id,
@@ -783,7 +929,11 @@ impl ClaudeClientEmitter {
                     if self.closed_tools.contains(&index) && arguments.trim().is_empty() {
                         return Ok(out);
                     }
-                    out.extend(self.start_tool(index, format!("tool_{index}"), "unknown".to_string())?);
+                    out.extend(self.start_tool(
+                        index,
+                        format!("tool_{index}"),
+                        "unknown".to_string(),
+                    )?);
                 }
                 if let Some(tool) = self.pending_tools.get_mut(&index) {
                     tool.buffered_arguments.push_str(&arguments);
@@ -801,6 +951,25 @@ impl ClaudeClientEmitter {
                 name,
                 content,
             } => self.emit_tool_result_block(index, tool_use_id, name, content),
+            CanonicalStreamEvent::ToolResultSnapshot { index, block } => {
+                let content = crate::protocol::canonical::canonical_block_to_claude(
+                    &block,
+                    &crate::protocol::canonical::CanonicalRole::Assistant,
+                )
+                .flatten()
+                .ok_or_else(|| {
+                    AiSurfaceFinalizeError::new("Claude cannot represent this tool result media")
+                })?;
+                self.emit_tool_result_value(index, content)
+            }
+            CanonicalStreamEvent::ClaudeCitation { block_index, citation } => {
+                validate_claude_citation(&citation)?;
+                if !matches!(self.open_block, Some(ClaudeOpenBlock::Text { block_index: open }) if open == block_index) {
+                    return Err(AiSurfaceFinalizeError::new("native Claude citation cannot be attached to a different text block"));
+                }
+                encode_json_sse(Some("content_block_delta"),&json!({"type":"content_block_delta","index":block_index,
+                    "delta":{"type":"citations_delta","citation":citation}}))
+            }
             CanonicalStreamEvent::Citations(citations) => {
                 let citations = canonical_citations_to_claude_citations(&citations);
                 if citations.is_empty() {
@@ -837,11 +1006,19 @@ impl ClaudeClientEmitter {
                     return Ok(Vec::new());
                 }
                 if !self.pending_tools.is_empty()
-                    && matches!(finish_reason.as_deref(), Some("tool_calls" | "function_call"))
+                    && matches!(
+                        finish_reason.as_deref(),
+                        Some("tool_calls" | "function_call")
+                    )
                 {
-                    for tool in std::iter::once(&self.active_tool).chain(self.pending_tools.values()) {
+                    for tool in
+                        std::iter::once(&self.active_tool).chain(self.pending_tools.values())
+                    {
                         if !tool.buffered_arguments.is_empty()
-                            && serde_json::from_str::<serde::de::IgnoredAny>(&tool.buffered_arguments).is_err()
+                            && serde_json::from_str::<serde::de::IgnoredAny>(
+                                &tool.buffered_arguments,
+                            )
+                            .is_err()
                         {
                             return Err(AiSurfaceFinalizeError::new(
                                 "upstream completed an interleaved tool call with invalid JSON arguments",
@@ -1133,6 +1310,85 @@ mod tests {
 
     fn data_line(value: Value) -> Vec<u8> {
         format!("data: {}\n", value).into_bytes()
+    }
+
+    #[test]
+    fn claude_stream_thinking_starts_with_an_explicit_empty_signature() {
+        let mut emitter = ClaudeClientEmitter::default();
+        let output = emitter
+            .emit(CanonicalStreamFrame {
+                id: "thinking-message".into(),
+                model: "relay".into(),
+                event: CanonicalStreamEvent::ReasoningDelta("existing reasoning".into()),
+            })
+            .unwrap();
+        let records = parse_claude_events(&output);
+        let start = records
+            .iter()
+            .find(|event| event["content_block"]["type"] == "thinking")
+            .unwrap();
+        assert_eq!(start["content_block"].get("signature"), Some(&json!("")));
+        assert!(records
+            .iter()
+            .any(|event| event["delta"]["thinking"] == "existing reasoning"));
+    }
+
+    #[test]
+    fn claude_stream_tool_ids_are_reversible_and_match_their_results() {
+        let original = "provider/call:one with space";
+        let mut emitter = ClaudeClientEmitter::default();
+        let mut output = Vec::new();
+        for event in [
+            CanonicalStreamEvent::ToolCallStart {
+                index: 0,
+                call_id: original.to_string(),
+                name: "lookup".to_string(),
+            },
+            CanonicalStreamEvent::ToolCallArgumentsDelta {
+                index: 0,
+                arguments: "{}".to_string(),
+            },
+            CanonicalStreamEvent::ToolResultDelta {
+                index: 1,
+                tool_use_id: original.to_string(),
+                name: Some("lookup".to_string()),
+                content: "done".to_string(),
+            },
+            CanonicalStreamEvent::Finish {
+                finish_reason: Some("tool_calls".to_string()),
+                usage: None,
+            },
+        ] {
+            output.extend(
+                emitter
+                    .emit(CanonicalStreamFrame {
+                        id: "m".to_string(),
+                        model: "claude".to_string(),
+                        event,
+                    })
+                    .unwrap(),
+            );
+        }
+        let records = parse_claude_events(&output);
+        let call = records
+            .iter()
+            .find(|event| event["content_block"]["type"] == "tool_use")
+            .unwrap();
+        let result = records
+            .iter()
+            .find(|event| event["content_block"]["type"] == "tool_result")
+            .unwrap();
+        let encoded = call["content_block"]["id"].as_str().unwrap();
+        assert!(encoded
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'));
+        assert_eq!(result["content_block"]["tool_use_id"], encoded);
+        let mut provider = ClaudeProviderState::default();
+        let frames = provider
+            .push_line(&json!({}), data_line(call.clone()))
+            .unwrap();
+        assert!(frames.iter().any(|frame| matches!(&frame.event,
+            CanonicalStreamEvent::ToolCallStart { call_id, .. } if call_id == original)));
     }
 
     #[test]

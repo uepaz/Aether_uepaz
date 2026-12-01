@@ -84,7 +84,7 @@ fn standard_sync_bridge_converts_openai_chat_sync_json_to_openai_chat_sse() {
     let summary = outcome
         .terminal_summary
         .expect("terminal summary should exist");
-    assert_eq!(summary.response_id.as_deref(), Some("resp_sync_123"));
+    assert_eq!(summary.response_id.as_deref(), Some("chatcmpl_sync_123"));
     assert_eq!(summary.model.as_deref(), Some("gpt-5.4"));
     assert_eq!(summary.finish_reason.as_deref(), Some("stop"));
     assert_eq!(
@@ -653,12 +653,26 @@ fn gemini_to_openai_chat_stream_rewriter_buffers_and_converts_text() {
     assert!(first_text.contains("\"role\":\"assistant\""));
     assert!(first_text.contains("\"content\":\"Hello \""));
     assert!(!first_text.contains("data: [DONE]"));
-    let second = rewriter
+    let mut second = rewriter
         .push_chunk(
             b"data: {\"responseId\":\"resp_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro\"}\n\n",
         )
         .expect("rewrite should succeed");
+    // Payload remains incremental; only the terminal waits for final usage.
+    assert!(std::str::from_utf8(&second).unwrap().contains("Gemini"));
+    assert!(!std::str::from_utf8(&second)
+        .unwrap()
+        .contains("data: [DONE]"));
+    let tail = rewriter
+        .push_chunk(b"data: {\"usageMetadata\":{\"promptTokenCount\":13,\"candidatesTokenCount\":17,\"totalTokenCount\":30}}\n\n")
+        .expect("late usage should be accepted");
+    assert!(!std::str::from_utf8(&tail).unwrap().contains("data: [DONE]"));
+    second.extend(tail);
+    second.extend(rewriter.finish().expect("EOF should flush terminal usage"));
     let output_text = utf8(second);
+    assert_eq!(output_text.matches("data: [DONE]").count(), 1);
+    assert!(output_text.contains("\"completion_tokens\":17"));
+    assert!(output_text.contains("\"total_tokens\":30"));
     assert!(output_text.contains("\"object\":\"chat.completion.chunk\""));
     assert!(output_text.contains("\"content\":\"Gemini\""));
     assert!(output_text.contains("\"finish_reason\":\"stop\""));
@@ -676,12 +690,28 @@ fn gemini_to_openai_chat_stream_rewriter_buffers_and_converts_function_call() {
     });
     let mut rewriter =
         maybe_build_local_stream_rewriter(Some(&report_context)).expect("rewriter should exist");
-    let output = rewriter
+    let mut output = rewriter
         .push_chunk(
             b"data: {\"responseId\":\"resp_tool_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Need a tool.\"},{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"SF\"}}}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro\"}\n\n",
         )
         .expect("rewrite should succeed");
+    // Payload remains incremental; only the terminal waits for final usage.
+    assert!(std::str::from_utf8(&output)
+        .unwrap()
+        .contains("get_weather"));
+    assert!(!std::str::from_utf8(&output)
+        .unwrap()
+        .contains("data: [DONE]"));
+    let tail = rewriter
+        .push_chunk(b"data: {\"usageMetadata\":{\"promptTokenCount\":13,\"candidatesTokenCount\":17,\"totalTokenCount\":30}}\n\n")
+        .expect("late usage should be accepted");
+    assert!(!std::str::from_utf8(&tail).unwrap().contains("data: [DONE]"));
+    output.extend(tail);
+    output.extend(rewriter.finish().expect("EOF should flush terminal usage"));
     let output_text = utf8(output);
+    assert_eq!(output_text.matches("data: [DONE]").count(), 1);
+    assert!(output_text.contains("\"completion_tokens\":17"));
+    assert!(output_text.contains("\"total_tokens\":30"));
     assert!(output_text.contains("\"object\":\"chat.completion.chunk\""));
     assert!(output_text.contains("\"role\":\"assistant\""));
     assert!(output_text.contains("\"content\":\"Need a tool.\""));
@@ -835,12 +865,28 @@ fn antigravity_gemini_to_openai_chat_stream_rewriter_unwraps_and_converts_functi
     });
     let mut rewriter =
         maybe_build_local_stream_rewriter(Some(&report_context)).expect("rewriter should exist");
-    let output = rewriter
+    let mut output = rewriter
         .push_chunk(
             b"data: {\"response\":{\"responseId\":\"resp_antigravity_chat_tool_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Need a tool.\"},{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"SF\"}}}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"claude-sonnet-4-5\"},\"responseId\":\"resp_antigravity_chat_tool_123\"}\n\n",
         )
         .expect("rewrite should succeed");
+    // Payload remains incremental; only the terminal waits for final usage.
+    assert!(std::str::from_utf8(&output)
+        .unwrap()
+        .contains("get_weather"));
+    assert!(!std::str::from_utf8(&output)
+        .unwrap()
+        .contains("data: [DONE]"));
+    let tail = rewriter
+        .push_chunk(b"data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":13,\"candidatesTokenCount\":17,\"totalTokenCount\":30}}}\n\n")
+        .expect("late usage should be accepted");
+    assert!(!std::str::from_utf8(&tail).unwrap().contains("data: [DONE]"));
+    output.extend(tail);
+    output.extend(rewriter.finish().expect("EOF should flush terminal usage"));
     let output_text = utf8(output);
+    assert_eq!(output_text.matches("data: [DONE]").count(), 1);
+    assert!(output_text.contains("\"completion_tokens\":17"));
+    assert!(output_text.contains("\"total_tokens\":30"));
     assert!(output_text.contains("\"object\":\"chat.completion.chunk\""));
     assert!(output_text.contains("\"content\":\"Need a tool.\""));
     assert!(output_text.contains("\"tool_calls\""));
@@ -861,12 +907,30 @@ fn antigravity_gemini_to_openai_responses_stream_rewriter_unwraps_and_converts_f
     });
     let mut rewriter =
         maybe_build_local_stream_rewriter(Some(&report_context)).expect("rewriter should exist");
-    let output = rewriter
+    let mut output = rewriter
         .push_chunk(
             b"data: {\"response\":{\"responseId\":\"resp_antigravity_cli_tool_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Need a tool.\"},{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"city\":\"SF\"}}}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"claude-sonnet-4-5\",\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}},\"responseId\":\"resp_antigravity_cli_tool_123\"}\n\n",
         )
         .expect("rewrite should succeed");
+    // Payload remains incremental; only the terminal waits for final usage.
+    assert!(std::str::from_utf8(&output)
+        .unwrap()
+        .contains("get_weather"));
+    assert!(!std::str::from_utf8(&output)
+        .unwrap()
+        .contains("event: response.completed"));
+    let tail = rewriter
+        .push_chunk(b"data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":13,\"candidatesTokenCount\":17,\"totalTokenCount\":30}}}\n\n")
+        .expect("late usage should be accepted");
+    assert!(!std::str::from_utf8(&tail)
+        .unwrap()
+        .contains("event: response.completed"));
+    output.extend(tail);
+    output.extend(rewriter.finish().expect("EOF should flush terminal usage"));
     let output_text = utf8(output);
+    assert_eq!(output_text.matches("event: response.completed").count(), 1);
+    assert!(output_text.contains("\"output_tokens\":17"));
+    assert!(output_text.contains("\"total_tokens\":30"));
     assert!(output_text.contains("event: response.created"));
     assert!(output_text.contains("event: response.output_text.delta"));
     assert!(output_text.contains("event: response.output_item.added"));
@@ -896,19 +960,35 @@ fn gemini_to_openai_responses_stream_rewriter_buffers_and_converts_to_completed_
     assert!(first_text.contains("event: response.created"));
     assert!(first_text.contains("event: response.output_text.delta"));
     assert!(first_text.contains("\"delta\":\"Hello \""));
-    let second = rewriter
+    let mut second = rewriter
         .push_chunk(
             b"data: {\"responseId\":\"resp_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini CLI\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}\n\n",
         )
         .expect("rewrite should succeed");
+    // Payload remains incremental; only the terminal waits for final usage.
+    assert!(std::str::from_utf8(&second).unwrap().contains("Gemini CLI"));
+    assert!(!std::str::from_utf8(&second)
+        .unwrap()
+        .contains("event: response.completed"));
+    let tail = rewriter
+        .push_chunk(b"data: {\"usageMetadata\":{\"promptTokenCount\":13,\"candidatesTokenCount\":17,\"totalTokenCount\":30}}\n\n")
+        .expect("late usage should be accepted");
+    assert!(!std::str::from_utf8(&tail)
+        .unwrap()
+        .contains("event: response.completed"));
+    second.extend(tail);
+    second.extend(rewriter.finish().expect("EOF should flush terminal usage"));
     let output_text = utf8(second);
+    assert_eq!(output_text.matches("event: response.completed").count(), 1);
+    assert!(output_text.contains("\"output_tokens\":17"));
+    assert!(output_text.contains("\"total_tokens\":30"));
     assert!(output_text.contains("event: response.output_text.delta"));
     assert!(output_text.contains("event: response.completed"));
     assert!(output_text.contains("\"type\":\"response.completed\""));
     assert!(output_text.contains("\"object\":\"response\""));
     assert!(output_text.contains("\"delta\":\"Gemini CLI\""));
     assert!(output_text.contains("\"text\":\"Hello Gemini CLI\""));
-    assert!(output_text.contains("\"total_tokens\":5"));
+    assert!(output_text.contains("\"total_tokens\":30"));
     assert!(rewriter.finish().expect("finish should succeed").is_empty());
 }
 
@@ -1006,12 +1086,30 @@ fn gemini_to_openai_responses_stream_rewriter_converts_function_call_to_complete
     });
     let mut rewriter =
         maybe_build_local_stream_rewriter(Some(&report_context)).expect("rewriter should exist");
-    let output = rewriter
+    let mut output = rewriter
         .push_chunk(
             b"data: {\"responseId\":\"resp_tool_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Need a tool.\"},{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"location\":\"Tokyo\"}}}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}\n\n",
         )
         .expect("rewrite should succeed");
+    // Payload remains incremental; only the terminal waits for final usage.
+    assert!(std::str::from_utf8(&output)
+        .unwrap()
+        .contains("get_weather"));
+    assert!(!std::str::from_utf8(&output)
+        .unwrap()
+        .contains("event: response.completed"));
+    let tail = rewriter
+        .push_chunk(b"data: {\"usageMetadata\":{\"promptTokenCount\":13,\"candidatesTokenCount\":17,\"totalTokenCount\":30}}\n\n")
+        .expect("late usage should be accepted");
+    assert!(!std::str::from_utf8(&tail)
+        .unwrap()
+        .contains("event: response.completed"));
+    output.extend(tail);
+    output.extend(rewriter.finish().expect("EOF should flush terminal usage"));
     let output_text = utf8(output);
+    assert_eq!(output_text.matches("event: response.completed").count(), 1);
+    assert!(output_text.contains("\"output_tokens\":17"));
+    assert!(output_text.contains("\"total_tokens\":30"));
     assert!(output_text.contains("event: response.created"));
     assert!(output_text.contains("event: response.output_item.added"));
     assert!(output_text.contains("event: response.function_call_arguments.delta"));
@@ -1033,12 +1131,30 @@ fn gemini_to_openai_responses_compact_stream_rewriter_converts_function_call_to_
     });
     let mut rewriter =
         maybe_build_local_stream_rewriter(Some(&report_context)).expect("rewriter should exist");
-    let output = rewriter
+    let mut output = rewriter
         .push_chunk(
             b"data: {\"responseId\":\"resp_tool_compact_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Need a tool.\"},{\"functionCall\":{\"name\":\"get_weather\",\"args\":{\"location\":\"Tokyo\"}}}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}\n\n",
         )
         .expect("rewrite should succeed");
+    // Payload remains incremental; only the terminal waits for final usage.
+    assert!(std::str::from_utf8(&output)
+        .unwrap()
+        .contains("get_weather"));
+    assert!(!std::str::from_utf8(&output)
+        .unwrap()
+        .contains("event: response.completed"));
+    let tail = rewriter
+        .push_chunk(b"data: {\"usageMetadata\":{\"promptTokenCount\":13,\"candidatesTokenCount\":17,\"totalTokenCount\":30}}\n\n")
+        .expect("late usage should be accepted");
+    assert!(!std::str::from_utf8(&tail)
+        .unwrap()
+        .contains("event: response.completed"));
+    output.extend(tail);
+    output.extend(rewriter.finish().expect("EOF should flush terminal usage"));
     let output_text = utf8(output);
+    assert_eq!(output_text.matches("event: response.completed").count(), 1);
+    assert!(output_text.contains("\"output_tokens\":17"));
+    assert!(output_text.contains("\"total_tokens\":30"));
     assert!(output_text.contains("event: response.created"));
     assert!(output_text.contains("event: response.output_item.added"));
     assert!(output_text.contains("event: response.function_call_arguments.delta"));

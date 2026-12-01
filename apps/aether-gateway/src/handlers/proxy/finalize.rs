@@ -8,10 +8,11 @@ use crate::constants::{
 use crate::control::GatewayControlDecision;
 use crate::control::GatewayPublicRequestContext;
 use crate::middleware::{sanitize_access_log_path, should_downgrade_access_log, RequestLogEmitted};
-use crate::AppState;
+use crate::{AppState, GatewayError};
 use aether_runtime::{maybe_hold_axum_response_permit, AdmissionPermit};
 use axum::body::{Body, Bytes};
 use axum::http::{self, header::HeaderName, header::HeaderValue, Response};
+use axum::response::IntoResponse;
 use std::time::Instant;
 use tracing::{info, trace, warn};
 
@@ -292,6 +293,30 @@ fn attach_control_decision_headers(
     }
 }
 
+/// Local execution may fail while aggregating a held stream into JSON. Its
+/// terminal accounting has already run; preserve the normal error response and
+/// pass through the same request-ID/trace/permit finalizer as successful sends.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_gateway_error_with_context(
+    state: &AppState,
+    error: GatewayError,
+    remote_addr: &std::net::SocketAddr,
+    request_context: &GatewayPublicRequestContext,
+    execution_path: &'static str,
+    started_at: &Instant,
+    request_permit: Option<AdmissionPermit>,
+) -> Response<Body> {
+    finalize_gateway_response_with_context(
+        state,
+        error.into_response(),
+        remote_addr,
+        request_context,
+        execution_path,
+        started_at,
+        request_permit,
+    )
+}
+
 pub(super) fn finalize_gateway_response_with_context(
     state: &AppState,
     mut response: Response<Body>,
@@ -348,6 +373,79 @@ mod tests {
     use std::time::Instant;
     use tracing_subscriber::filter::LevelFilter;
     use tracing_subscriber::prelude::*;
+
+    #[tokio::test]
+    async fn local_execution_errors_keep_server_request_identity_and_original_error_contract() {
+        use crate::constants::{CONTROL_REQUEST_ID_HEADER, TRACE_ID_HEADER};
+        use crate::GatewayError;
+        use axum::response::IntoResponse;
+
+        let state = AppState::new().expect("test gateway state");
+        let remote = "127.0.0.1:8080".parse().unwrap();
+        for (path, family, format) in [
+            ("/v1/messages", "claude", "claude:messages"),
+            ("/v1/responses", "openai", "openai:responses"),
+        ] {
+            let context = GatewayPublicRequestContext {
+                request_id: "019b9c04-6d00-7000-8000-000000000123".into(),
+                trace_id: "client-correlation-is-not-request-id".into(),
+                request_method: Method::POST,
+                request_path: path.into(),
+                request_query_string: None,
+                request_content_type: Some("application/json".into()),
+                host_header: None,
+                client_ip: None,
+                control_decision: Some(GatewayControlDecision::synthetic(
+                    path,
+                    Some("ai_public".into()),
+                    Some(family.into()),
+                    Some("generate".into()),
+                    Some(format.into()),
+                )),
+            };
+            for execution_path in ["execution_runtime_sync", "execution_runtime_stream"] {
+                for error in [
+                    GatewayError::Internal("private truncated upstream frame".into()),
+                    GatewayError::Client {
+                        status: StatusCode::UNPROCESSABLE_ENTITY,
+                        message: "invalid request".into(),
+                    },
+                ] {
+                    let original = error.clone().into_response();
+                    let expected_status = original.status();
+                    let expected_body = axum::body::to_bytes(original.into_body(), 65536)
+                        .await
+                        .unwrap();
+                    let response = super::finalize_gateway_error_with_context(
+                        &state,
+                        error,
+                        &remote,
+                        &context,
+                        execution_path,
+                        &Instant::now(),
+                        None,
+                    );
+                    assert_eq!(response.status(), expected_status);
+                    assert_eq!(
+                        response.headers()[CONTROL_REQUEST_ID_HEADER]
+                            .to_str()
+                            .unwrap(),
+                        context.request_id.as_str()
+                    );
+                    assert_eq!(
+                        response.headers()[TRACE_ID_HEADER].to_str().unwrap(),
+                        context.trace_id.as_str()
+                    );
+                    assert_eq!(
+                        axum::body::to_bytes(response.into_body(), 65536)
+                            .await
+                            .unwrap(),
+                        expected_body
+                    );
+                }
+            }
+        }
+    }
 
     #[derive(Clone, Default)]
     struct SharedBuffer(Arc<Mutex<Vec<u8>>>);

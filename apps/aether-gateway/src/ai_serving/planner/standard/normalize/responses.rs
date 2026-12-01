@@ -3,7 +3,6 @@ use serde_json::Value;
 use crate::ai_serving::transport::apply_standard_provider_request_body_rules_with_request_headers;
 use crate::ai_serving::{
     apply_openai_responses_compact_special_body_edits,
-    build_cross_format_openai_responses_request_body_with_provider_context as surface_build_cross_format_openai_responses_request_body,
     build_local_openai_responses_request_body_with_model_directives as surface_build_local_openai_responses_request_body,
     GatewayProviderTransportSnapshot,
 };
@@ -216,17 +215,19 @@ pub(crate) fn build_cross_format_openai_responses_request_body_with_codex_model_
     enable_model_directives: bool,
     strict_format_conversion: bool,
 ) -> Option<Value> {
-    let provider_request_body = surface_build_cross_format_openai_responses_request_body(
-        body_json,
-        mapped_model,
-        client_api_format,
-        provider_type,
-        provider_api_format,
-        upstream_is_stream,
-        enable_model_directives,
-        history_scope,
-        strict_format_conversion,
-    )?;
+    let provider_request_body =
+        aether_ai_formats::api::build_cross_format_request_body_with_provider_context(
+            body_json,
+            mapped_model,
+            client_api_format,
+            provider_type,
+            provider_api_format,
+            upstream_is_stream,
+            enable_model_directives,
+            history_scope,
+            strict_format_conversion,
+            body_rules,
+        )?;
     let mut provider_request_body =
         apply_standard_provider_request_body_rules_with_request_headers(
             provider_request_body,
@@ -300,6 +301,73 @@ pub(crate) fn build_cross_format_openai_responses_upstream_url(
 mod antigravity_schema_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn direct_responses_planner_keeps_instruction_order_and_applies_body_rules_once() {
+        let input = json!({"model":"client","input":[{"role":"user","content":"first question"},{"role":"developer","content":"later instruction"}]});
+        let rules = json!([{"action":"append","path":"messages","value":{"role":"user","content":"rule marker"}}]);
+        let output =
+            build_cross_format_openai_responses_request_body_with_codex_model_capabilities(
+                &input,
+                "claude-sonnet-4",
+                "openai:responses",
+                "claude:messages",
+                false,
+                false,
+                "custom",
+                Some(&rules),
+                &http::HeaderMap::new(),
+                Some("direct-planner-scope"),
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(output.get("system").is_none());
+        let first_content = output["messages"][0]["content"]
+            .as_array()
+            .expect("a Claude cache breakpoint requires structured content");
+        assert_eq!(first_content.len(), 1);
+        assert_eq!(first_content[0]["type"], "text");
+        let text = first_content[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("first question"));
+        assert!(text.contains("later instruction"));
+        assert_eq!(
+            first_content[0]["cache_control"],
+            json!({"type":"ephemeral","ttl":"1h"})
+        );
+        assert_eq!(output["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(output["messages"][1]["content"], "rule marker");
+    }
+
+    #[test]
+    fn direct_responses_planner_respects_admin_schema_rule_before_strict_preparation() {
+        let input = json!({"model":"client","input":"hi","tools":[{"type":"function","name":"echo",
+            "parameters":{"type":"object","properties":{"payload":{"type":"object","additionalProperties":true}}}}]});
+        let rules = json!([{"action":"set","path":"tools[0].functionDeclarations[0].parameters.properties.payload",
+            "value":{"type":"string","description":"administrator"}}]);
+        let output =
+            build_cross_format_openai_responses_request_body_with_codex_model_capabilities(
+                &input,
+                "gemini-2.5-pro",
+                "openai:responses",
+                "gemini:generate_content",
+                false,
+                false,
+                "antigravity",
+                Some(&rules),
+                &http::HeaderMap::new(),
+                Some("direct-planner-scope"),
+                None,
+                false,
+                true,
+            )
+            .expect("strict preparation must let administrator-owned schema rules run");
+        assert_eq!(
+            output["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["payload"],
+            json!({"type":"string","description":"administrator"})
+        );
+    }
 
     #[test]
     fn antigravity_responses_route_preserves_tool_schema_without_changing_public_gemini() {

@@ -933,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_to_claude_defaults_max_tokens_and_omits_false_is_error() {
+    fn responses_to_claude_defaults_max_tokens_and_keeps_orphan_result_text() {
         let body = json!({
             "model": "gpt-5",
             "input": [
@@ -963,7 +963,9 @@ mod tests {
         assert_eq!(converted["max_tokens"], 8192);
         let messages_json = converted["messages"].to_string();
         assert!(!messages_json.contains("\"is_error\":false"));
-        assert!(messages_json.contains("\"is_error\":true"));
+        assert!(!messages_json.contains("\"type\":\"tool_result\""));
+        assert!(messages_json.contains("Tool failed: bad"));
+        assert!(messages_json.contains("ok"));
     }
 
     #[test]

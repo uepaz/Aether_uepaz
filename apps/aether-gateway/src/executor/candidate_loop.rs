@@ -299,6 +299,14 @@ where
         Ok(crate::orchestration::next_same_key_retry_attempt(attempt))
     }
 
+    async fn finalize_stopped_repair(
+        &self,
+        response: Self::Response,
+    ) -> Result<Self::Response, Self::Error> {
+        crate::executor::record_failed_usage_for_deferred_response(self.state, &response).await;
+        Ok(response)
+    }
+
     async fn record_attempt_failed(&self, attempt: &T) -> Result<(), Self::Error> {
         record_provider_transfer_attempt_failed(
             self.state,
@@ -433,11 +441,19 @@ where
             AiAttemptExecutionOutcome::Retry {
                 fallback_response: Some(response),
                 ..
+            }
+            | AiAttemptExecutionOutcome::Repair {
+                fallback_response: Some(response),
+                ..
             } => {
                 attach_redaction_execution_candidate(response, plan.candidate_id.as_deref());
                 attach_deferred_usage_context(response, plan, deferred_report_context.as_ref());
             }
             AiAttemptExecutionOutcome::Retry {
+                fallback_response: None,
+                ..
+            }
+            | AiAttemptExecutionOutcome::Repair {
                 fallback_response: None,
                 ..
             } => {}
@@ -1110,6 +1126,7 @@ where
     // A same-key retry derived after a candidate-scoped failure runs before
     // the source is asked for the next candidate.
     let mut pending_same_key_retry: Option<Attempt> = None;
+    let mut compatibility_budget = aether_ai_serving::AiCompatibilityRetryBudget::default();
 
     loop {
         let attempt = match pending_same_key_retry.take() {
@@ -1154,6 +1171,40 @@ where
             execute_started_at.elapsed().as_millis() as u64,
         );
         match execution {
+            AiAttemptExecutionOutcome::Repair {
+                prepared,
+                fallback_response: attempt_fallback_response,
+            } => {
+                if attempt_fallback_response.is_some() {
+                    fallback_response = attempt_fallback_response;
+                }
+                let continue_failover = prepared.continue_failover;
+                let fallback_retry_scope = prepared.fallback_retry_scope;
+                if compatibility_budget.admit(&prepared) {
+                    pending_same_key_retry =
+                        port.next_compatibility_retry(&attempt, prepared).await?;
+                }
+                if pending_same_key_retry.is_none() {
+                    if !continue_failover {
+                        port.record_attempt_failed(&attempt).await?;
+                        let remaining = source.drain_execution_attempts().await?;
+                        port.mark_unused_attempts(remaining).await?;
+                        return match fallback_response {
+                            Some(response) => Ok(LocalExecutionRequestOutcome::responded(
+                                port.finalize_stopped_repair(response).await?,
+                            )),
+                            None => Ok(LocalExecutionRequestOutcome::Exhausted(
+                                port.build_exhaustion(
+                                    attempt.execution_plan().clone(),
+                                    attempt.report_context(),
+                                )
+                                .await?,
+                            )),
+                        };
+                    }
+                    apply_attempt_retry_scope(source, &attempt, fallback_retry_scope).await?;
+                }
+            }
             AiAttemptExecutionOutcome::Responded(response) => {
                 let remaining = source.drain_execution_attempts().await?;
                 let unused_started_at = std::time::Instant::now();
@@ -1289,6 +1340,14 @@ where
 
     async fn next_same_key_retry(&self, attempt: &T) -> Result<Option<T>, Self::Error> {
         Ok(crate::orchestration::next_same_key_retry_attempt(attempt))
+    }
+
+    async fn finalize_stopped_repair(
+        &self,
+        response: Self::Response,
+    ) -> Result<Self::Response, Self::Error> {
+        crate::executor::record_failed_usage_for_deferred_response(self.state, &response).await;
+        Ok(response)
     }
 
     async fn record_attempt_failed(&self, attempt: &T) -> Result<(), Self::Error> {
@@ -1468,11 +1527,19 @@ where
             AiAttemptExecutionOutcome::Retry {
                 fallback_response: Some(response),
                 ..
+            }
+            | AiAttemptExecutionOutcome::Repair {
+                fallback_response: Some(response),
+                ..
             } => {
                 attach_redaction_execution_candidate(response, plan.candidate_id.as_deref());
                 attach_deferred_usage_context(response, plan, watchdog_report_context);
             }
             AiAttemptExecutionOutcome::Retry {
+                fallback_response: None,
+                ..
+            }
+            | AiAttemptExecutionOutcome::Repair {
                 fallback_response: None,
                 ..
             } => {}
@@ -2048,6 +2115,18 @@ where
                 },
             ))
         }
+        Ok(StreamCandidateWatchdogOutcome::Executed(AiAttemptExecutionOutcome::Repair {
+            prepared,
+            fallback_response,
+        })) => {
+            drop(permit_hold);
+            Ok(StreamCandidateWatchdogOutcome::Executed(
+                AiAttemptExecutionOutcome::Repair {
+                    prepared,
+                    fallback_response,
+                },
+            ))
+        }
         Ok(StreamCandidateWatchdogOutcome::TransportTimeout) => {
             drop(permit_hold);
             Ok(StreamCandidateWatchdogOutcome::TransportTimeout)
@@ -2417,6 +2496,17 @@ mod tests {
     }
 
     impl AiExecutionAttempt for TransferTestAttempt {
+        fn with_compatibility_retry(
+            &self,
+            repair: aether_ai_serving::AiPreparedRequestRepair,
+        ) -> Option<Self> {
+            Some(Self {
+                label: self.label,
+                plan: *repair.plan,
+                report_context: repair.report_context.unwrap_or_else(|| json!({})),
+            })
+        }
+
         fn execution_plan(&self) -> &ExecutionPlan {
             &self.plan
         }
@@ -2550,6 +2640,161 @@ mod tests {
     struct TransferTestAttemptSource {
         attempts: std::collections::VecDeque<TransferTestAttempt>,
         skipped_providers: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct RepairTestPort {
+        continue_failover: bool,
+        fallback_retry_scope: AiAttemptRetryScope,
+        cannot_repair: bool,
+        executed: StdMutex<Vec<&'static str>>,
+        unused: StdMutex<Vec<&'static str>>,
+        finalized: StdMutex<usize>,
+    }
+
+    #[async_trait]
+    impl AiAttemptLoopPort<TransferTestAttempt> for RepairTestPort {
+        type Response = Response<Body>;
+        type Exhaustion = crate::executor::LocalExecutionExhaustion;
+        type Error = GatewayError;
+
+        async fn execute_attempt(
+            &self,
+            attempt: &TransferTestAttempt,
+        ) -> Result<AiAttemptExecutionOutcome<Self::Response>, Self::Error> {
+            self.executed.lock().unwrap().push(attempt.label);
+            if attempt.plan.provider_id == "provider-b" {
+                return Ok(AiAttemptExecutionOutcome::Responded(Response::new(
+                    Body::from("ok"),
+                )));
+            }
+            Ok(AiAttemptExecutionOutcome::Repair {
+                prepared: aether_ai_serving::AiPreparedRequestRepair {
+                    rule: aether_ai_formats::provider_compat::request_repair::RequestRepair::UseMaxCompletionTokens,
+                    plan: Box::new(attempt.plan.clone()),
+                    report_context: Some(attempt.report_context.clone()),
+                    continue_failover: self.continue_failover,
+                    fallback_retry_scope: self.fallback_retry_scope,
+                },
+                fallback_response: Some(Response::builder().status(400).body(Body::from("original refusal")).unwrap()),
+            })
+        }
+
+        async fn next_compatibility_retry(
+            &self,
+            attempt: &TransferTestAttempt,
+            repair: aether_ai_serving::AiPreparedRequestRepair,
+        ) -> Result<Option<TransferTestAttempt>, Self::Error> {
+            Ok((!self.cannot_repair)
+                .then(|| attempt.with_compatibility_retry(repair))
+                .flatten())
+        }
+
+        async fn next_same_key_retry(
+            &self,
+            _attempt: &TransferTestAttempt,
+        ) -> Result<Option<TransferTestAttempt>, Self::Error> {
+            panic!("exhausted protocol repair must not retry the unmodified body");
+        }
+
+        async fn finalize_stopped_repair(
+            &self,
+            response: Self::Response,
+        ) -> Result<Self::Response, Self::Error> {
+            *self.finalized.lock().unwrap() += 1;
+            Ok(response)
+        }
+
+        async fn mark_unused_attempts(
+            &self,
+            attempts: Vec<TransferTestAttempt>,
+        ) -> Result<(), Self::Error> {
+            self.unused
+                .lock()
+                .unwrap()
+                .extend(attempts.into_iter().map(|attempt| attempt.label));
+            Ok(())
+        }
+
+        async fn build_exhaustion(
+            &self,
+            _plan: ExecutionPlan,
+            _context: Option<serde_json::Value>,
+        ) -> Result<Self::Exhaustion, Self::Error> {
+            Err(GatewayError::Internal(
+                "unexpected repair exhaustion without preserved response".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_repair_exhaustion_respects_stop_and_finalizes_failure_once() {
+        for cannot_repair in [false, true] {
+            let port = RepairTestPort {
+                cannot_repair,
+                ..RepairTestPort::default()
+            };
+            let mut source = TransferTestAttemptSource {
+                attempts: transfer_test_attempts().into(),
+                skipped_providers: Vec::new(),
+            };
+            let outcome = run_dynamic_attempt_loop(
+                &port,
+                &mut source,
+                "repair-stop",
+                "test",
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            let LocalExecutionRequestOutcome::Responded(response) = outcome else {
+                panic!("expected preserved refusal")
+            };
+            assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+            assert!(!crate::executor::is_deferred_upstream_response(&response));
+            assert_eq!(
+                port.executed.lock().unwrap().len(),
+                if cannot_repair { 1 } else { 2 }
+            );
+            assert_eq!(*port.finalized.lock().unwrap(), 1);
+            assert!(!port.unused.lock().unwrap().is_empty());
+            assert!(source.attempts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_repair_exhaustion_keeps_endpoint_failover_scope() {
+        let port = RepairTestPort {
+            continue_failover: true,
+            fallback_retry_scope: AiAttemptRetryScope::Endpoint,
+            ..RepairTestPort::default()
+        };
+        let mut attempts = transfer_test_attempts();
+        for attempt in &mut attempts {
+            attempt.plan.endpoint_id = attempt.plan.provider_id.clone();
+        }
+        let first_label = attempts[0].label;
+        let mut source = TransferTestAttemptSource {
+            attempts: attempts.into(),
+            skipped_providers: Vec::new(),
+        };
+        let outcome = run_dynamic_attempt_loop(
+            &port,
+            &mut source,
+            "repair-scope",
+            "test",
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let LocalExecutionRequestOutcome::Responded(response) = outcome else {
+            panic!("expected next provider success")
+        };
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let calls = port.executed.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(&calls[..2], &[first_label, first_label]);
+        assert_eq!(*port.finalized.lock().unwrap(), 0);
     }
 
     #[async_trait]

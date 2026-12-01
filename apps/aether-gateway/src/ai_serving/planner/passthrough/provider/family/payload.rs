@@ -55,15 +55,59 @@ pub(crate) async fn maybe_build_local_same_format_provider_decision_payload_for_
         ..
     } = &attempt;
     let candidate = &eligible.candidate;
-    let Some(resolved) = resolve_local_same_format_provider_candidate_payload_parts(
+    let Some(mut resolved) = resolve_local_same_format_provider_candidate_payload_parts(
         state, parts, trace_id, body_json, input, &attempt, spec,
     )
     .await?
     else {
         return Ok(None);
     };
+    let reasoning_carry_scope =
+        crate::ai_serving::planner::report_context::build_reasoning_carry_scope(
+            spec_metadata.api_format,
+            &resolved.provider_api_format,
+            input.strict_format_conversion(),
+            &input.auth_context.api_key_id,
+            &resolved.transport,
+            &resolved.upstream_url,
+            &resolved.provider_request_headers,
+            &resolved.mapped_model,
+        );
+    let profile_changed =
+        match aether_ai_formats::provider_compat::request_profile::finalize_request_profile(
+            aether_ai_formats::provider_compat::request_profile::RequestProfileContext {
+                format: &resolved.provider_api_format,
+                source_format: Some(
+                    crate::ai_serving::planner::report_context::request_body_source_format(
+                        spec_metadata.api_format,
+                        body_json,
+                    ),
+                ),
+                provider_type: &resolved.transport.provider.provider_type,
+                upstream_url: &resolved.upstream_url,
+                strict: input.strict_format_conversion(),
+                body_rules: resolved.transport.endpoint.body_rules.as_ref(),
+                headers: &resolved.provider_request_headers,
+                header_rules: resolved.transport.endpoint.header_rules.as_ref(),
+                reasoning_carry_scope: reasoning_carry_scope.as_deref(),
+            },
+            &mut resolved.provider_request_body,
+        ) {
+            Ok(changed) => changed,
+            Err(_) => return Ok(None),
+        };
+    if input.strict_format_conversion()
+        && aether_ai_formats::provider_compat::gemini_free_objects::has_lowered_free_objects(
+            spec_metadata.api_format,
+            body_json,
+            &resolved.provider_api_format,
+            &resolved.provider_request_body,
+        )
+    {
+        return Ok(None);
+    }
     let request_redacted = resolved.request_redacted;
-    let compatibility_edits_empty = resolved.compatibility_edits.is_empty();
+    let compatibility_edits_empty = resolved.compatibility_edits.is_empty() && !profile_changed;
     let original_request_body_json = if resolved.request_redacted {
         Some(&resolved.provider_request_body)
     } else {
@@ -85,6 +129,20 @@ pub(crate) async fn maybe_build_local_same_format_provider_decision_payload_for_
         .clone()
         .or_else(|| resolve_transport_profile(&resolved.transport));
     let mut extra_fields = serde_json::Map::new();
+    if let Some(scope) = reasoning_carry_scope {
+        extra_fields.insert(
+            "reasoning_carry_scope".into(),
+            serde_json::Value::String(scope),
+        );
+    }
+
+    crate::ai_serving::planner::report_context::insert_request_conversion_report(
+        &mut extra_fields,
+        spec_metadata.api_format,
+        &resolved.provider_api_format,
+        body_json,
+        &resolved.provider_request_body,
+    );
     extra_fields.insert(
         "provider_type".to_string(),
         json!(resolved.transport.provider.provider_type.as_str()),
@@ -105,7 +163,7 @@ pub(crate) async fn maybe_build_local_same_format_provider_decision_payload_for_
         "upstream_credential_mode".to_string(),
         json!(resolved.transport.key.auth_type.trim().to_ascii_lowercase()),
     );
-    let mut adaptation_mode = if resolved.compatibility_edits.is_empty() {
+    let mut adaptation_mode = if compatibility_edits_empty {
         AdaptationMode::NativeTransparent
     } else {
         AdaptationMode::SameFormatCompat

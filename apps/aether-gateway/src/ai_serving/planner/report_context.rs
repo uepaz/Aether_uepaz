@@ -15,6 +15,7 @@ use aether_routing_core::ResolvedRoutingPolicy;
 use aether_runtime_state::RuntimeLockLease;
 use aether_scheduler_core::{ClientSessionAffinity, SchedulerRankingOutcome};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::ai_serving::{
     client_trace_id_from_headers, request_origin_from_headers, request_path_implies_stream_request,
@@ -73,6 +74,81 @@ pub(crate) struct LocalExecutionReportContextParts<'a> {
     pub(crate) has_envelope: bool,
     pub(crate) needs_conversion: bool,
     pub(crate) extra_fields: Map<String, Value>,
+}
+
+/// Private identity for carrying an upstream's sealed reasoning through a
+/// different client protocol. No credentials or opaque reasoning enter usage
+/// metadata; only the in-process report context carries this digest.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_reasoning_carry_scope(
+    client_format: &str,
+    provider_format: &str,
+    _strict: bool,
+    user_api_key_id: &str,
+    transport: &crate::ai_serving::GatewayProviderTransportSnapshot,
+    upstream_url: &str,
+    headers: &BTreeMap<String, String>,
+    model: &str,
+) -> Option<String> {
+    let client = aether_ai_formats::normalize_api_format_alias(client_format);
+    let provider = aether_ai_formats::normalize_api_format_alias(provider_format);
+    if user_api_key_id.is_empty()
+        || !matches!(
+            provider.as_str(),
+            "openai:responses"
+                | "openai:responses:compact"
+                | "openai:chat"
+                | "gemini:generate_content"
+        )
+        || !matches!(
+            client.as_str(),
+            "openai:chat"
+                | "openai:responses"
+                | "openai:responses:compact"
+                | "claude:messages"
+                | "gemini:generate_content"
+        )
+    {
+        return None;
+    }
+    let identity = serde_json::json!([
+        user_api_key_id,
+        transport.provider.id,
+        transport.endpoint.id,
+        transport.key.id,
+        upstream_url,
+        model,
+        transport.endpoint.body_rules,
+        transport.endpoint.header_rules,
+    ]);
+    Some(reasoning_carry_scope_digest(&identity, headers))
+}
+
+fn reasoning_carry_scope_digest(identity: &Value, headers: &BTreeMap<String, String>) -> String {
+    // Stable authentication/configuration isolate state across upstream accounts
+    // and credential rotations; per-request trace and derived body headers do not.
+    let headers: BTreeMap<_, _> = headers
+        .iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "content-type"
+                    | "content-encoding"
+                    | "content-length"
+                    | "accept"
+                    | "transfer-encoding"
+                    | "x-request-id"
+                    | "x-trace-id"
+                    | "x-correlation-id"
+                    | "traceparent"
+                    | "tracestate"
+                    | "baggage"
+            )
+        })
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect();
+    let encoded = serde_json::json!(["reasoning-carry-v1", identity, headers]);
+    format!("{:x}", Sha256::digest(encoded.to_string().as_bytes()))
 }
 
 /// 把“本请求确实命中过敏感信息脱敏”写进 report context，最终投影为使用记录的
@@ -269,6 +345,104 @@ pub(crate) fn build_local_execution_report_context(
     })
 }
 
+/// Resolve compatibility payload shapes accepted on the Chat endpoint.
+pub(crate) fn request_body_source_format<'a>(format: &'a str, body: &Value) -> &'a str {
+    if aether_ai_formats::normalize_api_format_alias(format) == "openai:chat" {
+        if body.get("messages").is_none() && body.get("input").is_some() {
+            return "openai:responses";
+        }
+        if aether_ai_formats::api::is_claude_messages_shaped_body_on_openai_chat_endpoint(body) {
+            return "claude:messages";
+        }
+    }
+    format
+}
+
+/// Observe the finalized body, including provider normalization and configured
+/// body edits. Keep this separate from refusal/learned repair provenance.
+pub(crate) fn insert_request_conversion_report(
+    extra_fields: &mut Map<String, Value>,
+    source_format: &str,
+    target_format: &str,
+    original: &Value,
+    emitted: &Value,
+) {
+    use aether_ai_formats::provider_compat::prompt_cache::{
+        automatic_cache_control_paths, cache_policy_is_managed, AUTOMATIC_CACHE_CONTEXT_KEY,
+    };
+    use aether_ai_formats::provider_compat::request_repair::{
+        converted_root_field_provenance, REQUEST_REPAIR_ROOT_PROVENANCE,
+    };
+    extra_fields.remove(REQUEST_REPAIR_ROOT_PROVENANCE);
+    if let Some(provenance) = converted_root_field_provenance(
+        request_body_source_format(source_format, original),
+        target_format,
+        original,
+        emitted,
+    ) {
+        extra_fields.insert(REQUEST_REPAIR_ROOT_PROVENANCE.into(), provenance);
+    }
+    // This private proof is produced from the final wire body, never accepted
+    // from client JSON. Refresh it together with the public observation so a
+    // routing/body edit cannot leave stale permission to change cache TTLs.
+    extra_fields.remove(AUTOMATIC_CACHE_CONTEXT_KEY);
+    let managed_cache = cache_policy_is_managed(extra_fields);
+    if !managed_cache
+        && aether_ai_formats::normalize_api_format_alias(target_format) == "claude:messages"
+    {
+        let paths = automatic_cache_control_paths(source_format, original, emitted);
+        if !paths.is_empty() {
+            extra_fields.insert(
+                AUTOMATIC_CACHE_CONTEXT_KEY.into(),
+                serde_json::json!({"paths": paths}),
+            );
+        }
+    }
+    // Refresh after provider-request routing patches: replace the observation,
+    // including clearing stale actions, while retaining repairs/response actions.
+    if let Some(adaptation) = extra_fields
+        .get_mut("protocol_adaptation")
+        .and_then(Value::as_object_mut)
+    {
+        adaptation.remove("request");
+    }
+    let Some(report) = aether_ai_formats::request_conversion_report_for_emitted_body(
+        source_format,
+        target_format,
+        original,
+        emitted,
+    )
+    .map(|mut report| {
+        if managed_cache {
+            report.actions.retain(|action| {
+                action.rule != aether_ai_formats::RequestConversionRule::ClaudeCacheBreakpoints
+            });
+        }
+        report
+    })
+    .filter(|report| !report.actions.is_empty()) else {
+        if extra_fields
+            .get("protocol_adaptation")
+            .and_then(Value::as_object)
+            .is_some_and(|adaptation| {
+                adaptation.len() == 1 && adaptation.contains_key("schema_version")
+            })
+        {
+            extra_fields.remove("protocol_adaptation");
+        }
+        return;
+    };
+    let adaptation = extra_fields
+        .entry("protocol_adaptation")
+        .or_insert_with(|| serde_json::json!({"schema_version":1}));
+    if let Some(adaptation) = adaptation.as_object_mut() {
+        adaptation.insert(
+            "request".to_string(),
+            serde_json::to_value(report).expect("conversion report serializes"),
+        );
+    }
+}
+
 fn collect_report_context_original_headers(
     headers: &http::HeaderMap,
     forwarded_headers_trusted: bool,
@@ -357,6 +531,46 @@ mod tests {
     use crate::orchestration::ExecutionAttemptIdentity;
 
     #[test]
+    fn reasoning_carry_scope_isolates_accounts_configuration_and_credentials() {
+        let identity = json!([
+            "user-key",
+            "provider",
+            "endpoint",
+            "provider-key",
+            "https://example.test/v1/responses",
+            "model",
+            null,
+            null
+        ]);
+        let headers = BTreeMap::from([
+            ("Authorization".into(), "Bearer secret-one".into()),
+            ("x-trace-id".into(), "one".into()),
+        ]);
+        let scope = super::reasoning_carry_scope_digest(&identity, &headers);
+        assert_eq!(scope.len(), 64);
+        assert!(!scope.contains("secret"));
+        let mut traced = headers.clone();
+        traced.insert("x-trace-id".into(), "two".into());
+        traced.insert("content-length".into(), "999".into());
+        let authorization = traced.remove("Authorization").unwrap();
+        traced.insert("authorization".into(), authorization);
+        assert_eq!(
+            scope,
+            super::reasoning_carry_scope_digest(&identity, &traced)
+        );
+        for index in 0..8 {
+            let mut other = identity.clone();
+            other[index] = json!(format!("changed-{index}"));
+            assert_ne!(scope, super::reasoning_carry_scope_digest(&other, &headers));
+        }
+        traced.insert("authorization".into(), "Bearer rotated".into());
+        assert_ne!(
+            scope,
+            super::reasoning_carry_scope_digest(&identity, &traced)
+        );
+    }
+
+    #[test]
     fn codex_provider_uses_openai_responses_stream_event_format() {
         assert_eq!(
             provider_stream_event_api_format_for_provider_type("codex"),
@@ -366,6 +580,120 @@ mod tests {
             provider_stream_event_api_format_for_provider_type("CODEX"),
             Some("openai:responses")
         );
+    }
+
+    #[test]
+    fn request_report_actions_survive_usage_projection_without_copying_prompts() {
+        let body = json!({"model":"gpt","n":3,"reasoning_effort":"high","max_tokens":1000,
+            "messages":[{"role":"user","content":"private prompt"}]});
+        let emitted = aether_ai_formats::convert_request(
+            "openai:chat",
+            "claude:messages",
+            &body,
+            &aether_ai_formats::FormatContext::default().with_mapped_model("claude-sonnet-4"),
+        )
+        .unwrap();
+        let mut extra = Map::new();
+        super::insert_request_conversion_report(
+            &mut extra,
+            "openai:chat",
+            "claude:messages",
+            &body,
+            &emitted,
+        );
+        let raw = Value::Object(extra);
+        let sanitized =
+            aether_data_contracts::repository::usage::sanitize_usage_request_metadata(Some(raw))
+                .unwrap();
+        let actions = sanitized["protocol_adaptation"]["request"]["actions"]
+            .as_array()
+            .unwrap();
+        assert!(actions
+            .iter()
+            .any(|action| action["rule"] == "single_answer"));
+        assert!(actions
+            .iter()
+            .any(|action| action["rule"] == "thinking_disabled"));
+        assert!(!sanitized.to_string().contains("private prompt"));
+    }
+
+    #[test]
+    fn request_report_observes_native_schema_profile_and_respects_gateway_strict() {
+        let original = json!({"model":"claude-sonnet-4","max_tokens":128,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"pick","input_schema":{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]}}]});
+        let mut emitted = original.clone();
+        assert!(
+            aether_ai_formats::provider_compat::tool_schema::finalize_tool_schema_profile(
+                "claude:messages",
+                "anthropic",
+                &mut emitted,
+                true,
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(emitted, original);
+        assert!(
+            aether_ai_formats::provider_compat::tool_schema::finalize_tool_schema_profile(
+                "claude:messages",
+                "anthropic",
+                &mut emitted,
+                false,
+                None
+            )
+            .unwrap()
+        );
+        let mut extra = Map::new();
+        super::insert_request_conversion_report(
+            &mut extra,
+            "claude:messages",
+            "claude:messages",
+            &original,
+            &emitted,
+        );
+        let actions = extra["protocol_adaptation"]["request"]["actions"]
+            .as_array()
+            .unwrap();
+        assert!(actions
+            .iter()
+            .any(|action| action["rule"] == "tool_schema_root_folded"));
+    }
+
+    #[test]
+    fn request_report_refresh_clears_stale_actions_and_retains_repair_provenance() {
+        let body = json!({"model":"gpt","messages":[{"role":"user","content":"hi"}]});
+        let mut extra = json!({"protocol_adaptation":{"schema_version":1,
+            "request":{"actions":[{"rule":"single_answer","count":1,"lossy":true}]},
+            "repairs":[{"rule":"use_max_tokens","source":"refusal"}]}})
+        .as_object()
+        .unwrap()
+        .clone();
+        super::insert_request_conversion_report(
+            &mut extra,
+            "openai:chat",
+            "openai:chat",
+            &body,
+            &body,
+        );
+        assert!(extra["protocol_adaptation"].get("request").is_none());
+        assert_eq!(
+            extra["protocol_adaptation"]["repairs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        extra["protocol_adaptation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("repairs");
+        super::insert_request_conversion_report(
+            &mut extra,
+            "openai:chat",
+            "openai:chat",
+            &body,
+            &body,
+        );
+        assert!(extra.get("protocol_adaptation").is_none());
     }
 
     #[test]

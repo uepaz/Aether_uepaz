@@ -2,21 +2,20 @@ use std::collections::BTreeMap;
 
 use aether_ai_formats::UPSTREAM_IS_STREAM_KEY;
 use aether_contracts::{ExecutionPlan, ExecutionTelemetry};
+use aether_data_contracts::DataLayerError;
 use aether_data_contracts::repository::usage::{
-    project_usage_client_family, UpsertUsageRecord, UsageBodyCaptureState,
     BILLING_MULTIPLIER_SNAPSHOT_METADATA_KEY, LIVE_SESSION_METADATA_KEY,
     ROUTING_GROUP_BILLING_MULTIPLIER_METADATA_KEY, ROUTING_GROUP_ID_METADATA_KEY,
     ROUTING_GROUP_NAME_METADATA_KEY, USAGE_AVAILABLE_METADATA_KEY,
-    USAGE_PRICING_AVAILABLE_METADATA_KEY, WEBSOCKET_MODE_METADATA_KEY,
-    WEBSOCKET_TRANSPORT_METADATA_KEY,
+    USAGE_PRICING_AVAILABLE_METADATA_KEY, UpsertUsageRecord, UsageBodyCaptureState,
+    WEBSOCKET_MODE_METADATA_KEY, WEBSOCKET_TRANSPORT_METADATA_KEY, project_usage_client_family,
 };
-use aether_data_contracts::DataLayerError;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::body_capture::{
-    append_runtime_body_capture_metadata, build_payload_body_capture_metadata,
-    build_plan_body_capture_metadata, build_runtime_body_capture_states, decoded_base64_len_hint,
-    RuntimeBodyCaptureMetadataInput,
+    RuntimeBodyCaptureMetadataInput, append_runtime_body_capture_metadata,
+    build_payload_body_capture_metadata, build_plan_body_capture_metadata,
+    build_runtime_body_capture_states, decoded_base64_len_hint,
 };
 use crate::request_metadata::{
     attach_client_request_body_metadata, attach_provider_actual_service_tier_metadata,
@@ -27,11 +26,11 @@ use crate::request_metadata::{
     sanitize_usage_request_metadata_ref,
 };
 use crate::{
-    decode_internal_report_body_base64, map_usage_from_response, stream_capture_terminal_state,
-    GatewayStreamReportRequest, GatewaySyncReportRequest, StandardizedUsage,
-    StreamCapturedTerminalState, UsageEvent, UsageEventData, UsageEventType,
-    STREAM_MISSING_TERMINAL_EVENT_CATEGORY, STREAM_MISSING_TERMINAL_EVENT_MESSAGE,
-    STREAM_TERMINAL_ERROR_CATEGORY, STREAM_TERMINAL_ERROR_MESSAGE,
+    GatewayStreamReportRequest, GatewaySyncReportRequest, STREAM_MISSING_TERMINAL_EVENT_CATEGORY,
+    STREAM_MISSING_TERMINAL_EVENT_MESSAGE, STREAM_TERMINAL_ERROR_CATEGORY,
+    STREAM_TERMINAL_ERROR_MESSAGE, StandardizedUsage, StreamCapturedTerminalState, UsageEvent,
+    UsageEventData, UsageEventType, decode_internal_report_body_base64, map_usage_from_response,
+    stream_capture_terminal_state,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +188,7 @@ pub struct StreamTerminalUsagePayloadSeed {
     pub standardized_usage: Option<StandardizedUsage>,
     pub provider_actual_service_tier: Option<String>,
     pub observed_stream_finish: Option<bool>,
+    pub observation_failed: bool,
     pub terminal_error_message: Option<String>,
     pub capture_metadata: Option<Value>,
 }
@@ -1064,11 +1064,16 @@ pub fn build_stream_terminal_usage_payload_seed(
     let observed_stream_finish = payload
         .terminal_summary
         .as_ref()
+        .filter(|summary| !summary.observation_failed())
         .map(|summary| summary.observed_finish);
+    let observation_failed = payload
+        .terminal_summary
+        .as_ref()
+        .is_some_and(|summary| summary.observation_failed());
     let terminal_error_message = payload
         .terminal_summary
         .as_ref()
-        .and_then(|summary| summary.parser_error.clone())
+        .and_then(|summary| summary.execution_error_message().map(ToOwned::to_owned))
         .map(|message| message.trim().to_string())
         .filter(|message| !message.is_empty());
     StreamTerminalUsagePayloadSeed {
@@ -1094,6 +1099,7 @@ pub fn build_stream_terminal_usage_payload_seed(
             .as_ref()
             .and_then(|summary| summary.provider_actual_service_tier.clone()),
         observed_stream_finish,
+        observation_failed,
         terminal_error_message,
         capture_metadata: build_payload_body_capture_metadata(
             payload.provider_body_base64.as_deref(),
@@ -1264,6 +1270,7 @@ pub fn build_stream_terminal_usage_seed(
         standardized_usage,
         provider_actual_service_tier,
         observed_stream_finish,
+        observation_failed,
         terminal_error_message,
         capture_metadata,
     } = payload_seed;
@@ -1292,10 +1299,17 @@ pub fn build_stream_terminal_usage_seed(
     );
     let observed_stream_finish = observed_stream_finish
         .or_else(|| {
-            captured_terminal_state.map(|state| state != StreamCapturedTerminalState::Missing)
+            captured_terminal_state
+                .filter(|state| {
+                    !observation_failed || *state != StreamCapturedTerminalState::Missing
+                })
+                .map(|state| state != StreamCapturedTerminalState::Missing)
         })
-        .or_else(|| empty_required_capture_missing_terminal.then_some(false));
-    let missing_observed_finish = matches!(observed_stream_finish, Some(false))
+        .or_else(|| {
+            (!observation_failed && empty_required_capture_missing_terminal).then_some(false)
+        });
+    let missing_observed_finish = !observation_failed
+        && matches!(observed_stream_finish, Some(false))
         && (requires_observed_terminal_event
             || !standardized_usage
                 .as_ref()
@@ -2948,9 +2962,10 @@ fn standardized_usage_total_tokens(usage: &StandardizedUsage) -> u64 {
         return total_tokens;
     }
 
+    // Standardized output is inclusive of reasoning for every protocol. Its
+    // reasoning counter is a breakdown and must not increase the total again.
     positive_usage_component(usage.input_tokens)
         .saturating_add(positive_usage_component(usage.output_tokens))
-        .saturating_add(positive_usage_component(usage.reasoning_tokens))
 }
 
 fn standardized_usage_explicit_total_tokens(usage: &StandardizedUsage) -> Option<u64> {
@@ -3741,38 +3756,42 @@ fn extract_token_counts_from_json(
             .output_tokens(usage)
             .and_then(Value::as_u64)
             .unwrap_or_default();
-        let reasoning = usage
-            .get("reasoning_tokens")
-            .and_then(Value::as_u64)
-            .or_else(|| {
-                usage
-                    .get("output_tokens_details")
-                    .or_else(|| usage.get("completion_tokens_details"))
-                    .and_then(Value::as_object)
-                    .and_then(|details| details.get("reasoning_tokens"))
-                    .and_then(Value::as_u64)
-            })
-            .unwrap_or_default();
+        // OpenAI output/completion tokens already include reasoning. The
+        // details counter is a breakdown, not an additional output charge.
         let total = usage
             .get("total_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or_else(|| input.saturating_add(output).saturating_add(reasoning));
+            .unwrap_or_else(|| input.saturating_add(output));
         return Some((input, output, total));
     }
 
-    if let Some(usage) = value.get("usageMetadata").and_then(Value::as_object) {
+    if let Some(usage) = value
+        .get("usageMetadata")
+        .or_else(|| value.get("usage_metadata"))
+        .and_then(Value::as_object)
+    {
         let input = usage
             .get("promptTokenCount")
+            .or_else(|| usage.get("prompt_token_count"))
             .and_then(Value::as_u64)
             .unwrap_or_default();
         let output = usage
             .get("candidatesTokenCount")
+            .or_else(|| usage.get("candidates_token_count"))
             .and_then(Value::as_u64)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .saturating_add(
+                usage
+                    .get("thoughtsTokenCount")
+                    .or_else(|| usage.get("thoughts_token_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            );
         let raw_total = usage
             .get("totalTokenCount")
+            .or_else(|| usage.get("total_token_count"))
             .and_then(Value::as_u64)
-            .unwrap_or(input + output);
+            .unwrap_or_else(|| input.saturating_add(output));
         return Some((input, output, raw_total));
     }
 
@@ -3800,6 +3819,8 @@ fn empty_to_none(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
+        LifecycleUsageSeed, MAX_USAGE_CAPTURE_BYTES, MAX_USAGE_CAPTURE_DEPTH, TerminalUsageSeed,
+        UsageBodyRefsSeed, UsageBodyStatesSeed, UsageRoutingSeed, UsageTerminalState,
         build_pending_usage_event_from_owned_seed, build_pending_usage_record,
         build_pending_usage_record_from_seed, build_stream_terminal_usage_event,
         build_streaming_usage_event_from_owned_seed, build_streaming_usage_record,
@@ -3809,20 +3830,18 @@ mod tests {
         build_usage_event_data_seed_describing_request_bodies, decode_body_for_storage,
         extract_token_counts_from_json, extract_token_counts_from_value, headers_to_json,
         mask_sensitive_body_fields, parse_sse_body_for_storage, resolve_error_message,
-        trim_owned_non_empty_string, validate_usage_headers_in_json_value, LifecycleUsageSeed,
-        TerminalUsageSeed, UsageBodyRefsSeed, UsageBodyStatesSeed, UsageRoutingSeed,
-        UsageTerminalState, MAX_USAGE_CAPTURE_BYTES, MAX_USAGE_CAPTURE_DEPTH,
+        trim_owned_non_empty_string, validate_usage_headers_in_json_value,
     };
     use crate::{
-        build_upsert_usage_record_from_event, GatewayStreamReportRequest, GatewaySyncReportRequest,
-        UsageEvent, UsageEventData, UsageEventType,
+        GatewayStreamReportRequest, GatewaySyncReportRequest, UsageEvent, UsageEventData,
+        UsageEventType, build_upsert_usage_record_from_event,
     };
     use aether_contracts::{
         ExecutionPlan, ExecutionStreamTerminalSummary, RequestBody, StandardizedUsage,
     };
     use aether_data_contracts::repository::usage::UsageBodyCaptureState;
     use base64::Engine as _;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
     #[test]
@@ -3840,6 +3859,132 @@ mod tests {
         .expect("tokens should exist");
 
         assert_eq!(tokens, (3, 5, 8));
+    }
+
+    #[test]
+    fn terminal_seed_preserves_inclusive_output_and_total_for_gemini_and_openai() {
+        for format in ["gemini:generate_content", "openai:chat", "openai:responses"] {
+            for reported_total in [None, Some(12), Some(15)] {
+                let mut response = match format {
+                    "gemini:generate_content" => json!({
+                        "candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP"}],
+                        "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"thoughtsTokenCount":2}
+                    }),
+                    "openai:chat" => json!({
+                        "choices":[{"index":0,"message":{"role":"assistant","content":"answer"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":7,"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":2}}
+                    }),
+                    _ => json!({
+                        "status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}],
+                        "usage":{"input_tokens":7,"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2}}
+                    }),
+                };
+                if let Some(total) = reported_total {
+                    if format == "gemini:generate_content" {
+                        response["usageMetadata"]["totalTokenCount"] = json!(total);
+                    } else {
+                        response["usage"]["total_tokens"] = json!(total);
+                    }
+                }
+                let plan = ExecutionPlan {
+                    request_id: "inclusive-output-seed".into(),
+                    candidate_id: None,
+                    provider_name: Some("fixture".into()),
+                    provider_id: "provider".into(),
+                    endpoint_id: "endpoint".into(),
+                    key_id: "key".into(),
+                    method: "POST".into(),
+                    url: "https://example.test/v1/response".into(),
+                    headers: BTreeMap::new(),
+                    content_type: Some("application/json".into()),
+                    content_encoding: None,
+                    body: RequestBody::from_json(json!({"model":"fixture"})),
+                    stream: false,
+                    client_api_format: "openai:responses".into(),
+                    provider_api_format: format.into(),
+                    model_name: Some("fixture".into()),
+                    proxy: None,
+                    transport_profile: None,
+                    timeouts: None,
+                };
+                let payload = GatewaySyncReportRequest {
+                    trace_id: "inclusive-output-seed".into(),
+                    report_kind: "openai_responses_sync_success".into(),
+                    report_context: Some(
+                        json!({"provider_api_format":format,"client_api_format":"openai:responses"}),
+                    ),
+                    status_code: 200,
+                    headers: BTreeMap::new(),
+                    body_json: Some(response),
+                    client_body_json: None,
+                    body_base64: None,
+                    telemetry: None,
+                };
+                let event = build_sync_terminal_usage_event(
+                    &plan,
+                    payload.report_context.as_ref(),
+                    &payload,
+                )
+                .unwrap();
+                assert_eq!(event.event_type, UsageEventType::Completed);
+                assert_eq!(
+                    (
+                        event.data.input_tokens,
+                        event.data.output_tokens,
+                        event.data.total_tokens
+                    ),
+                    (Some(7), Some(5), Some(reported_total.unwrap_or(12))),
+                    "{format}; explicit_total={reported_total:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standardized_total_ignores_reasoning_breakdown_and_uses_positive_components() {
+        for (input, output, reasoning, expected) in [
+            (7, 5, 2, 12),
+            (-1, 5, 2, 5),
+            (7, -1, 2, 7),
+            (i64::MAX, i64::MAX, i64::MAX, u64::MAX - 1),
+        ] {
+            let mut usage = StandardizedUsage::new();
+            usage.input_tokens = input;
+            usage.output_tokens = output;
+            usage.reasoning_tokens = reasoning;
+            assert_eq!(super::standardized_usage_total_tokens(&usage), expected);
+            usage.dimensions.insert("total_tokens".into(), json!(99));
+            assert_eq!(super::standardized_usage_total_tokens(&usage), 99);
+        }
+    }
+
+    #[test]
+    fn derives_openai_total_from_inclusive_output_without_readding_reasoning() {
+        for format in ["openai:chat", "openai:responses"] {
+            for reported_total in [None, Some(0), Some(12), Some(15)] {
+                let mut usage = if format == "openai:chat" {
+                    json!({"prompt_tokens":7,"completion_tokens":5,
+                           "completion_tokens_details":{"reasoning_tokens":2}})
+                } else {
+                    json!({"input_tokens":7,"output_tokens":5,
+                           "output_tokens_details":{"reasoning_tokens":2}})
+                };
+                if let Some(total) = reported_total {
+                    usage["total_tokens"] = json!(total);
+                }
+                assert_eq!(
+                    extract_token_counts_from_json(&json!({"usage":usage}), Some(format)),
+                    Some((7, 5, reported_total.unwrap_or(12))),
+                );
+            }
+            assert_eq!(
+                extract_token_counts_from_json(
+                    &json!({"usage":{"input_tokens":u64::MAX,"output_tokens":5,"reasoning_tokens":2}}),
+                    Some(format),
+                ),
+                Some((u64::MAX, 5, u64::MAX)),
+            );
+        }
     }
 
     #[test]
@@ -3903,6 +4048,38 @@ mod tests {
     }
 
     #[test]
+    fn round10_extracts_gemini_proto_field_usage_without_losing_thoughts_or_totals() {
+        for reported_total in [None, Some(12), Some(15)] {
+            let mut usage = json!({"prompt_token_count":7,"candidates_token_count":3,
+                                   "thoughts_token_count":2,"cached_content_token_count":4});
+            if let Some(total) = reported_total {
+                usage["total_token_count"] = json!(total);
+            }
+            let response = json!({"usage_metadata":usage});
+            for body in [
+                response.clone(),
+                json!({"response":response.clone()}),
+                json!({"chunks":[response]}),
+            ] {
+                assert_eq!(
+                    extract_token_counts_from_json(&body, Some("gemini:generate_content")),
+                    Some((7, 5, reported_total.unwrap_or(12))),
+                );
+            }
+        }
+        let aliases = json!({
+            "usageMetadata":{"promptTokenCount":2,"prompt_token_count":99,
+                "candidatesTokenCount":3,"candidates_token_count":99,
+                "totalTokenCount":5,"total_token_count":198},
+            "usage_metadata":{"prompt_token_count":77,"candidates_token_count":77}
+        });
+        assert_eq!(
+            extract_token_counts_from_json(&aliases, Some("gemini:generate_content")),
+            Some((2, 3, 5))
+        );
+    }
+
+    #[test]
     fn extracts_gemini_usage_tokens_without_adding_cached_content_twice() {
         let tokens = extract_token_counts_from_json(
             &json!({
@@ -3918,6 +4095,52 @@ mod tests {
         .expect("tokens should exist");
 
         assert_eq!(tokens, (14, 6, 20));
+    }
+
+    #[test]
+    fn extracts_gemini_output_with_thoughts_once_and_preserves_reported_total() {
+        for reported_total in [None, Some(12), Some(15)] {
+            let mut usage = json!({"promptTokenCount":7,"candidatesTokenCount":3,
+                                   "thoughtsTokenCount":2,"cachedContentTokenCount":4});
+            if let Some(total) = reported_total {
+                usage["totalTokenCount"] = json!(total);
+            }
+            let response = json!({"usageMetadata":usage});
+            for body in [
+                response.clone(),
+                json!({"response":response}),
+                json!({"chunks":[response]}),
+            ] {
+                assert_eq!(
+                    extract_token_counts_from_json(&body, Some("gemini:generate_content")),
+                    Some((7, 5, reported_total.unwrap_or(12))),
+                );
+            }
+        }
+        assert_eq!(
+            extract_token_counts_from_json(
+                &json!({"usageMetadata":{"promptTokenCount":7,"thoughtsTokenCount":2}}),
+                Some("gemini:generate_content"),
+            ),
+            Some((7, 2, 9)),
+        );
+    }
+
+    #[test]
+    fn inclusive_converted_output_is_not_added_to_gemini_thoughts_again() {
+        // A converted standard usage object already includes reasoning in its
+        // output count; only the native usageMetadata shape needs the sum.
+        for total in [None, Some(12)] {
+            let mut usage = json!({"input_tokens":7,"output_tokens":5,"reasoning_tokens":2,
+                                   "output_tokens_details":{"reasoning_tokens":2}});
+            if let Some(total) = total {
+                usage["total_tokens"] = json!(total);
+            }
+            assert_eq!(
+                extract_token_counts_from_json(&json!({"usage":usage}), Some("openai:responses")),
+                Some((7, 5, 12)),
+            );
+        }
     }
 
     #[test]
@@ -5002,6 +5225,7 @@ mod tests {
                 observed_finish: true,
                 unknown_event_count: 0,
                 parser_error: None,
+                parser_error_kind: None,
             }),
             telemetry: None,
         };
@@ -5377,6 +5601,7 @@ mod tests {
                 observed_finish: true,
                 unknown_event_count: 0,
                 parser_error: None,
+                parser_error_kind: None,
             }),
             telemetry: None,
         };
@@ -5841,6 +6066,7 @@ mod tests {
                 observed_finish: true,
                 unknown_event_count: 0,
                 parser_error: None,
+                parser_error_kind: None,
             }),
             telemetry: None,
         };
@@ -6100,6 +6326,7 @@ mod tests {
                 observed_finish: true,
                 unknown_event_count: 0,
                 parser_error: None,
+                parser_error_kind: None,
             }),
             telemetry: None,
         };
@@ -6320,26 +6547,30 @@ mod tests {
                 event.data.request_metadata.as_ref().unwrap()["analytics_measurement"]["source"],
                 source
             );
-            assert!(event
-                .data
-                .request_metadata
-                .as_ref()
-                .unwrap()
-                .get("usage_token_source")
-                .is_none());
+            assert!(
+                event
+                    .data
+                    .request_metadata
+                    .as_ref()
+                    .unwrap()
+                    .get("usage_token_source")
+                    .is_none()
+            );
 
             payload.status_code = 500;
             payload.body_json = Some(json!({"error": {"message": "no token measurement"}}));
             let failed =
                 build_sync_terminal_usage_event(&plan, payload.report_context.as_ref(), &payload)
                     .unwrap();
-            assert!(failed
-                .data
-                .request_metadata
-                .as_ref()
-                .unwrap()
-                .get("analytics_measurement")
-                .is_none());
+            assert!(
+                failed
+                    .data
+                    .request_metadata
+                    .as_ref()
+                    .unwrap()
+                    .get("analytics_measurement")
+                    .is_none()
+            );
         }
         assert_eq!(
             event.data.response_headers,
@@ -6570,10 +6801,12 @@ mod tests {
                 .and_then(Value::as_str),
             Some("internal")
         );
-        assert!(aether_data_contracts::repository::usage::reported_usage(
-            event.data.request_metadata.as_ref()
-        )
-        .is_none());
+        assert!(
+            aether_data_contracts::repository::usage::reported_usage(
+                event.data.request_metadata.as_ref()
+            )
+            .is_none()
+        );
 
         // The error body contains no counts. A separate upstream usage observation can settle it.
         let context = build_terminal_usage_context_seed(&plan, payload.report_context.as_ref());
@@ -6720,11 +6953,13 @@ mod tests {
             event.data.provider_request_body_ref.as_deref(),
             Some("blob://provider-request-1")
         );
-        assert!(event
-            .data
-            .request_metadata
-            .as_ref()
-            .is_none_or(|value| { value.get("provider_request_body_ref").is_none() }));
+        assert!(
+            event
+                .data
+                .request_metadata
+                .as_ref()
+                .is_none_or(|value| { value.get("provider_request_body_ref").is_none() })
+        );
     }
 
     #[test]

@@ -72,7 +72,8 @@ pub(crate) use crate::ai_serving::{
 };
 pub(crate) use aether_ai_serving::{
     openai_provider_request_contract_failure_extra_data, request_body_build_failure_extra_data,
-    request_conversion_failure_extra_data, same_format_provider_request_body_failure_extra_data,
+    request_conversion_failure_extra_data_with_context,
+    same_format_provider_request_body_failure_extra_data,
 };
 
 pub(crate) fn build_standard_upstream_url(

@@ -145,58 +145,25 @@ pub fn build_standard_request_body_with_model_directives_and_request_headers_and
         .with_mapped_model(mapped_model)
         .with_request_path(request_path)
         .with_upstream_stream(upstream_is_stream);
-    format_context.preserve_gemini_tool_schemas =
-        preserves_gemini_tool_schemas(provider_type, provider_api_format);
     if let Some(history_scope) = user_api_key_id {
         format_context = format_context.with_history_scope(history_scope);
     }
-    let source_api_format = compatible_source_format_for_standard_request(
+    let mut provider_request_body = convert_standard_request_body(
         body_json,
         client_api_format,
+        provider_type,
         provider_api_format,
-    );
-    // Keep the specialized OpenAI builders' compatibility/history preprocessing
-    // when routing them through the provider-aware schema-preserving path.
-    let antigravity_chat_body = if format_context.preserve_gemini_tool_schemas
-        && matches!(
-            aether_ai_formats::normalize_api_format_alias(source_api_format.as_ref()).as_str(),
-            "openai:chat" | "openai:responses" | "openai:responses:compact"
-        ) {
-        Some(
-            crate::formats::shared::standard_normalize::chat_compatible_body_for_standard_source(
-                body_json,
-                source_api_format.as_ref(),
-                &format_context,
-            )?,
-        )
-    } else {
-        None
-    };
-    // DeepSeek and xAI replay opaque provider state. Preserve their native
-    // Responses input items: canonical conversion can lose reasoning IDs and
-    // encrypted-only items even when source and destination formats are equal.
-    let mut provider_request_body = if is_wire_preserving_responses_hop(
-        source_api_format.as_ref(),
-        provider_api_format,
+        &format_context,
         reasoning_replay_policy,
-    ) {
-        let mut object = body_json.as_object()?.clone();
-        object.insert("model".to_string(), Value::String(mapped_model.to_string()));
-        Value::Object(object)
-    } else {
-        convert_request(
-            if antigravity_chat_body.is_some() {
-                "openai:chat"
-            } else {
-                source_api_format.as_ref()
-            },
-            provider_api_format,
-            antigravity_chat_body.as_deref().unwrap_or(body_json),
-            &format_context,
-        )
-        .ok()?
-    };
-
+    )?;
+    apply_restricted_gemini_tool_schema_policy(
+        &mut provider_request_body,
+        provider_type,
+        provider_api_format,
+        mapped_model,
+        strict_format_conversion,
+        body_rules,
+    )?;
     if enable_model_directives {
         apply_model_directive_overrides_from_request(
             &mut provider_request_body,
@@ -271,6 +238,68 @@ pub fn build_standard_request_body_with_model_directives_and_request_headers_and
     Some(provider_request_body)
 }
 
+/// Shared conversion phase. Callers retain ownership of body rules and provider
+/// finalization, so the specialized planners do not execute those edits twice.
+pub(super) fn convert_standard_request_body(
+    body_json: &Value,
+    client_api_format: &str,
+    provider_type: &str,
+    provider_api_format: &str,
+    context: &FormatContext,
+    reasoning_replay_policy: crate::OpenAiResponsesReasoningReplayPolicy,
+) -> Option<Value> {
+    let source = compatible_source_format_for_standard_request(
+        body_json,
+        client_api_format,
+        provider_api_format,
+    );
+    let mut context = context.clone();
+    context.preserve_gemini_tool_schemas =
+        preserves_gemini_tool_schemas(provider_type, provider_api_format);
+    let alternate_native_responses = source.as_ref() != client_api_format
+        && aether_ai_formats::normalize_api_format_alias(source.as_ref()) == "openai:responses"
+        && aether_ai_formats::normalize_api_format_alias(provider_api_format) == "openai:responses";
+    if alternate_native_responses
+        || is_wire_preserving_responses_hop(
+            source.as_ref(),
+            provider_api_format,
+            reasoning_replay_policy,
+        )
+    {
+        let mut object = body_json.as_object()?.clone();
+        if let Some(model) = context.mapped_model.as_ref() {
+            object.insert("model".to_string(), Value::String(model.clone()));
+        }
+        return Some(Value::Object(object));
+    }
+    convert_request(source.as_ref(), provider_api_format, body_json, &context).ok()
+}
+
+pub(super) fn apply_restricted_gemini_tool_schema_policy(
+    body: &mut Value,
+    provider_type: &str,
+    provider_api_format: &str,
+    mapped_model: &str,
+    strict_format_conversion: bool,
+    body_rules: Option<&Value>,
+) -> Option<()> {
+    if preserves_gemini_tool_schemas(provider_type, provider_api_format)
+        && mapped_model
+            .rsplit('/')
+            .next()
+            .unwrap_or(mapped_model)
+            .starts_with("gemini-")
+        && !crate::provider_compat::proxy::rules::body_rules_handle_subtree(body_rules, "tools")
+    {
+        let mut lowered = body.clone();
+        if crate::provider_compat::gemini_free_objects::lower_free_objects_in_restricted_gemini_tools(&mut lowered) {
+            if strict_format_conversion { return None; }
+            *body = lowered;
+        }
+    }
+    Some(())
+}
+
 fn is_wire_preserving_responses_hop(
     source_api_format: &str,
     provider_api_format: &str,
@@ -293,6 +322,13 @@ fn compatible_source_format_for_standard_request<'a>(
     client_api_format: &'a str,
     provider_api_format: &str,
 ) -> Cow<'a, str> {
+    if aether_ai_formats::normalize_api_format_alias(client_api_format) == "openai:chat"
+        && body_json
+            .as_object()
+            .is_some_and(|body| !body.contains_key("messages") && body.contains_key("input"))
+    {
+        return Cow::Borrowed("openai:responses");
+    }
     if matches!(
         aether_ai_formats::normalize_api_format_alias(client_api_format).as_str(),
         "openai:chat"
@@ -967,14 +1003,15 @@ mod tests {
         .expect("openai chat tool history should build as claude messages");
 
         assert_eq!(converted["model"], "claude-sonnet-4-5");
-        assert_eq!(converted["system"], "Be precise.");
+        assert_eq!(converted["system"][0]["text"], "Be precise.");
+        assert_eq!(
+            converted["system"][0]["cache_control"],
+            json!({"type":"ephemeral"})
+        );
         assert_eq!(converted["messages"][0]["role"], "user");
         assert_eq!(converted["messages"][1]["role"], "assistant");
         assert_eq!(converted["messages"][1]["content"][0]["type"], "tool_use");
-        assert_eq!(
-            converted["messages"][1]["content"][0]["id"],
-            "toolu_weather-1"
-        );
+        assert_eq!(converted["messages"][1]["content"][0]["id"], "weather-1");
         assert_eq!(converted["messages"][1]["content"][1]["id"], "call_2");
         assert_eq!(converted["messages"][2]["role"], "user");
         assert_eq!(
@@ -983,7 +1020,7 @@ mod tests {
         );
         assert_eq!(
             converted["messages"][2]["content"][0]["tool_use_id"],
-            "toolu_weather-1"
+            "weather-1"
         );
         assert_eq!(converted["messages"][2]["content"][0]["content"], "(empty)");
         assert_eq!(
@@ -1551,6 +1588,25 @@ mod tests {
                     None,
                 )
                 .expect("typed canonical gemini route should build");
+                // A Gemini source must not inherit the automatic cache policy
+                // of the old intermediate Chat request, or replay a Google
+                // signature as an Anthropic signature.
+                if provider_api_format == "claude:messages" {
+                    assert_eq!(converted["system"], "Be exact.");
+                    assert_eq!(converted["messages"][1]["content"][0]["thinking"], "plan");
+                    assert!(converted["messages"][1]["content"][0]
+                        .get("signature")
+                        .is_none());
+                    assert_eq!(converted["messages"][1]["content"][1]["id"], "call_123");
+                    assert_eq!(
+                        converted["messages"][2]["content"][0]["tool_use_id"],
+                        "call_123"
+                    );
+                    assert!(converted["messages"][2]["content"][0]
+                        .get("cache_control")
+                        .is_none());
+                    continue;
+                }
                 let legacy =
                     legacy_gemini_request_body(&request, provider_api_format, upstream_is_stream);
                 assert_eq!(
@@ -1975,13 +2031,13 @@ mod tests {
             converted["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             2048
         );
-        assert_eq!(converted["generationConfig"]["candidateCount"], 2);
+        assert_eq!(converted["generationConfig"]["candidateCount"], 1);
         assert_eq!(
             converted["generationConfig"]["responseMimeType"],
             "application/json"
         );
         assert_eq!(
-            converted["generationConfig"]["responseSchema"]["type"],
+            converted["generationConfig"]["responseJsonSchema"]["type"],
             "object"
         );
         assert_eq!(

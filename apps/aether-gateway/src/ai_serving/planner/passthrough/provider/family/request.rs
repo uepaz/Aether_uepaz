@@ -218,6 +218,7 @@ pub(crate) async fn resolve_local_same_format_provider_candidate_payload_parts(
                 .routing_policy
                 .as_ref()
                 .is_some_and(|policy| policy.execution_policy.strict_format_conversion),
+            prepared.transport.provider.provider_type.as_str(),
         )
     else {
         mark_skipped_local_same_format_provider_candidate_with_extra_data(

@@ -38,6 +38,88 @@ fn test_decision() -> GatewayControlDecision {
     }
 }
 
+#[tokio::test]
+async fn native_tool_search_sync_conversion_failure_reports_error_and_preserves_usage() {
+    let provider = json!({"id":"resp_search", "object":"response", "status":"completed",
+        "output":[{"type":"tool_search_call", "id":"ts_search", "call_id":"search_1",
+            "execution":"client", "status":"completed", "arguments":{"query":"echo"}}],
+        "usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}});
+    for (target, kind, error_kind) in [
+        (
+            "openai:chat",
+            "openai_chat_sync_finalize",
+            "openai_chat_sync_error",
+        ),
+        (
+            "claude:messages",
+            "claude_chat_sync_finalize",
+            "claude_chat_sync_error",
+        ),
+        (
+            "gemini:generate_content",
+            "gemini_chat_sync_finalize",
+            "gemini_chat_sync_error",
+        ),
+    ] {
+        for strict in [false, true] {
+            for captured_stream in [false, true] {
+                let payload = GatewaySyncReportRequest {
+                    trace_id: "trace-native-search-conversion-failure".into(),
+                    report_kind: kind.into(),
+                    report_context: Some(json!({"provider_api_format":"openai:responses",
+                        "client_api_format":target, "needs_conversion":true,
+                        "routing_execution_policy":{"strict_format_conversion":strict}})),
+                    status_code: 200,
+                    headers: BTreeMap::new(),
+                    body_json: (!captured_stream).then(|| provider.clone()),
+                    client_body_json: None,
+                    body_base64: captured_stream.then(|| {
+                        base64::engine::general_purpose::STANDARD.encode(format!(
+                            "data: {}\n\n",
+                            json!({"type":"response.completed","response":provider})
+                        ))
+                    }),
+                    telemetry: None,
+                };
+                let outcome = maybe_build_local_core_sync_finalize_response(
+                    &payload.trace_id,
+                    &test_decision(),
+                    &payload,
+                )
+                .unwrap()
+                .expect("conversion failure must not fall through to the legacy parser");
+                assert_eq!(outcome.response.status().as_u16(), 502);
+                let report = outcome.background_report.expect("failure report required");
+                assert_eq!(report.report_kind, error_kind);
+                assert_eq!(report.status_code, 502);
+                assert_eq!(
+                    report.body_json.as_ref().unwrap()["usage"],
+                    provider["usage"]
+                );
+                assert_eq!(
+                    report.body_json.as_ref().unwrap()["output"][0],
+                    provider["output"][0]
+                );
+                let context = report.report_context.unwrap();
+                assert_eq!(
+                    context["analytics_failure"]["reason"],
+                    "response_conversion_failed"
+                );
+                assert_eq!(context["upstream_response"]["status_code"], 200);
+                assert_eq!(context["client_response_status_code"], 502);
+                let bytes = to_bytes(outcome.response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("could not be converted"));
+            }
+        }
+    }
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in data {
@@ -299,9 +381,10 @@ fn aggregates_claude_stream_events_to_final_response() {
 
 #[test]
 fn aggregates_gemini_stream_events_to_final_response() {
+    // Gemini SSE text parts are deltas, not cumulative snapshots.
     let body = concat!(
         "data: {\"responseId\":\"resp_gemini_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"he\"}],\"role\":\"model\"},\"index\":0}],\"modelVersion\":\"gemini-1.5-flash\"}\n\n",
-        "data: {\"responseId\":\"resp_gemini_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-1.5-flash\",\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":7,\"totalTokenCount\":12}}\n\n",
+        "data: {\"responseId\":\"resp_gemini_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"llo\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-1.5-flash\",\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":7,\"totalTokenCount\":12}}\n\n",
     );
 
     let result =
@@ -1400,9 +1483,10 @@ fn local_finalize_handles_openai_chat_stream_response_from_openai_chat() {
 
 #[test]
 fn local_finalize_handles_openai_responses_cross_format_stream_response_from_gemini() {
+    // Gemini SSE text parts are deltas, not cumulative snapshots.
     let body = concat!(
         "data: {\"responseId\":\"resp_cli_stream_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"}],\"role\":\"model\"},\"index\":0}],\"modelVersion\":\"gemini-2.5-pro-upstream\"}\n\n",
-        "data: {\"responseId\":\"resp_cli_stream_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello Gemini CLI\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro-upstream\",\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}\n\n",
+        "data: {\"responseId\":\"resp_cli_stream_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini CLI\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro-upstream\",\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}\n\n",
     );
     let payload = GatewaySyncReportRequest {
         trace_id: "trace-openai-responses-xfmt-stream-123".to_string(),

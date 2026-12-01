@@ -1,3 +1,4 @@
+use crate::formats::shared::AiSurfaceFinalizeError;
 use serde_json::{json, Map, Value};
 
 use crate::formats::openai::usage::OpenAiUsageFormat;
@@ -46,6 +47,35 @@ pub fn decode_json_data_line(line: &[u8]) -> Option<Value> {
         return None;
     }
     serde_json::from_str(data_line).ok()
+}
+
+/// Reject malformed AI payloads without including upstream data in the error.
+pub fn validate_sse_record_json(data: &str) -> Result<(), AiSurfaceFinalizeError> {
+    if data.trim().is_empty() || data.trim() == "[DONE]" {
+        return Ok(());
+    }
+    serde_json::from_str::<Value>(data)
+        .map(|_| ())
+        .map_err(|_| AiSurfaceFinalizeError::new("malformed JSON in upstream SSE event"))
+}
+
+/// Adapt a framed record to legacy provider decoders without splitting its
+/// joined JSON across physical lines. An explicit payload type wins over event.
+pub fn sse_record_data_line(event: Option<&str>, data: &str) -> Vec<u8> {
+    let mut line = b"data: ".to_vec();
+    if let Ok(mut value) = serde_json::from_str::<Value>(data) {
+        if let (Some(object), Some(event)) = (value.as_object_mut(), event) {
+            object
+                .entry("type")
+                .or_insert_with(|| Value::String(event.to_string()));
+        }
+        line.extend(serde_json::to_vec(&value).expect("JSON value serialization cannot fail"));
+    } else {
+        // Includes [DONE]; AI event consumers validate JSON before adapting it.
+        line.extend_from_slice(data.as_bytes());
+    }
+    line.push(b'\n');
+    line
 }
 
 pub fn unsupported_stream_event_message(payload: &Value) -> String {
@@ -473,7 +503,7 @@ pub fn map_openai_finish_reason_to_claude(value: Option<&str>) -> &'static str {
     match value {
         Some("length") => "max_tokens",
         Some("tool_calls") | Some("function_call") => "tool_use",
-        Some("content_filter") => "content_filtered",
+        Some("content_filter") => "refusal",
         _ => "end_turn",
     }
 }

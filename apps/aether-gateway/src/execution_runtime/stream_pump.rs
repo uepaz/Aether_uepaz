@@ -3,6 +3,7 @@ use std::future::Future;
 use std::io::Error as IoError;
 use std::time::{Duration, Instant};
 
+use aether_ai_formats::formats::shared::sse_framing::SseEventFramer;
 use aether_contracts::{
     ExecutionError, ExecutionErrorKind, ExecutionPhase, ExecutionResponseObservation,
     ExecutionStreamTerminalSummary, ExecutionTelemetry, StreamFrame, StreamFramePayload,
@@ -32,7 +33,7 @@ use crate::execution_runtime::transport::{
 use crate::execution_runtime::DirectUpstreamStreamExecution;
 use crate::GatewayError;
 
-const STREAM_USAGE_OBSERVER_MAX_LINE_BYTES: usize = 1024 * 1024;
+const STREAM_USAGE_OBSERVER_MAX_EVENT_BYTES: usize = 1024 * 1024;
 const UPSTREAM_STREAM_READ_ERROR_MESSAGE: &str = "Upstream response stream failed";
 
 fn upstream_stream_error_category(response: &DirectUpstreamResponse) -> &'static str {
@@ -98,7 +99,7 @@ pub(super) fn build_timed_direct_execution_frame_stream(
             maybe_build_provider_private_stream_normalizer(Some(&observer_context));
         let mut stream_terminal_observer = StreamingStandardTerminalObserver::default();
         let mut stream_completion = ClientVisibleStreamCompletionTracker::default();
-        let mut observer_buffered = Vec::new();
+        let mut observer_buffered = SseEventFramer::new(STREAM_USAGE_OBSERVER_MAX_EVENT_BYTES);
 
         if should_buffer_non_stream_response(
             &headers,
@@ -335,14 +336,14 @@ pub(super) fn build_timed_direct_execution_frame_stream(
                         if stream_completion.successful_completion()
                             || (!stream_completion.observed_terminal()
                                 && stream_terminal_observer.latest_summary().is_some_and(|summary| {
-                                summary.observed_finish && summary.parser_error.is_none()
+                                summary.observed_finish && !summary.has_execution_error()
                                     && summary.finish_reason.as_deref() != Some("error")
                             }))
                         {
                             break;
                         }
                         if stream_terminal_observer.latest_summary().is_some_and(|summary| {
-                            summary.observed_finish && summary.parser_error.is_some()
+                            summary.observed_finish && summary.has_execution_error()
                         }) {
                             // The terminal summary carries the original provider failure.
                             break;
@@ -740,7 +741,32 @@ fn maybe_bridge_non_sse_sync_json_to_stream(
     let body_json: Value = serde_json::from_slice(decoded_body_bytes.as_ref()).map_err(|_err| {
         GatewayError::Internal("execution runtime response JSON decode failed".to_string())
     })?;
-    let client_api_format = report_context
+    let mut bridge_context = report_context.clone();
+    if matches!(
+        provider_api_format,
+        "openai:chat"
+            | "openai:responses"
+            | "openai:responses:compact"
+            | "claude:messages"
+            | "gemini:generate_content"
+    ) {
+        // This pump emits provider frames. The execution consumer still runs
+        // the provider-to-client rewriter after receiving our SSE headers.
+        // Translating here as well would feed client events into its provider
+        // parser, losing content or falsely reporting a truncated stream.
+        if let Some(object) = bridge_context.as_object_mut() {
+            object.insert(
+                "client_api_format".into(),
+                Value::String(provider_api_format.into()),
+            );
+            object.insert("needs_conversion".into(), Value::Bool(false));
+            // The outer consumer applies client compatibility once. Running
+            // same-format edits here would flatten ordered typed Chat parts
+            // before the provider-to-client parser can read them.
+            object.insert("_aether_provider_frames_only".into(), Value::Bool(true));
+        }
+    }
+    let client_api_format = bridge_context
         .get("client_api_format")
         .and_then(Value::as_str)
         .unwrap_or(provider_api_format);
@@ -748,7 +774,7 @@ fn maybe_bridge_non_sse_sync_json_to_stream(
         &body_json,
         provider_api_format,
         client_api_format,
-        Some(report_context),
+        Some(&bridge_context),
     )
 }
 
@@ -779,42 +805,60 @@ fn observe_stream_chunk(
     observer: &mut StreamingStandardTerminalObserver,
     report_context: &Value,
     private_stream_normalizer: Option<&mut crate::ai_serving::ProviderPrivateStreamNormalizer<'_>>,
-    observer_buffered: &mut Vec<u8>,
+    observer_buffered: &mut SseEventFramer,
     chunk: &[u8],
 ) {
-    let normalized = if let Some(normalizer) = private_stream_normalizer {
+    if observer
+        .latest_summary()
+        .and_then(|summary| summary.parser_error.as_deref())
+        .is_some()
+    {
+        return;
+    }
+    if let Some(normalizer) = private_stream_normalizer {
         match normalizer.push_chunk(chunk) {
-            Ok(normalized) => normalized,
+            Ok(normalized) => {
+                observe_normalized_bytes(observer, report_context, observer_buffered, &normalized)
+            }
             Err(_err) => {
                 observer.disable_with_error("provider stream normalization failed");
-                return;
+                observer_buffered.disable();
             }
         }
     } else {
-        chunk.to_vec()
-    };
-
-    observe_normalized_bytes(observer, report_context, observer_buffered, &normalized);
+        observe_normalized_bytes(observer, report_context, observer_buffered, chunk);
+    }
 }
 
 fn finalize_stream_terminal_summary(
     observer: &mut StreamingStandardTerminalObserver,
     report_context: &Value,
     private_stream_normalizer: Option<&mut crate::ai_serving::ProviderPrivateStreamNormalizer<'_>>,
-    observer_buffered: &mut Vec<u8>,
+    observer_buffered: &mut SseEventFramer,
 ) -> Option<ExecutionStreamTerminalSummary> {
     if let Some(normalizer) = private_stream_normalizer {
         match normalizer.finish() {
             Ok(flushed) => {
                 observe_normalized_bytes(observer, report_context, observer_buffered, &flushed)
             }
-            Err(_err) => observer.disable_with_error("provider stream normalization failed"),
+            Err(_err) => {
+                observer.disable_with_error("provider stream normalization failed");
+                observer_buffered.disable();
+            }
         }
     }
 
-    if !observer_buffered.is_empty() {
-        let line = std::mem::take(observer_buffered);
-        if let Err(_err) = observer.push_line(report_context, line) {
+    if observer
+        .latest_summary()
+        .and_then(|summary| summary.parser_error.as_deref())
+        .is_none()
+    {
+        if observer_buffered
+            .finish(|event| {
+                observer.push_sse_event(report_context, event.event.as_deref(), &event.data)
+            })
+            .is_err()
+        {
             observer.disable_with_error("stream usage parsing failed");
         }
     }
@@ -831,7 +875,7 @@ fn finalize_stream_terminal_summary(
 fn observe_normalized_bytes(
     observer: &mut StreamingStandardTerminalObserver,
     report_context: &Value,
-    observer_buffered: &mut Vec<u8>,
+    observer_buffered: &mut SseEventFramer,
     normalized: &[u8],
 ) {
     if normalized.is_empty()
@@ -843,31 +887,16 @@ fn observe_normalized_bytes(
         return;
     }
 
-    let mut remaining = normalized;
-    while !remaining.is_empty() {
-        let line_part_len = remaining
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(remaining.len(), |index| index + 1);
-        if observer_buffered.len().saturating_add(line_part_len)
-            > STREAM_USAGE_OBSERVER_MAX_LINE_BYTES
-        {
-            observer.disable_with_error(format!(
-                "stream usage event exceeded {STREAM_USAGE_OBSERVER_MAX_LINE_BYTES} bytes"
-            ));
-            observer_buffered.clear();
-            return;
-        }
-        observer_buffered.extend_from_slice(&remaining[..line_part_len]);
-        remaining = &remaining[line_part_len..];
-        if observer_buffered.last() == Some(&b'\n') {
-            let line = std::mem::take(observer_buffered);
-            if let Err(_err) = observer.push_line(report_context, line) {
-                observer.disable_with_error("stream usage parsing failed");
-                observer_buffered.clear();
-                return;
-            }
-        }
+    if let Err(error) = observer_buffered.push_chunk(normalized, |event| {
+        observer.push_sse_event(report_context, event.event.as_deref(), &event.data)
+    }) {
+        // Observation must never alter or terminate the native byte stream.
+        let message = if error.0.starts_with("SSE event exceeded") {
+            format!("stream usage event exceeded {STREAM_USAGE_OBSERVER_MAX_EVENT_BYTES} bytes")
+        } else {
+            "stream usage parsing failed".to_string()
+        };
+        observer.disable_with_error(message);
     }
 }
 
@@ -896,7 +925,7 @@ mod tests {
     use super::{
         build_direct_execution_frame_stream, encode_error_frame, observe_normalized_bytes,
         should_buffer_non_stream_response, should_treat_upstream_response_as_stream,
-        STREAM_USAGE_OBSERVER_MAX_LINE_BYTES, UPSTREAM_STREAM_READ_ERROR_MESSAGE,
+        SseEventFramer, STREAM_USAGE_OBSERVER_MAX_EVENT_BYTES, UPSTREAM_STREAM_READ_ERROR_MESSAGE,
     };
     use crate::ai_serving::api::StreamingStandardTerminalObserver;
     use crate::execution_runtime::transport::{
@@ -1039,24 +1068,66 @@ mod tests {
     }
 
     #[test]
-    fn oversized_usage_line_disables_observation_without_retaining_the_line() {
+    fn usage_observer_frames_multiline_records_across_byte_chunks() {
+        let context = serde_json::json!({
+            "provider_api_format": "openai:responses",
+            "client_api_format": "openai:responses",
+        });
+        let source = "\u{feff}: ping\nevent: stale\n\nevent: response.completed\ndata: {\"response\":{\"id\":\"r\",\"object\":\"response\",\ndata: \"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n";
+        for ending in ["\n", "\r\n", "\r"] {
+            let bytes = source.replace('\n', ending).into_bytes();
+            let mut observer = StreamingStandardTerminalObserver::default();
+            let mut buffered = SseEventFramer::new(STREAM_USAGE_OBSERVER_MAX_EVENT_BYTES);
+            for byte in &bytes {
+                observe_normalized_bytes(&mut observer, &context, &mut buffered, &[*byte]);
+            }
+            let summary = observer
+                .finish(&context)
+                .expect("observer should finish")
+                .expect("summary");
+            let summary = serde_json::to_value(summary).unwrap();
+            assert_eq!(summary["standardized_usage"]["input_tokens"], 7);
+            assert_eq!(summary["standardized_usage"]["output_tokens"], 3);
+        }
+    }
+
+    #[test]
+    fn malformed_usage_observation_is_bounded_and_does_not_echo_payload() {
+        let context = serde_json::json!({"provider_api_format":"openai:chat", "client_api_format":"openai:chat"});
+        let mut observer = StreamingStandardTerminalObserver::default();
+        let mut buffered = SseEventFramer::new(STREAM_USAGE_OBSERVER_MAX_EVENT_BYTES);
+        observe_normalized_bytes(
+            &mut observer,
+            &context,
+            &mut buffered,
+            b"data: {private-prompt-broken\n\n",
+        );
+        observe_normalized_bytes(&mut observer, &context, &mut buffered, b"data: [DONE]\n\n");
+        let summary = observer.latest_summary().unwrap();
+        let error = summary.parser_error.as_deref().unwrap();
+        assert!(!error.contains("private-prompt"));
+        assert_eq!(buffered.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn oversized_usage_event_disables_observation_without_retaining_the_event() {
         let mut observer = StreamingStandardTerminalObserver::default();
         let report_context = serde_json::json!({
             "provider_api_format": "claude:messages",
             "client_api_format": "claude:messages",
         });
-        let mut buffered = Vec::new();
-        let oversized = vec![b'x'; STREAM_USAGE_OBSERVER_MAX_LINE_BYTES + 1];
+        let mut buffered = SseEventFramer::new(STREAM_USAGE_OBSERVER_MAX_EVENT_BYTES);
+        let oversized = vec![b'x'; STREAM_USAGE_OBSERVER_MAX_EVENT_BYTES + 1];
 
         observe_normalized_bytes(&mut observer, &report_context, &mut buffered, &oversized);
 
-        assert!(buffered.is_empty());
+        assert_eq!(buffered.buffered_bytes(), 0);
         assert!(observer
             .latest_summary()
             .and_then(|summary| summary.parser_error.as_deref())
             .is_some_and(|error| error.contains("stream usage event exceeded")));
         observe_normalized_bytes(&mut observer, &report_context, &mut buffered, b"ignored");
-        assert!(buffered.is_empty());
+        assert_eq!(buffered.buffered_bytes(), 0);
     }
 
     #[tokio::test]
@@ -1419,6 +1490,66 @@ mod tests {
             first_telemetry_idx < first_data_idx,
             "first telemetry frame should be emitted before the first data frame"
         );
+    }
+
+    #[test]
+    fn buffered_standard_json_stays_in_provider_protocol_until_execution_rewrite() {
+        use serde_json::json;
+        let headers = BTreeMap::from([("content-type".into(), "application/json".into())]);
+        for (provider, response) in [
+            (
+                "openai:chat",
+                json!({
+                    "id":"c", "model":"m", "choices":[{"index":0,"message":{
+                        "role":"assistant","content":"visible answer","reasoning_text":"readable thought"
+                    },"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3}
+                }),
+            ),
+            (
+                "claude:messages",
+                json!({
+                    "id":"m", "type":"message", "role":"assistant", "model":"m",
+                    "content":[{"type":"thinking","thinking":"readable thought","signature":""},
+                               {"type":"text","text":"visible answer"}],
+                    "stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":3}
+                }),
+            ),
+        ] {
+            for client in ["gemini:generate_content", "openai:responses"] {
+                let context = json!({
+                    "provider_api_format":provider,"client_api_format":client,"needs_conversion":true,
+                    "original_request_body":{"generationConfig":{"thinkingConfig":{"includeThoughts":true}}}
+                });
+                let body = serde_json::to_vec(&response).unwrap();
+                let bridged = super::maybe_bridge_non_sse_sync_json_to_stream(
+                    200, &headers, &body, provider, &context,
+                )
+                .unwrap()
+                .unwrap();
+                let provider_wire = String::from_utf8(bridged.sse_body.clone()).unwrap();
+                assert!(provider_wire.contains(if provider == "openai:chat" {
+                    "chat.completion.chunk"
+                } else {
+                    "message_stop"
+                }));
+                let mut rewriter =
+                    crate::ai_serving::api::maybe_build_stream_response_rewriter(Some(&context))
+                        .unwrap();
+                let mut emitted = rewriter.push_chunk(&bridged.sse_body).unwrap();
+                emitted.extend(rewriter.finish().unwrap());
+                let emitted = String::from_utf8(emitted).unwrap();
+                assert!(emitted.contains("visible answer"), "{provider} -> {client}");
+                assert!(
+                    emitted.contains("readable thought"),
+                    "{provider} -> {client}"
+                );
+                assert!(emitted.contains(if client == "openai:responses" {
+                    "response.completed"
+                } else {
+                    "finishReason"
+                }));
+            }
+        }
     }
 
     #[tokio::test]

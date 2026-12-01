@@ -1,3 +1,4 @@
+use aether_ai_formats::api::build_core_error_body_for_client_format_with_status;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::Error as IoError;
@@ -11,7 +12,6 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::ai_serving::api::{
-    build_core_error_body_for_client_format,
     build_local_gemini_files_stream_attempt_source_for_kind,
     build_local_gemini_files_sync_attempt_source_for_kind,
     build_local_image_stream_attempt_source_for_kind,
@@ -1038,11 +1038,12 @@ fn standard_text_sync_heartbeat_error_body(
     status_code: u16,
     message: &str,
 ) -> Vec<u8> {
-    let mut body = build_core_error_body_for_client_format(
+    let mut body = build_core_error_body_for_client_format_with_status(
         client_api_format,
         message,
         Some("upstream_error"),
         standard_text_sync_heartbeat_error_kind(status_code),
+        Some(status_code),
     )
     .unwrap_or_else(|| {
         json!({
@@ -1072,16 +1073,7 @@ fn standard_text_sync_heartbeat_error_body(
 }
 
 fn standard_text_sync_heartbeat_error_kind(status_code: u16) -> LocalCoreSyncErrorKind {
-    match status_code {
-        400 => LocalCoreSyncErrorKind::InvalidRequest,
-        401 => LocalCoreSyncErrorKind::Authentication,
-        403 => LocalCoreSyncErrorKind::PermissionDenied,
-        404 => LocalCoreSyncErrorKind::NotFound,
-        413 => LocalCoreSyncErrorKind::RequestTooLarge,
-        429 => LocalCoreSyncErrorKind::RateLimit,
-        503 => LocalCoreSyncErrorKind::Overloaded,
-        _ => LocalCoreSyncErrorKind::ServerError,
-    }
+    LocalCoreSyncErrorKind::from_http_status(status_code)
 }
 
 fn build_openai_image_sync_heartbeat_shell_response(

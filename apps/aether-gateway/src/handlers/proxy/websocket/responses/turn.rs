@@ -1350,8 +1350,10 @@ impl ResponsesProviderAttempt {
         let report_context = self.lifecycle.report_context().unwrap_or(&fallback_context);
         let mut summary = self.observer.finish(report_context);
         if let Some(reason) = facts.forced_error() {
-            if summary.parser_error.is_none() {
+            if !summary.has_execution_error() {
                 summary.parser_error = Some(reason.to_string());
+                summary.parser_error_kind =
+                    Some(aether_contracts::ExecutionStreamErrorKind::ExecutionFailure);
             }
         }
         // 只有作废账单的那一侧才把摘要改写成 cancelled。provider 终态已到达时
@@ -1822,6 +1824,7 @@ mod tests {
         let summary = observer.finish(&report_context);
         let usage = summary
             .standardized_usage
+            .as_ref()
             .expect("response.completed usage must reach the terminal summary");
         assert_eq!(usage.input_tokens, 3);
         assert_eq!(usage.output_tokens, 5);
@@ -1876,6 +1879,7 @@ mod tests {
         assert!(summary.parser_error.is_none());
         let usage = summary
             .standardized_usage
+            .as_ref()
             .expect("incomplete usage must reach the terminal summary");
         assert_eq!(usage.input_tokens, 4);
         assert_eq!(usage.output_tokens, 7);
@@ -1886,7 +1890,8 @@ mod tests {
             facts,
             report_represents_failure: true,
             observed_finish: summary.observed_finish,
-            has_parser_error: summary.parser_error.is_some(),
+            has_parser_error: summary.has_execution_error(),
+            observation_failed: summary.observation_failed(),
         });
         assert_eq!(settlement.status_code, 200);
         assert_eq!(settlement.billing, AttemptBilling::Billed);
@@ -1968,7 +1973,8 @@ mod tests {
             facts,
             report_represents_failure: false,
             observed_finish: summary.observed_finish,
-            has_parser_error: summary.parser_error.is_some(),
+            has_parser_error: summary.has_execution_error(),
+            observation_failed: summary.observation_failed(),
         });
         assert_eq!(settlement.billing, AttemptBilling::Billed);
         assert_eq!(settlement.status_code, 200);
@@ -2001,6 +2007,7 @@ mod tests {
             report_represents_failure: false,
             observed_finish: false,
             has_parser_error: false,
+            observation_failed: false,
         });
 
         assert_eq!(settlement.billing, AttemptBilling::Void);
@@ -2079,6 +2086,7 @@ mod tests {
             report_represents_failure: true,
             observed_finish: false,
             has_parser_error: false,
+            observation_failed: false,
         });
 
         assert_eq!(settlement.status_code, 500);
@@ -2097,6 +2105,7 @@ mod tests {
             report_represents_failure: false,
             observed_finish: false,
             has_parser_error: false,
+            observation_failed: false,
         });
 
         assert_eq!(settlement.status_code, 499);

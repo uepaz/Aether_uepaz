@@ -287,8 +287,9 @@ pub(crate) struct AttemptSettlementInputs {
     pub(crate) report_represents_failure: bool,
     /// 终态摘要里是否观察到了 finish。
     pub(crate) observed_finish: bool,
-    /// 终态摘要里是否带解析错误。
+    /// The summary contains an execution failure, excluding observation diagnostics.
     pub(crate) has_parser_error: bool,
+    pub(crate) observation_failed: bool,
 }
 
 /// 结算动作。
@@ -314,12 +315,13 @@ pub(crate) const fn classify_attempt_settlement(
         report_represents_failure,
         observed_finish,
         has_parser_error,
+        observation_failed,
     } = inputs;
 
     let void = attempt_billing_is_void(facts);
     let status_code = attempt_status_code(facts);
     let failed = !void && report_represents_failure;
-    let missing_terminal = !void && !observed_finish;
+    let missing_terminal = !void && !observed_finish && !observation_failed;
     let projects_provider_failure = !void
         && (status_code >= 400
             || facts.forced_error().is_some()
@@ -777,7 +779,8 @@ impl ExecutionAttemptLifecycle {
             facts,
             report_represents_failure: stream_report_represents_failure(&payload),
             observed_finish: terminal_summary.observed_finish,
-            has_parser_error: terminal_summary.parser_error.is_some(),
+            has_parser_error: terminal_summary.has_execution_error(),
+            observation_failed: terminal_summary.observation_failed(),
         });
 
         // 1. usage terminal
@@ -834,7 +837,7 @@ impl ExecutionAttemptLifecycle {
         // 2. candidate terminal
         let (error_type, error_message) = candidate_error_fields(
             settlement.candidate_error,
-            terminal_summary.parser_error.as_deref(),
+            terminal_summary.execution_error_message(),
             reason,
         );
         let candidate_state = state.clone();
@@ -882,7 +885,7 @@ impl ExecutionAttemptLifecycle {
                     }
                     AttemptProviderEffect::ProviderFailure => {
                         let response_text = provider_error_body
-                            .or(terminal_summary.parser_error.as_deref())
+                            .or(terminal_summary.execution_error_message())
                             .unwrap_or(reason);
                         let mut effect = LocalStreamFailureEffect::new(
                             settlement.status_code,
@@ -1005,7 +1008,29 @@ mod tests {
             report_represents_failure,
             observed_finish,
             has_parser_error,
+            observation_failed: false,
         })
+    }
+
+    #[test]
+    fn observation_failure_does_not_penalize_native_provider_settlement() {
+        let settled = classify_attempt_settlement(AttemptSettlementInputs {
+            facts: AttemptTerminalFacts {
+                provider: terminal(200),
+                delivery: AttemptClientDelivery::Complete,
+            },
+            report_represents_failure: false,
+            observed_finish: false,
+            has_parser_error: false,
+            observation_failed: true,
+        });
+        assert_eq!(settled.candidate_status, AttemptCandidateStatus::Success);
+        assert_eq!(settled.candidate_error, AttemptCandidateError::None);
+        assert_eq!(
+            settled.provider_effect,
+            AttemptProviderEffect::ProviderSuccess
+        );
+        assert_eq!(settled.billing, AttemptBilling::Billed);
     }
 
     const fn terminal(status_code: u16) -> AttemptProviderOutcome {

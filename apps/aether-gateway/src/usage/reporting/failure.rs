@@ -134,7 +134,7 @@ pub(crate) fn stream_analytics_context(
     if payload
         .terminal_summary
         .as_ref()
-        .is_some_and(|summary| summary.parser_error.is_some())
+        .is_some_and(|summary| summary.has_execution_error())
     {
         return with_analytics_failure(
             Some(&Value::Object(object)),

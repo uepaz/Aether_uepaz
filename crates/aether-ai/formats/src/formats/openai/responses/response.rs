@@ -32,6 +32,14 @@ pub fn from(body: &Value, _ctx: &FormatContext) -> Option<CanonicalResponse> {
 }
 
 pub fn to(response: &CanonicalResponse, ctx: &FormatContext) -> Option<Value> {
+    if !crate::formats::shared::citations::response_citations_fit_openai(response, false) {
+        return None;
+    }
+    // The official Responses JSON message schema has only text and refusal;
+    // output audio is available through the distinct streaming audio events.
+    if crate::formats::openai::chat::audio::response_has_output_audio(response) {
+        return None;
+    }
     let report_context = ctx.report_context_value();
     let response = try_to_raw(response, &report_context, false)?;
     record_converted_response_history(&report_context, &response);
@@ -39,6 +47,12 @@ pub fn to(response: &CanonicalResponse, ctx: &FormatContext) -> Option<Value> {
 }
 
 pub fn to_compact(response: &CanonicalResponse, ctx: &FormatContext) -> Option<Value> {
+    if !crate::formats::shared::citations::response_citations_fit_openai(response, false) {
+        return None;
+    }
+    if crate::formats::openai::chat::audio::response_has_output_audio(response) {
+        return None;
+    }
     try_to_raw(response, &ctx.report_context_value(), true)
 }
 
@@ -331,16 +345,18 @@ fn try_to_raw(
                         input,
                         extensions,
                     );
-                    if let Some((namespace, _)) = namespaced_tool {
-                        if let Some(item) = item.as_object_mut() {
-                            if namespace_tool_aliases.is_wrapped_custom(name) {
-                                let text = crate::formats::openai::namespace::wrapped_custom_input(
-                                    item.get("arguments")?.as_str()?,
-                                )?;
-                                item.remove("arguments");
-                                item.insert("type".into(), "custom_tool_call".into());
-                                item.insert("input".into(), text.into());
-                            }
+                    if let Some(item) = item.as_object_mut() {
+                        if namespace_tool_aliases.is_wrapped_custom(name)
+                            && item.get("type").and_then(Value::as_str) == Some("function_call")
+                        {
+                            let text = crate::formats::openai::namespace::wrapped_custom_input(
+                                item.get("arguments")?.as_str()?,
+                            )?;
+                            item.remove("arguments");
+                            item.insert("type".into(), "custom_tool_call".into());
+                            item.insert("input".into(), text.into());
+                        }
+                        if let Some((namespace, _)) = namespaced_tool {
                             item.insert(
                                 "namespace".to_string(),
                                 Value::String(namespace.to_string()),
@@ -374,15 +390,27 @@ fn try_to_raw(
                     ),
                 );
                 item.insert("call_id".to_string(), Value::String(tool_use_id.clone()));
-                item.insert(
-                    "output".to_string(),
+                let result_output = if crate::protocol::canonical::is_gemini_tool_result(extensions)
+                {
+                    let (payload, extra) = super::request::responses_tool_result_payload(
+                        result_output.as_ref(),
+                        content_text.as_deref(),
+                        *is_error,
+                        extensions,
+                    )?;
+                    if !extra.is_empty() {
+                        return None;
+                    }
+                    payload
+                } else {
                     encode_tool_result_error(
                         result_output.clone().unwrap_or_else(|| {
                             Value::String(content_text.clone().unwrap_or_default())
                         }),
                         *is_error,
-                    ),
-                );
+                    )
+                };
+                item.insert("output".to_string(), result_output);
                 let extension_fields = openai_responses_item_extension_object(extensions, &item);
                 item.extend(extension_fields);
                 output.push(Value::Object(item));

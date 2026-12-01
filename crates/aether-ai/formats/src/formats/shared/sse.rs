@@ -5,7 +5,10 @@ use crate::formats::shared::AiSurfaceFinalizeError;
 pub fn map_claude_stop_reason(stop_reason: Option<&str>, has_tool_calls: bool) -> Option<String> {
     let mapped = match stop_reason {
         Some("end_turn") | Some("stop_sequence") => Some("stop".to_string()),
-        Some("max_tokens") => Some("length".to_string()),
+        Some("max_tokens") | Some("model_context_window_exceeded") => Some("length".to_string()),
+        Some("refusal") | Some("content_filter") | Some("content_filtered") => {
+            Some("content_filter".to_string())
+        }
         Some("tool_use") => Some("tool_calls".to_string()),
         Some("pause_turn") => Some("stop".to_string()),
         Some(other) if !other.trim().is_empty() => Some(other.to_string()),

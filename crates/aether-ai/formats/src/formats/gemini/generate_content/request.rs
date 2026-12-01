@@ -1,28 +1,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::{
     formats::{
         context::FormatContext,
+        openai::namespace::gemini_tool_name,
         openai::shared::{
             map_openai_reasoning_effort_to_gemini_budget,
             map_thinking_budget_to_openai_reasoning_effort,
         },
         shared::model_directives::{
-            gemini_model_supports_mixed_tools, gemini_model_uses_thinking_level, ReasoningEffort,
+            ReasoningEffort, gemini_minimum_thinking_budget, gemini_model_supports_mixed_tools,
+            gemini_model_uses_thinking_level,
         },
     },
     protocol::canonical::{
-        apply_gemini_request_extensions, canonical_extension_object_mut,
+        CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalResponseFormat,
+        CanonicalRole, CanonicalToolChoice, CanonicalToolDefinition,
+        OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE, apply_gemini_request_extensions,
+        canonical_extension_object_mut, canonical_instruction_reminder,
         canonical_openai_reasoning_effort, extract_gemini_model_from_path,
         gemini_contents_to_canonical_messages, gemini_extensions, gemini_generation_config,
         gemini_generation_config_extra, gemini_google_search_grounding,
         gemini_response_format_to_canonical, gemini_system_to_canonical_instructions,
         gemini_thinking_to_canonical, gemini_tool_choice_to_canonical, gemini_tools_to_canonical,
-        gemini_value_by_case, is_cross_format_tool_result, CanonicalContentBlock, CanonicalMessage,
-        CanonicalRequest, CanonicalResponseFormat, CanonicalRole, CanonicalToolChoice,
-        CanonicalToolDefinition, OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE,
+        gemini_value_by_case, is_cross_format_tool_result,
     },
 };
 
@@ -310,7 +313,8 @@ fn canonical_to_gemini_request_body(
     if let Some(system_instruction) = canonical_system_instruction(canonical) {
         output.insert("systemInstruction".to_string(), system_instruction);
     }
-    if let Some(generation_config) = canonical_generation_config_to_gemini(canonical, mapped_model)
+    if let Some(generation_config) =
+        canonical_generation_config_to_gemini(canonical, mapped_model, preserve_tool_schemas)
     {
         output.insert("generationConfig".to_string(), generation_config);
     }
@@ -340,6 +344,37 @@ fn canonical_system_instruction(canonical: &CanonicalRequest) -> Option<Value> {
 }
 
 fn canonical_messages_to_gemini_contents(messages: &[CanonicalMessage]) -> Option<Vec<Value>> {
+    let normalized = messages
+        .iter()
+        .any(|message| {
+            matches!(
+                message.role,
+                CanonicalRole::System | CanonicalRole::Developer
+            )
+        })
+        .then(|| {
+            messages
+                .iter()
+                .map(|message| {
+                    if matches!(
+                        message.role,
+                        CanonicalRole::System | CanonicalRole::Developer
+                    ) {
+                        CanonicalMessage {
+                            role: CanonicalRole::User,
+                            content: vec![CanonicalContentBlock::Text {
+                                text: canonical_instruction_reminder(message),
+                                extensions: BTreeMap::new(),
+                            }],
+                            extensions: BTreeMap::new(),
+                        }
+                    } else {
+                        message.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+    let messages = normalized.as_deref().unwrap_or(messages);
     let mut contents = Vec::new();
     let mut tool_name_by_id = BTreeMap::new();
     let mut pending_tool_use_ids = Vec::new();
@@ -489,9 +524,20 @@ fn canonical_block_to_gemini_part(
     is_first_tool_use: bool,
 ) -> Option<Option<Value>> {
     match block {
-        CanonicalContentBlock::Text { text, .. } => Some(Some(json!({ "text": text }))),
+        CanonicalContentBlock::Text { text, extensions } => {
+            let mut part = json!({"text":text});
+            if let Some(signature) =
+                crate::provider_compat::gemini_signature::extension_signature(extensions)
+            {
+                part["thoughtSignature"] = json!(signature);
+            }
+            Some(Some(part))
+        }
         CanonicalContentBlock::Thinking {
-            text, signature, ..
+            text,
+            signature,
+            extensions,
+            ..
         } => {
             if text.trim().is_empty() {
                 return Some(None);
@@ -499,7 +545,10 @@ fn canonical_block_to_gemini_part(
             let mut part = Map::new();
             part.insert("text".to_string(), Value::String(text.clone()));
             part.insert("thought".to_string(), Value::Bool(true));
-            if let Some(signature) = signature.as_ref().filter(|value| !value.is_empty()) {
+            if let Some(signature) = signature
+                .as_ref()
+                .filter(|value| !value.is_empty() && extensions.contains_key("gemini"))
+            {
                 part.insert(
                     "thoughtSignature".to_string(),
                     Value::String(signature.clone()),
@@ -547,7 +596,7 @@ fn canonical_block_to_gemini_part(
             let mut part = json!({
                 "functionCall": {
                     "id": id,
-                    "name": name,
+                    "name": gemini_tool_name(name),
                     "args": gemini_function_args(input),
                 }
             });
@@ -575,15 +624,16 @@ fn canonical_block_to_gemini_part(
             name,
             output,
             content_text,
-            ..
+            is_error,
+            extensions,
         } => Some(Some(json!({
-            "functionResponse": {
-                "id": tool_use_id,
-                "name": name.clone()
+            "functionResponse": crate::protocol::canonical::canonical_tool_result_to_gemini_function_response(
+                tool_use_id,
+                &gemini_tool_name(&name.clone()
                     .or_else(|| tool_name_by_id.get(tool_use_id).cloned())
-                    .unwrap_or_else(|| tool_use_id.clone()),
-                "response": gemini_function_response(output.as_ref(), content_text.as_deref()),
-            }
+                    .unwrap_or_else(|| tool_use_id.clone())),
+                output.as_ref(), content_text.as_deref(), *is_error, extensions,
+            )?
         }))),
         CanonicalContentBlock::Unknown { .. } => Some(None),
     }
@@ -613,6 +663,7 @@ fn canonical_media_to_gemini_part(
 fn canonical_generation_config_to_gemini(
     canonical: &CanonicalRequest,
     mapped_model: &str,
+    private_schema: bool,
 ) -> Option<Value> {
     let mut generation_config = Map::new();
     if let Some(value) = canonical.generation.max_tokens {
@@ -627,7 +678,7 @@ fn canonical_generation_config_to_gemini(
     if let Some(value) = canonical.generation.top_k {
         generation_config.insert("topK".to_string(), Value::from(value));
     }
-    if let Some(value) = canonical.generation.n.filter(|value| *value > 1) {
+    if let Some(value) = canonical.generation.n {
         generation_config.insert("candidateCount".to_string(), Value::from(value));
     }
     if let Some(value) = canonical.generation.seed {
@@ -640,7 +691,11 @@ fn canonical_generation_config_to_gemini(
         );
     }
     if let Some(response_format) = &canonical.response_format {
-        apply_response_format_to_gemini_generation_config(&mut generation_config, response_format);
+        apply_response_format_to_gemini_generation_config(
+            &mut generation_config,
+            response_format,
+            private_schema,
+        );
     }
     if let Some(thinking_config) = canonical.thinking.as_ref().and_then(|thinking| {
         thinking
@@ -663,6 +718,8 @@ fn gemini_thinking_config_from_reasoning(
     effort: Option<&str>,
     budget_tokens: Option<u64>,
 ) -> Option<Value> {
+    let disabled = effort.and_then(ReasoningEffort::parse) == Some(ReasoningEffort::None)
+        || (effort.is_none() && budget_tokens == Some(0));
     if gemini_model_uses_thinking_level(mapped_model) {
         let level = effort
             .and_then(ReasoningEffort::parse)
@@ -671,9 +728,9 @@ fn gemini_thinking_config_from_reasoning(
                     .map(map_thinking_budget_to_openai_reasoning_effort)
                     .and_then(ReasoningEffort::parse)
             })
-            .map(ReasoningEffort::as_gemini_level_value)?;
+            .map(|effort| effort.as_gemini_level_value_for_model(mapped_model))?;
         return Some(json!({
-            "includeThoughts": true,
+            "includeThoughts": !disabled,
             "thinkingLevel": level,
         }));
     }
@@ -681,14 +738,15 @@ fn gemini_thinking_config_from_reasoning(
     let budget =
         budget_tokens.or_else(|| effort.and_then(map_openai_reasoning_effort_to_gemini_budget))?;
     Some(json!({
-        "includeThoughts": true,
-        "thinkingBudget": budget,
+        "includeThoughts": !disabled,
+        "thinkingBudget": gemini_minimum_thinking_budget(mapped_model, budget),
     }))
 }
 
 fn apply_response_format_to_gemini_generation_config(
     generation_config: &mut Map<String, Value>,
     response_format: &CanonicalResponseFormat,
+    private_schema: bool,
 ) {
     match response_format.format_type.as_str() {
         "json_schema" => {
@@ -703,12 +761,16 @@ fn apply_response_format_to_gemini_generation_config(
                 .cloned()
                 .or_else(|| response_format.json_schema.clone())
             {
-                let mut schema = schema;
-                clean_gemini_schema(&mut schema);
-                generation_config.insert("responseSchema".to_string(), schema);
+                if private_schema {
+                    let mut schema = schema;
+                    clean_gemini_schema(&mut schema);
+                    generation_config.insert("responseSchema".to_string(), schema);
+                } else {
+                    generation_config.insert("responseJsonSchema".to_string(), schema);
+                }
             }
         }
-        "json_object" => {
+        "json_object" | "json_value" => {
             generation_config.insert(
                 "responseMimeType".to_string(),
                 Value::String("application/json".to_string()),
@@ -905,7 +967,10 @@ fn canonical_tool_to_gemini_declaration(
     preserve_tool_schema: bool,
 ) -> Value {
     let mut declaration = Map::new();
-    declaration.insert("name".to_string(), Value::String(tool.name.clone()));
+    declaration.insert(
+        "name".to_string(),
+        Value::String(gemini_tool_name(&tool.name)),
+    );
     if let Some(description) = &tool.description {
         declaration.insert(
             "description".to_string(),
@@ -919,16 +984,14 @@ fn canonical_tool_to_gemini_declaration(
         .and_then(|value| value.get("raw_parameters"))
         .cloned();
     declaration.insert(
-        "parameters".to_string(),
+        if preserve_tool_schema || raw_parameters.is_some() {
+            "parameters"
+        } else {
+            "parametersJsonSchema"
+        }
+        .to_string(),
         raw_parameters
-            .clone()
             .or_else(|| tool.parameters.clone())
-            .map(|mut schema| {
-                if raw_parameters.is_none() && !preserve_tool_schema {
-                    clean_gemini_schema(&mut schema);
-                }
-                schema
-            })
             .unwrap_or_else(|| json!({})),
     );
     Value::Object(declaration)
@@ -946,7 +1009,7 @@ fn canonical_tool_choice_to_gemini(choice: Option<&CanonicalToolChoice>) -> Opti
     if let CanonicalToolChoice::Tool { name } = choice {
         function_calling_config.insert(
             "allowedFunctionNames".to_string(),
-            Value::Array(vec![Value::String(name.clone())]),
+            Value::Array(vec![Value::String(gemini_tool_name(name))]),
         );
     }
     Some(json!({
@@ -959,13 +1022,6 @@ fn gemini_function_args(input: &Value) -> Value {
         Value::Object(_) => input.clone(),
         Value::Null => json!({}),
         other => json!({ "value": other.clone() }),
-    }
-}
-
-fn gemini_function_response(output: Option<&Value>, content_text: Option<&str>) -> Value {
-    match output {
-        Some(value) => json!({ "result": value }),
-        None => json!({ "result": content_text.unwrap_or_default() }),
     }
 }
 
@@ -1242,7 +1298,7 @@ mod tests {
     use crate::CanonicalContentBlock;
 
     #[test]
-    fn canonical_tool_declaration_sanitizes_json_schema_for_gemini() {
+    fn canonical_tool_declaration_preserves_json_schema_for_gemini() {
         let declaration = canonical_tool_to_gemini_declaration(
             &CanonicalToolDefinition {
                 name: "inspect".to_string(),
@@ -1284,39 +1340,19 @@ mod tests {
             false,
         );
 
+        assert!(declaration.get("parameters").is_none());
+        let schema = &declaration["parametersJsonSchema"];
+        assert_eq!(schema["properties"]["mode"]["enum"], json!([1, "fast"]));
         assert_eq!(
-            declaration["parameters"],
-            json!({
-                "type": "object",
-                "properties": {
-                    "target": {
-                        "anyOf": [
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "secret": {"type": "string"}
-                                },
-                                "required": ["secret"]
-                            },
-                            {"type": "null"}
-                        ]
-                    },
-                    "mode": {
-                        "type": "string",
-                        "nullable": true,
-                        "enum": ["fast"]
-                    },
-                    "value": {
-                        "anyOf": [
-                            {"type": "string"},
-                            {"type": "integer"}
-                        ]
-                    }
-                }
-            })
+            schema["properties"]["target"]["oneOf"][0]["$ref"],
+            "#/$defs/Target"
+        );
+        assert_eq!(schema["$defs"]["Target"]["additionalProperties"], false);
+        assert_eq!(
+            schema["$defs"]["Target"]["properties"]["secret"]["encrypted"],
+            true
         );
     }
-
     #[test]
     fn canonical_tool_result_to_gemini_request_preserves_function_response_id() {
         let mut tool_name_by_id = BTreeMap::new();
@@ -1370,6 +1406,60 @@ mod tests {
 
         assert!(to_raw(&canonical, "gemini-2.5-pro", false).is_none());
         assert!(to_raw(&canonical, "gemini-3-flash-preview", false).is_some());
+    }
+
+    #[test]
+    fn documented_gemini_four_conversion_uses_model_specific_levels() {
+        for (model, level) in [
+            ("gemini-4-carbon", "high"),
+            ("gemini-4-argon", "high"),
+            ("gemini-4-neon", "xhigh"),
+            ("publishers/google/models/gemini-4-hydrogen", "xhigh"),
+            ("gemini-3.1-pro-preview", "high"),
+        ] {
+            for effort in ["xhigh", "max"] {
+                let canonical = crate::formats::openai::chat::request::from_raw(&json!({
+                    "model": "client-alias", "messages": [{"role": "user", "content": "hello"}],
+                    "reasoning_effort": effort,
+                }))
+                .expect("chat request should parse");
+                let body = to_raw(&canonical, model, false).expect("Gemini request should emit");
+                assert_eq!(
+                    body["generationConfig"]["thinkingConfig"],
+                    json!({"includeThoughts": true, "thinkingLevel": level}),
+                    "model={model}, effort={effort}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn documented_gemini_four_converts_budget_but_preserves_native_thinking_config() {
+        let canonical = CanonicalRequest {
+            thinking: Some(crate::protocol::canonical::CanonicalThinkingConfig {
+                enabled: true,
+                budget_tokens: Some(2048),
+                extensions: BTreeMap::new(),
+            }),
+            ..CanonicalRequest::default()
+        };
+        let body = to_raw(&canonical, "gemini-4-hydrogen", false).expect("budget should convert");
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingLevel": "medium"})
+        );
+
+        let canonical = from_raw(&json!({
+            "model": "gemini-4-hydrogen",
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW", "includeThoughts": false}},
+        }), "").expect("native request should parse");
+        let body =
+            to_raw(&canonical, "gemini-4-hydrogen", false).expect("native config should emit");
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel": "LOW", "includeThoughts": false})
+        );
     }
 
     #[test]

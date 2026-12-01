@@ -4,7 +4,6 @@ use crate::ai_serving::transport::apply_standard_provider_request_body_rules_wit
 use crate::ai_serving::{
     apply_codex_openai_responses_chat_body_edits,
     apply_openai_responses_compact_special_body_edits,
-    build_cross_format_openai_chat_request_body_with_provider_context as surface_build_cross_format_openai_chat_request_body,
     build_local_openai_chat_request_body_with_model_directives as surface_build_local_openai_chat_request_body,
     GatewayProviderTransportSnapshot,
 };
@@ -71,16 +70,19 @@ pub(crate) fn build_cross_format_openai_chat_request_body(
     enable_model_directives: bool,
     strict_format_conversion: bool,
 ) -> Option<Value> {
-    let provider_request_body = surface_build_cross_format_openai_chat_request_body(
-        body_json,
-        mapped_model,
-        provider_type,
-        provider_api_format,
-        upstream_is_stream,
-        enable_model_directives,
-        user_api_key_id,
-        strict_format_conversion,
-    )?;
+    let provider_request_body =
+        aether_ai_formats::api::build_cross_format_request_body_with_provider_context(
+            body_json,
+            mapped_model,
+            "openai:chat",
+            provider_type,
+            provider_api_format,
+            upstream_is_stream,
+            enable_model_directives,
+            user_api_key_id,
+            strict_format_conversion,
+            body_rules,
+        )?;
     let mut provider_request_body =
         apply_standard_provider_request_body_rules_with_request_headers(
             provider_request_body,

@@ -23,6 +23,6 @@ pub use plan::{
 };
 pub use result::{ExecutionResponseObservation, ExecutionResult, ExecutionTelemetry, ResponseBody};
 pub use usage::{
-    ExecutionStreamTerminalSummary, StandardizedUsage, UsageTokenSource,
+    ExecutionStreamErrorKind, ExecutionStreamTerminalSummary, StandardizedUsage, UsageTokenSource,
     USAGE_SERVER_NOW_UNIX_MS_HEADER,
 };

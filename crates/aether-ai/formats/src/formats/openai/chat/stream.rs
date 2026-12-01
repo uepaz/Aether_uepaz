@@ -1,8 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::audio::{output_audio_format, ChatAudioAccumulator, MAX_CHAT_AUDIO_BYTES};
 use serde_json::{json, Map, Value};
+
+#[cfg(test)]
+#[path = "audio_tests.rs"]
+mod audio_tests;
 use sha2::{Digest, Sha256};
 
+use crate::formats::context::strict_format_conversion;
 use crate::formats::openai::chat::response::openai_chat_reasoning_texts;
 use crate::formats::openai::namespace::NamespaceToolAliases;
 use crate::formats::openai::responses::{
@@ -14,11 +20,15 @@ use crate::formats::openai::responses::{
     },
     GeminiToolSignatureCarrierDirection,
 };
+use crate::formats::openai::usage::merge_chat_stream_usage;
 use crate::formats::shared::citations::canonical_citations_to_openai_annotations;
 use crate::formats::shared::response::build_generated_tool_call_id;
 use crate::formats::shared::sse::{encode_done_sse, encode_json_sse};
 use crate::formats::shared::stream_core::common::*;
 use crate::formats::shared::AiSurfaceFinalizeError;
+use crate::protocol::canonical::{
+    openai_content_to_blocks, CanonicalContentBlock, OpenAIChatGoogleThoughtState,
+};
 
 fn normalize_openai_service_tier(value: Option<&str>) -> Option<String> {
     value
@@ -27,26 +37,515 @@ fn normalize_openai_service_tier(value: Option<&str>) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+fn readable_chat_choice_index(value: Option<&Value>) -> Option<String> {
+    let raw = match value? {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_string(),
+        _ => return None,
+    };
+    if let Ok(index) = raw.parse::<u64>() {
+        return Some(index.to_string());
+    }
+    let index = raw.parse::<f64>().ok()?;
+    (index.is_finite() && index >= 0.0 && index.fract() == 0.0).then(|| index.to_string())
+}
+
+const MAX_CHAT_TOOL_NAME_BYTES: usize = 1024;
+const MAX_CHAT_PENDING_NAME_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CHAT_PENDING_ARGUMENT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Names visible on the upstream Chat wire, derived once from the client tool
+/// catalogue, including the namespace aliases already used by request conversion.
+pub(crate) fn chat_tool_name_declarations(context: &Value) -> BTreeSet<(String, String)> {
+    let tools = crate::provider_compat::tool_search::request_tools_for_aliases(
+        &context["original_request_body"],
+    );
+    let aliases = NamespaceToolAliases::from_report_context(context);
+    let mut declarations = BTreeSet::new();
+    for (index, tool) in tools.iter().enumerate() {
+        for alias in aliases.tools_for_source(index) {
+            declarations.insert((String::new(), alias.chat_name.clone()));
+            if declarations.len() > 4096 {
+                return BTreeSet::new();
+            }
+        }
+        if tool["type"] == "namespace" {
+            continue;
+        }
+        let definition = tool
+            .get("function")
+            .or_else(|| tool.get("custom"))
+            .unwrap_or(tool);
+        if let Some(name) = definition
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty() && name.len() <= MAX_CHAT_TOOL_NAME_BYTES)
+        {
+            declarations.insert((String::new(), name.to_owned()));
+        }
+        for declaration in tool
+            .get("functionDeclarations")
+            .or_else(|| tool.get("function_declarations"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = declaration
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty() && name.len() <= MAX_CHAT_TOOL_NAME_BYTES)
+            {
+                declarations.insert((String::new(), name.to_owned()));
+            }
+        }
+        // Declining the catalogue is safer than retaining a partial list and
+        // treating omitted operator/provider tools as invalid declarations.
+        if declarations.len() > 4096 {
+            return BTreeSet::new();
+        }
+    }
+    // Gemini may put separate declaration groups in several unnamed tool
+    // containers; do not let identity-based alias deduplication collapse them.
+    for tool in context
+        .pointer("/original_request_body/tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for declaration in tool
+            .get("functionDeclarations")
+            .or_else(|| tool.get("function_declarations"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = declaration
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty() && name.len() <= MAX_CHAT_TOOL_NAME_BYTES)
+            {
+                declarations.insert((String::new(), name.to_owned()));
+                if declarations.len() > 4096 {
+                    return BTreeSet::new();
+                }
+            }
+        }
+    }
+    for function in context
+        .pointer("/original_request_body/functions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(name) = function
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty() && name.len() <= MAX_CHAT_TOOL_NAME_BYTES)
+        {
+            declarations.insert((String::new(), name.to_owned()));
+            if declarations.len() > 4096 {
+                return BTreeSet::new();
+            }
+        }
+    }
+    declarations
+}
+
+/// Shared by the streaming parser and the Chat SSE-to-JSON aggregator. Once a
+/// declared prefix has been seen, exhausted candidates never restart at a later
+/// fragment. Undeclared complete names retain the existing literal-name path.
+#[derive(Debug, Default)]
+pub(crate) struct OpenAIChatToolNameState {
+    candidates: BTreeSet<String>,
+    seen: bool,
+    exhausted: bool,
+    resolved: Option<String>,
+}
+
+impl OpenAIChatToolNameState {
+    pub(crate) fn observe(
+        &mut self,
+        fragment: &str,
+        declarations: &BTreeSet<(String, String)>,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        use crate::provider_compat::custom_tools::{
+            extend_tool_name_candidates, resolve_tool_name_candidates, ToolNameResolution,
+        };
+        if fragment.is_empty() {
+            return Ok(());
+        }
+        if fragment.len() > MAX_CHAT_TOOL_NAME_BYTES {
+            return Err(AiSurfaceFinalizeError::new(
+                "tool name exceeds compatibility buffer limit",
+            ));
+        }
+        if let Some(name) = &self.resolved {
+            return if name == fragment {
+                Ok(())
+            } else {
+                Err(AiSurfaceFinalizeError::new(
+                    "tool name changed after confirmation",
+                ))
+            };
+        }
+        if self.exhausted {
+            return Ok(());
+        }
+        let next = extend_tool_name_candidates(&self.candidates, fragment, "", declarations)?;
+        if !self.seen && (declarations.is_empty() || next.is_empty()) {
+            self.resolved = Some(fragment.to_owned());
+            self.seen = true;
+            return Ok(());
+        }
+        self.seen = true;
+        self.exhausted = next.is_empty();
+        self.candidates = next;
+        if let ToolNameResolution::Unique(name) =
+            resolve_tool_name_candidates(&self.candidates, "", declarations, false)
+        {
+            self.resolved = Some(name);
+            self.candidates.clear();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        declarations: &BTreeSet<(String, String)>,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        use crate::provider_compat::custom_tools::{
+            resolve_tool_name_candidates, ToolNameResolution,
+        };
+        if self.resolved.is_some() {
+            return Ok(());
+        }
+        if self.exhausted || !self.seen {
+            return Err(AiSurfaceFinalizeError::new(
+                "tool call ended without a complete valid name",
+            ));
+        }
+        match resolve_tool_name_candidates(&self.candidates, "", declarations, true) {
+            ToolNameResolution::Unique(name) => {
+                self.resolved = Some(name);
+                self.candidates.clear();
+                Ok(())
+            }
+            _ => Err(AiSurfaceFinalizeError::new(
+                "tool call name is ambiguous or incomplete",
+            )),
+        }
+    }
+
+    pub(crate) fn resolved_name(&self) -> Option<&str> {
+        self.resolved.as_deref()
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.candidates
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(self.resolved.as_ref().map_or(0, String::len))
+    }
+}
+
+/// The deprecated wire format has no call index or id. Hold this one call
+/// until the selected choice ends so a later modern tool_calls takes priority.
+#[derive(Debug, Default)]
+pub(crate) struct OpenAIChatLegacyFunctionCall {
+    active: bool,
+    name_state: OpenAIChatToolNameState,
+    literal_name: String,
+    arguments: String,
+}
+
+impl OpenAIChatLegacyFunctionCall {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.name_state
+            .retained_bytes()
+            .saturating_add(self.literal_name.len())
+            .saturating_add(self.arguments.len())
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        value: &Value,
+        declarations: &BTreeSet<(String, String)>,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        if value.is_null() {
+            return Ok(());
+        }
+        let object = value.as_object().ok_or_else(|| {
+            AiSurfaceFinalizeError::new("legacy function_call must be an object or null")
+        })?;
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "name" | "arguments"))
+        {
+            return Err(AiSurfaceFinalizeError::new(
+                "legacy function_call contains unsupported fields",
+            ));
+        }
+        for key in ["name", "arguments"] {
+            if object
+                .get(key)
+                .is_some_and(|value| !value.is_string() && !value.is_null())
+            {
+                return Err(AiSurfaceFinalizeError::new(
+                    "legacy function_call name and arguments must be strings",
+                ));
+            }
+        }
+        if let Some(name) = object
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+        {
+            self.active = true;
+            if declarations.is_empty() {
+                // With no catalogue, legacy name fragments follow their wire
+                // concatenation semantics. No partial name is emitted early.
+                if name.len() > MAX_CHAT_TOOL_NAME_BYTES.saturating_sub(self.literal_name.len()) {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "legacy tool name exceeds compatibility buffer limit",
+                    ));
+                }
+                self.literal_name.push_str(name);
+            } else {
+                self.name_state.observe(name, declarations)?;
+            }
+        }
+        if let Some(arguments) = object
+            .get("arguments")
+            .and_then(Value::as_str)
+            .filter(|arguments| !arguments.is_empty())
+        {
+            self.active = true;
+            if arguments.len()
+                > MAX_CHAT_PENDING_ARGUMENT_BYTES.saturating_sub(self.retained_bytes())
+            {
+                return Err(AiSurfaceFinalizeError::new(
+                    "legacy tool arguments exceed compatibility buffer limit",
+                ));
+            }
+            self.arguments.push_str(arguments);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_value(
+        mut self,
+        declarations: &BTreeSet<(String, String)>,
+    ) -> Result<Option<Value>, AiSurfaceFinalizeError> {
+        if !self.active {
+            return Ok(None);
+        }
+        let name = if declarations.is_empty() {
+            if self.literal_name.trim().is_empty() {
+                return Err(AiSurfaceFinalizeError::new(
+                    "legacy tool call ended without a complete name",
+                ));
+            }
+            self.literal_name
+        } else {
+            self.name_state.finish(declarations)?;
+            self.name_state
+                .resolved_name()
+                .expect("finished tool name")
+                .to_owned()
+        };
+        Ok(Some(json!({"name":name,"arguments":self.arguments})))
+    }
+}
+
 #[derive(Default)]
 struct OpenAIChatProviderToolState {
+    canonical_index: usize,
     id: Option<String>,
     name: Option<String>,
+    name_state: OpenAIChatToolNameState,
     pending_arguments: String,
     started_emitted: bool,
+    custom_open: bool,
+    custom_input_bytes: usize,
+}
+
+impl OpenAIChatProviderToolState {
+    fn finish_pending_header(
+        &mut self,
+        declarations: &BTreeSet<(String, String)>,
+        response_id: &str,
+        model: &str,
+        out: &mut Vec<CanonicalStreamFrame>,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        self.name_state.finish(declarations)?;
+        self.name = self.name_state.resolved_name().map(str::to_owned);
+        if self.started_emitted {
+            return Ok(());
+        }
+        let (Some(call_id), Some(name)) = (self.id.clone(), self.name.clone()) else {
+            return Err(AiSurfaceFinalizeError::new(
+                "tool call ended before its name or call id",
+            ));
+        };
+        out.push(CanonicalStreamFrame {
+            id: response_id.into(),
+            model: model.into(),
+            event: CanonicalStreamEvent::ToolCallStart {
+                index: self.canonical_index,
+                call_id,
+                name,
+            },
+        });
+        self.started_emitted = true;
+        if !self.pending_arguments.is_empty() {
+            out.push(CanonicalStreamFrame {
+                id: response_id.into(),
+                model: model.into(),
+                event: CanonicalStreamEvent::ToolCallArgumentsDelta {
+                    index: self.canonical_index,
+                    arguments: std::mem::take(&mut self.pending_arguments),
+                },
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct OpenAIChatToolHeaderContinuation {
+    wire_index: Option<usize>,
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+    disabled: bool,
+}
+
+impl OpenAIChatToolHeaderContinuation {
+    pub(crate) fn disable(&mut self) {
+        self.disabled = true;
+        self.arguments = String::new();
+    }
+
+    fn unfinished(&self) -> bool {
+        !self.disabled
+            && serde_json::from_str::<serde::de::IgnoredAny>(&self.arguments)
+                .is_err_and(|error| error.is_eof())
+    }
+
+    pub(crate) fn begin_batch(&mut self, call_count: usize) {
+        if call_count > 1 {
+            self.disable();
+        }
+    }
+
+    pub(crate) fn reassign_from(
+        &mut self,
+        tool_call: &Map<String, Value>,
+        target_exists: bool,
+    ) -> Option<usize> {
+        let Some(wire_index) = tool_call
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok())
+        else {
+            self.disable();
+            return None;
+        };
+        let call_id = tool_call
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())?;
+        let name = tool_call
+            .get("function")?
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())?;
+        let previous = self.wire_index?;
+        if target_exists
+            || previous == wire_index
+            || self.id.as_deref() != Some(call_id)
+            || self.name.as_deref() != Some(name)
+            || tool_call
+                .get("type")
+                .is_some_and(|kind| kind.as_str() != Some("function"))
+            || !self.unfinished()
+        {
+            return None;
+        }
+        self.wire_index = Some(wire_index);
+        Some(previous)
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        wire_index: usize,
+        new_call: bool,
+        id: Option<&str>,
+        name: Option<&str>,
+        arguments: Option<&str>,
+    ) {
+        if self.disabled {
+            return;
+        }
+        if new_call {
+            // Once another call interleaves, a repeated header is ambiguous,
+            // even if that other call later finishes before the first one.
+            if self.wire_index.is_some()
+                && serde_json::from_str::<serde::de::IgnoredAny>(&self.arguments).is_err()
+            {
+                self.disable();
+                return;
+            }
+            self.wire_index = Some(wire_index);
+            self.arguments.clear();
+        }
+        if self.wire_index == Some(wire_index) {
+            if self.id.as_deref() != id {
+                self.id = id.map(ToOwned::to_owned);
+            }
+            if self.name.as_deref() != name {
+                self.name = name.map(ToOwned::to_owned);
+            }
+            if let Some(arguments) = arguments {
+                // This probe only establishes whether reassignment is safe;
+                // exceeding its bound leaves normal tool streaming intact.
+                const MAX_ARGUMENT_PROBE_BYTES: usize = 1024 * 1024;
+                if arguments.len() > MAX_ARGUMENT_PROBE_BYTES.saturating_sub(self.arguments.len()) {
+                    self.disable();
+                } else {
+                    self.arguments.push_str(arguments);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct OpenAIChatProviderState {
     pub(crate) observed_end: bool,
     terminal_only: bool,
+    citations_observation_only: bool,
+    citations: crate::formats::shared::citations::OpenAiCitationStream,
     response_id: Option<String>,
     model: Option<String>,
     actual_service_tier: Option<String>,
     started: bool,
     finished: bool,
+    selected_choice: Option<String>,
     pending_finish_reason: Option<String>,
+    usage_snapshot: Option<Value>,
     last_reasoning_index: Option<usize>,
+    google_thought: OpenAIChatGoogleThoughtState,
     tool_calls: BTreeMap<usize, OpenAIChatProviderToolState>,
+    next_tool_index: usize,
+    tool_header_continuation: OpenAIChatToolHeaderContinuation,
+    tool_name_declarations: Option<BTreeSet<(String, String)>>,
+    tool_name_bytes: usize,
+    pending_tool_argument_bytes: usize,
+    legacy_function_call: OpenAIChatLegacyFunctionCall,
+    audio: ChatAudioAccumulator,
+    modern_tool_calls_seen: bool,
 }
 
 #[derive(Default)]
@@ -56,6 +555,9 @@ struct OpenAIResponsesProviderToolState {
     arguments: String,
     emitted_arguments_len: usize,
     started_emitted: bool,
+    custom_input: String,
+    custom_started: bool,
+    custom_finished: bool,
 }
 
 #[derive(Default)]
@@ -67,12 +569,15 @@ struct OpenAIResponsesProviderToolResultState {
 #[derive(Default)]
 pub struct OpenAIResponsesProviderState {
     terminal_only: bool,
+    citations_observation_only: bool,
+    citations: crate::formats::shared::citations::OpenAiCitationStream,
     response_id: Option<String>,
     model: Option<String>,
     actual_service_tier: Option<String>,
     started: bool,
     finished: bool,
     text_parts: BTreeMap<String, String>,
+    refusal_parts: BTreeMap<String, String>,
     reasoning: String,
     reasoning_parts: BTreeMap<usize, String>,
     tool_calls: BTreeMap<usize, OpenAIResponsesProviderToolState>,
@@ -92,9 +597,14 @@ enum OpenAIResponsesOutputItemKey {
 }
 
 impl OpenAIChatProviderState {
+    pub(crate) fn citation_observation() -> Self {
+        Self { citations_observation_only: true, ..Self::default() }
+    }
+
     pub(crate) fn terminal_observation() -> Self {
         Self {
             terminal_only: true,
+            citations_observation_only: true,
             ..Self::default()
         }
     }
@@ -113,7 +623,7 @@ impl OpenAIChatProviderState {
             "total_tokens",
         ]
         .iter()
-        .any(|key| usage_object.contains_key(*key));
+        .any(|key| usage_object.get(*key).and_then(Value::as_u64).is_some());
         if !has_token_fields {
             return None;
         }
@@ -156,6 +666,8 @@ impl OpenAIChatProviderState {
         report_context: &Value,
         line: Vec<u8>,
     ) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError> {
+        self.tool_name_declarations
+            .get_or_insert_with(|| chat_tool_name_declarations(report_context));
         let Some(value) = decode_json_data_line(&line) else {
             if line
                 .trim_ascii()
@@ -163,6 +675,12 @@ impl OpenAIChatProviderState {
                 .is_some_and(|data| data.trim_ascii() == b"[DONE]")
             {
                 self.observed_end = true;
+                let mut out = Vec::new();
+                self.flush_google_thought(report_context, &mut out);
+                self.finish_pending_tool_headers(report_context, &mut out)?;
+                self.flush_audio(report_context, &mut out)?;
+                self.flush_citations(report_context, &mut out, true)?;
+                return Ok(out);
             }
             return Ok(Vec::new());
         };
@@ -191,33 +709,42 @@ impl OpenAIChatProviderState {
             out.push(self.unknown_frame(report_context, value));
             return Ok(out);
         }
+        let usage_updated =
+            merge_chat_stream_usage(&mut self.usage_snapshot, chunk_object.get("usage"));
         let Some(chunk_choices) = chunk_object.get("choices").and_then(Value::as_array) else {
-            if let Some(usage) = Self::finish_usage(chunk_object.get("usage")) {
+            if let (true, Some(finish_reason), Some(usage)) = (
+                usage_updated,
+                self.pending_finish_reason.clone(),
+                Self::finish_usage(self.usage_snapshot.as_ref()),
+            ) {
                 self.ensure_started(report_context, &mut out);
                 let (id, model) = self.identity(report_context);
                 out.push(CanonicalStreamFrame {
                     id,
                     model,
                     event: CanonicalStreamEvent::Finish {
-                        finish_reason: self.pending_finish_reason.take(),
+                        finish_reason: Some(finish_reason),
                         usage: Some(usage),
                     },
                 });
                 self.finished = true;
             } else if chunk_object.contains_key("choices")
-                || chunk_object
-                    .get("object")
-                    .and_then(Value::as_str)
-                    .is_some_and(|object| object.contains("chat.completion"))
+                || (!chunk_object.contains_key("usage")
+                    && chunk_object
+                        .get("object")
+                        .and_then(Value::as_str)
+                        .is_some_and(|object| object.contains("chat.completion")))
             {
                 out.push(self.unknown_frame(report_context, value.clone()));
             }
+            self.close_custom_frames(report_context, &mut out)?;
             return Ok(out);
         };
         if chunk_choices.is_empty() {
-            if let (Some(finish_reason), Some(usage)) = (
-                self.pending_finish_reason.take(),
-                Self::finish_usage(chunk_object.get("usage")),
+            if let (true, Some(finish_reason), Some(usage)) = (
+                usage_updated,
+                self.pending_finish_reason.clone(),
+                Self::finish_usage(self.usage_snapshot.as_ref()),
             ) {
                 self.ensure_started(report_context, &mut out);
                 let (id, model) = self.identity(report_context);
@@ -231,6 +758,7 @@ impl OpenAIChatProviderState {
                 });
                 self.finished = true;
             }
+            self.close_custom_frames(report_context, &mut out)?;
             return Ok(out);
         }
         for chunk_choice in chunk_choices {
@@ -238,6 +766,18 @@ impl OpenAIChatProviderState {
                 out.push(self.unknown_frame(report_context, chunk_choice.clone()));
                 continue;
             };
+            // The stream IR describes one answer. Select a readable index,
+            // rather than joining parallel alternatives into its text/tools.
+            // Unindexed role/usage or continuation chunks do not select one.
+            if let Some(index) = readable_chat_choice_index(choice_object.get("index")) {
+                if let Some(selected) = &self.selected_choice {
+                    if selected != &index {
+                        continue;
+                    }
+                } else {
+                    self.selected_choice = Some(index);
+                }
+            }
             let finish_reason_key_present = choice_object.contains_key("finish_reason");
             self.observed_end |= choice_object
                 .get("finish_reason")
@@ -247,7 +787,8 @@ impl OpenAIChatProviderState {
                 if let Some(finish_reason) = normalize_openai_finish_reason(
                     choice_object.get("finish_reason").and_then(Value::as_str),
                 ) {
-                    if let Some(usage) = Self::finish_usage(chunk_object.get("usage")) {
+                    self.pending_finish_reason = Some(finish_reason.clone());
+                    if let Some(usage) = Self::finish_usage(self.usage_snapshot.as_ref()) {
                         self.ensure_started(report_context, &mut out);
                         let (id, model) = self.identity(report_context);
                         out.push(CanonicalStreamFrame {
@@ -259,8 +800,6 @@ impl OpenAIChatProviderState {
                             },
                         });
                         self.finished = true;
-                    } else {
-                        self.pending_finish_reason = Some(finish_reason);
                     }
                 } else if !finish_reason_key_present {
                     out.push(
@@ -271,6 +810,26 @@ impl OpenAIChatProviderState {
             };
 
             let mut recognized_delta = false;
+            if let Some(annotations) = delta.get("annotations") {
+                recognized_delta = true;
+                if !annotations.is_null() && !self.citations_observation_only {
+                    for annotation in annotations.as_array().ok_or_else(|| AiSurfaceFinalizeError::new("Chat annotations must be an array"))? {
+                        self.citations.observe("chat", annotation, true);
+                    }
+                }
+            }
+            if let Some(audio) = delta.get("audio") {
+                recognized_delta = true;
+                if !audio.is_null() {
+                    self.ensure_started(report_context, &mut out);
+                    if !self.terminal_only {
+                        self.audio.observe(
+                            audio,
+                            MAX_CHAT_AUDIO_BYTES.saturating_sub(self.audio.retained_bytes()),
+                        )?;
+                    }
+                }
+            }
             if delta.get("role").and_then(Value::as_str) == Some("assistant") {
                 recognized_delta = true;
                 self.ensure_started(report_context, &mut out);
@@ -278,25 +837,55 @@ impl OpenAIChatProviderState {
                 recognized_delta = true;
             }
 
-            if let Some(content) = delta.get("content").and_then(Value::as_str) {
+            let google_content = self.google_thought.normalize_content(delta);
+            let blocks =
+                openai_content_to_blocks(google_content.as_ref().or_else(|| delta.get("content")));
+            let typed_thinking = self.google_thought.has_pending_thought() || blocks.as_ref().is_some_and(|blocks| blocks.iter().any(|block| {
+                matches!(block, CanonicalContentBlock::Thinking { text, .. } if !text.trim().is_empty())
+            }));
+            if let Some(blocks) = blocks.filter(|_| delta.contains_key("content")) {
                 recognized_delta = true;
-                if !content.is_empty() {
+                for (index, block) in blocks.into_iter().enumerate() {
+                    let event = match block {
+                        CanonicalContentBlock::Text { text, .. } if !text.is_empty() => {
+                            CanonicalStreamEvent::TextDelta(text)
+                        }
+                        CanonicalContentBlock::Thinking { text, .. } if !text.trim().is_empty() => {
+                            CanonicalStreamEvent::ReasoningDelta(text)
+                        }
+                        CanonicalContentBlock::Text { .. }
+                        | CanonicalContentBlock::Thinking { .. } => continue,
+                        CanonicalContentBlock::Unknown { payload, .. } => {
+                            CanonicalStreamEvent::UnknownEvent(payload)
+                        }
+                        _ => CanonicalStreamEvent::UnknownEvent(
+                            google_content
+                                .as_ref()
+                                .or_else(|| delta.get("content"))
+                                .and_then(Value::as_array)
+                                .and_then(|parts| parts.get(index))
+                                .cloned()
+                                .unwrap_or_else(|| delta["content"].clone()),
+                        ),
+                    };
                     self.ensure_started(report_context, &mut out);
                     if !self.terminal_only {
                         let (id, model) = self.identity(report_context);
-                        out.push(CanonicalStreamFrame {
-                            id,
-                            model,
-                            event: CanonicalStreamEvent::TextDelta(content.to_string()),
-                        });
+                        out.push(CanonicalStreamFrame { id, model, event });
                     }
                 }
             } else if delta.contains_key("content") {
                 recognized_delta = true;
+                self.flush_google_thought(report_context, &mut out);
+                if !self.terminal_only {
+                    out.push(self.unknown_frame(report_context, delta["content"].clone()));
+                }
             }
-            if delta.contains_key("reasoning_content")
-                || delta.contains_key("reasoning_details")
-                || delta.contains_key("reasoning")
+            if !typed_thinking
+                && (delta.contains_key("reasoning_content")
+                    || delta.contains_key("reasoning_details")
+                    || delta.contains_key("reasoning")
+                    || delta.contains_key("reasoning_text"))
             {
                 recognized_delta = true;
                 for (reasoning_index, text) in openai_chat_reasoning_texts(delta) {
@@ -329,38 +918,204 @@ impl OpenAIChatProviderState {
                 }
             }
 
+            if let Some(refusal) = delta.get("refusal") {
+                recognized_delta = true;
+                if let Some(text) = refusal.as_str().filter(|text| !text.is_empty()) {
+                    self.flush_google_thought(report_context, &mut out);
+                    self.ensure_started(report_context, &mut out);
+                    if !self.terminal_only {
+                        let (id, model) = self.identity(report_context);
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::RefusalDelta(text.to_owned()),
+                        });
+                    }
+                } else if !refusal.is_null() && !refusal.is_string() && !self.terminal_only {
+                    out.push(self.unknown_frame(report_context, json!({"refusal":refusal})));
+                }
+            }
+
             if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                if !tool_calls.is_empty() {
+                    self.modern_tool_calls_seen = true;
+                    self.legacy_function_call = OpenAIChatLegacyFunctionCall::default();
+                    self.flush_google_thought(report_context, &mut out);
+                }
                 recognized_delta = true;
                 self.ensure_started(report_context, &mut out);
                 if !self.terminal_only {
                     let (id, model) = self.identity(report_context);
+                    self.tool_header_continuation.begin_batch(tool_calls.len());
                     for tool_call in tool_calls {
                         let Some(tool_call_object) = tool_call.as_object() else {
                             continue;
                         };
-                        let index = tool_call_object
+                        let explicit_wire_index = tool_call_object
                             .get("index")
                             .and_then(Value::as_u64)
-                            .map(|value| value as usize)
-                            .unwrap_or(0);
-                        let state = self.tool_calls.entry(index).or_default();
-                        if let Some(call_id) = tool_call_object.get("id").and_then(Value::as_str) {
+                            .and_then(|value| usize::try_from(value).ok());
+                        let wire_index = explicit_wire_index.unwrap_or(0);
+                        let call_id = tool_call_object
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty());
+                        let function = tool_call_object.get("function").and_then(Value::as_object);
+                        let custom = tool_call_object.get("custom").and_then(Value::as_object);
+                        if let Some(previous_index) = self.tool_header_continuation.reassign_from(
+                            tool_call_object,
+                            self.tool_calls.contains_key(&wire_index),
+                        ) {
+                            let state = self
+                                .tool_calls
+                                .remove(&previous_index)
+                                .expect("matched tool state");
+                            self.tool_calls.insert(wire_index, state);
+                        }
+                        let new_call = self.tool_calls.get(&wire_index).is_none_or(|state| {
+                            matches!((state.id.as_deref(), call_id), (Some(previous), Some(next)) if previous != next)
+                        });
+                        if new_call {
+                            if !self.tool_calls.contains_key(&wire_index)
+                                && self.tool_calls.len() >= 1024
+                            {
+                                return Err(AiSurfaceFinalizeError::new(
+                                    "too many pending tool calls",
+                                ));
+                            }
+                            if let Some(mut previous) = self.tool_calls.remove(&wire_index) {
+                                self.tool_name_bytes = self
+                                    .tool_name_bytes
+                                    .saturating_sub(previous.name_state.retained_bytes());
+                                self.pending_tool_argument_bytes = self
+                                    .pending_tool_argument_bytes
+                                    .saturating_sub(previous.pending_arguments.len());
+                                previous.finish_pending_header(
+                                    self.tool_name_declarations
+                                        .as_ref()
+                                        .expect("initialized catalogue"),
+                                    &id,
+                                    &model,
+                                    &mut out,
+                                )?;
+                                if previous.custom_open {
+                                    out.push(CanonicalStreamFrame {
+                                        id: id.clone(),
+                                        model: model.clone(),
+                                        event: CanonicalStreamEvent::ToolCallArgumentsDelta {
+                                            index: previous.canonical_index,
+                                            arguments: "\"}".into(),
+                                        },
+                                    });
+                                }
+                            }
+                            self.tool_calls.insert(
+                                wire_index,
+                                OpenAIChatProviderToolState {
+                                    canonical_index: self.next_tool_index,
+                                    ..OpenAIChatProviderToolState::default()
+                                },
+                            );
+                            self.next_tool_index += 1;
+                        }
+                        let state = self
+                            .tool_calls
+                            .get_mut(&wire_index)
+                            .expect("tool state initialized");
+                        let index = state.canonical_index;
+                        if let Some(signature) =
+                            crate::provider_compat::gemini_signature::tool_signature(tool_call)
+                        {
+                            out.push(CanonicalStreamFrame {
+                                id: id.clone(),
+                                model: model.clone(),
+                                event: CanonicalStreamEvent::ToolCallSignature {
+                                    index,
+                                    signature: signature.into(),
+                                },
+                            });
+                        }
+                        if let Some(call_id) = call_id {
                             state.id = Some(call_id.to_string());
                         }
                         let mut arguments = None;
-                        if let Some(function) =
-                            tool_call_object.get("function").and_then(Value::as_object)
-                        {
+                        let mut custom_arguments = String::new();
+                        let previous_name_bytes = state.name_state.retained_bytes();
+                        if let Some(function) = function {
                             if let Some(name) = function.get("name").and_then(Value::as_str) {
-                                state.name = Some(name.to_string());
+                                state.name_state.observe(
+                                    name,
+                                    self.tool_name_declarations
+                                        .as_ref()
+                                        .expect("initialized catalogue"),
+                                )?;
                             }
                             arguments = function
                                 .get("arguments")
                                 .and_then(Value::as_str)
                                 .filter(|arguments| !arguments.is_empty());
                         }
+                        if let Some(custom) = custom {
+                            if let Some(name) = custom.get("name").and_then(Value::as_str) {
+                                state.name_state.observe(
+                                    name,
+                                    self.tool_name_declarations
+                                        .as_ref()
+                                        .expect("initialized catalogue"),
+                                )?;
+                            }
+                            if !state.custom_open {
+                                custom_arguments.push_str("{\"input\":\"");
+                                state.custom_open = true;
+                            }
+                            if let Some(input) = custom.get("input").and_then(Value::as_str) {
+                                state.custom_input_bytes =
+                                    state.custom_input_bytes.saturating_add(input.len());
+                                if state.custom_input_bytes > 16 * 1024 * 1024 {
+                                    return Err(AiSurfaceFinalizeError::new(
+                                        "custom tool input exceeds compatibility buffer limit",
+                                    ));
+                                }
+                                let quoted =
+                                    serde_json::to_string(input).expect("string serialization");
+                                custom_arguments.push_str(&quoted[1..quoted.len() - 1]);
+                            }
+                            arguments = Some(custom_arguments.as_str());
+                        }
+                        state.name = state.name_state.resolved_name().map(str::to_owned);
+                        self.tool_name_bytes = self
+                            .tool_name_bytes
+                            .saturating_sub(previous_name_bytes)
+                            .saturating_add(state.name_state.retained_bytes());
+                        if self.tool_name_bytes > MAX_CHAT_PENDING_NAME_BYTES {
+                            return Err(AiSurfaceFinalizeError::new(
+                                "pending tool names exceed compatibility buffer limit",
+                            ));
+                        }
+                        self.tool_header_continuation.observe(
+                            wire_index,
+                            new_call,
+                            state.id.as_deref(),
+                            state.name.as_deref(),
+                            arguments,
+                        );
                         if !state.started_emitted {
                             if let Some(arguments) = arguments {
+                                self.pending_tool_argument_bytes = self
+                                    .pending_tool_argument_bytes
+                                    .saturating_add(arguments.len());
+                                if state
+                                    .pending_arguments
+                                    .len()
+                                    .saturating_add(arguments.len())
+                                    > 16 * 1024 * 1024
+                                    || self.pending_tool_argument_bytes
+                                        > MAX_CHAT_PENDING_ARGUMENT_BYTES
+                                {
+                                    return Err(AiSurfaceFinalizeError::new(
+                                        "pending tool arguments exceed compatibility buffer limit",
+                                    ));
+                                }
                                 state.pending_arguments.push_str(arguments);
                             }
                             if let (Some(call_id), Some(name)) =
@@ -377,6 +1132,9 @@ impl OpenAIChatProviderState {
                                 });
                                 state.started_emitted = true;
                                 if !state.pending_arguments.is_empty() {
+                                    self.pending_tool_argument_bytes = self
+                                        .pending_tool_argument_bytes
+                                        .saturating_sub(state.pending_arguments.len());
                                     out.push(CanonicalStreamFrame {
                                         id: id.clone(),
                                         model: model.clone(),
@@ -403,11 +1161,39 @@ impl OpenAIChatProviderState {
                 recognized_delta = true;
             }
 
+            if let Some(legacy) = delta.get("function_call") {
+                recognized_delta = true;
+                if !self.modern_tool_calls_seen && !self.terminal_only {
+                    self.legacy_function_call.observe(
+                        legacy,
+                        self.tool_name_declarations
+                            .as_ref()
+                            .expect("initialized catalogue"),
+                    )?;
+                    if self
+                        .legacy_function_call
+                        .retained_bytes()
+                        .saturating_add(self.pending_tool_argument_bytes)
+                        > MAX_CHAT_PENDING_ARGUMENT_BYTES
+                    {
+                        return Err(AiSurfaceFinalizeError::new(
+                            "pending Chat tool arguments exceed compatibility buffer limit",
+                        ));
+                    }
+                    if self.legacy_function_call.active {
+                        self.ensure_started(report_context, &mut out);
+                    }
+                }
+            }
+
             if let Some(finish_reason) = normalize_openai_finish_reason(
                 choice_object.get("finish_reason").and_then(Value::as_str),
             ) {
                 recognized_delta = true;
-                if let Some(usage) = Self::finish_usage(chunk_object.get("usage")) {
+                self.tool_header_continuation.disable();
+                self.finish_pending_tool_headers(report_context, &mut out)?;
+                self.pending_finish_reason = Some(finish_reason.clone());
+                if let Some(usage) = Self::finish_usage(self.usage_snapshot.as_ref()) {
                     self.ensure_started(report_context, &mut out);
                     let (id, model) = self.identity(report_context);
                     out.push(CanonicalStreamFrame {
@@ -419,8 +1205,6 @@ impl OpenAIChatProviderState {
                         },
                     });
                     self.finished = true;
-                } else {
-                    self.pending_finish_reason = Some(finish_reason);
                 }
             }
             if !recognized_delta && !finish_reason_key_present {
@@ -428,30 +1212,234 @@ impl OpenAIChatProviderState {
             }
         }
 
+        if self.observed_end {
+            self.flush_google_thought(report_context, &mut out);
+        }
+        self.close_custom_frames(report_context, &mut out)?;
         Ok(out)
+    }
+
+    fn flush_google_thought(
+        &mut self,
+        report_context: &Value,
+        out: &mut Vec<CanonicalStreamFrame>,
+    ) {
+        let pending = self.google_thought.finish();
+        if self.terminal_only || pending.is_empty() {
+            return;
+        }
+        self.ensure_started(report_context, out);
+        let (id, model) = self.identity(report_context);
+        let frames = pending
+            .into_iter()
+            .filter_map(|part| {
+                let (thinking, text) = if let Some(text) = part["thinking"].as_str() {
+                    (true, text)
+                } else {
+                    (false, part["text"].as_str()?)
+                };
+                (!text.is_empty()).then(|| CanonicalStreamFrame {
+                    id: id.clone(),
+                    model: model.clone(),
+                    event: if thinking {
+                        CanonicalStreamEvent::ReasoningDelta(text.to_owned())
+                    } else {
+                        CanonicalStreamEvent::TextDelta(text.to_owned())
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        let position = out
+            .iter()
+            .position(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. }))
+            .unwrap_or(out.len());
+        out.splice(position..position, frames);
+    }
+
+    fn finish_pending_tool_headers(
+        &mut self,
+        report_context: &Value,
+        frames: &mut Vec<CanonicalStreamFrame>,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        let (id, model) = self.identity(report_context);
+        let declarations = self
+            .tool_name_declarations
+            .get_or_insert_with(|| chat_tool_name_declarations(report_context));
+        for state in self.tool_calls.values_mut() {
+            state.finish_pending_header(declarations, &id, &model, frames)?;
+        }
+        if !self.modern_tool_calls_seen && !self.terminal_only {
+            if let Some(call) =
+                std::mem::take(&mut self.legacy_function_call).into_value(declarations)?
+            {
+                let name = call["name"].as_str().expect("validated legacy name");
+                let index = self.next_tool_index;
+                self.next_tool_index += 1;
+                frames.push(CanonicalStreamFrame {
+                    id: id.clone(),
+                    model: model.clone(),
+                    event: CanonicalStreamEvent::ToolCallStart {
+                        index,
+                        call_id: name.to_owned(),
+                        name: name.to_owned(),
+                    },
+                });
+                if let Some(arguments) = call["arguments"]
+                    .as_str()
+                    .filter(|arguments| !arguments.is_empty())
+                {
+                    frames.push(CanonicalStreamFrame {
+                        id: id.clone(),
+                        model: model.clone(),
+                        event: CanonicalStreamEvent::ToolCallArgumentsDelta {
+                            index,
+                            arguments: arguments.to_owned(),
+                        },
+                    });
+                }
+            }
+        }
+        self.tool_name_bytes = self
+            .tool_calls
+            .values()
+            .map(|state| state.name_state.retained_bytes())
+            .sum();
+        self.pending_tool_argument_bytes = self
+            .tool_calls
+            .values()
+            .map(|state| state.pending_arguments.len())
+            .sum();
+        Ok(())
+    }
+
+    fn close_custom_frames(
+        &mut self,
+        report_context: &Value,
+        frames: &mut Vec<CanonicalStreamFrame>,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        self.flush_citations(report_context, frames, self.observed_end)?;
+        // Audio metadata may follow a choice's finish_reason. Delay the client
+        // terminal until DONE/EOF so its expiry and final usage remain attached.
+        if self.audio.is_present() {
+            frames.retain(|frame| !matches!(frame.event, CanonicalStreamEvent::Finish { .. }));
+            self.finished = false;
+        }
+        let Some(position) = frames
+            .iter()
+            .position(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. }))
+        else {
+            return Ok(());
+        };
+        let (id, model) = self.identity(report_context);
+        let mut closes = Vec::new();
+        self.finish_pending_tool_headers(report_context, &mut closes)?;
+        for state in self
+            .tool_calls
+            .values_mut()
+            .filter(|state| state.custom_open)
+        {
+            if !self.observed_end {
+                return Err(AiSurfaceFinalizeError::new(
+                    "custom tool stream ended before its completion marker",
+                ));
+            }
+            if !state.started_emitted {
+                return Err(AiSurfaceFinalizeError::new(
+                    "custom tool stream ended before its name or call id",
+                ));
+            }
+            closes.push(CanonicalStreamFrame {
+                id: id.clone(),
+                model: model.clone(),
+                event: CanonicalStreamEvent::ToolCallArgumentsDelta {
+                    index: state.canonical_index,
+                    arguments: "\"}".into(),
+                },
+            });
+            state.custom_open = false;
+        }
+        frames.splice(position..position, closes);
+        Ok(())
+    }
+
+    fn finish_frames(&mut self, report_context: &Value) -> Vec<CanonicalStreamFrame> {
+        let mut out = Vec::new();
+        self.flush_google_thought(report_context, &mut out);
+        if !self.started || self.finished {
+            return out;
+        }
+        self.finished = true;
+        let (id, model) = self.identity(report_context);
+        out.push(CanonicalStreamFrame {
+            id,
+            model,
+            event: CanonicalStreamEvent::Finish {
+                finish_reason: self.pending_finish_reason.take(),
+                usage: Self::finish_usage(self.usage_snapshot.as_ref()),
+            },
+        });
+        out
+    }
+
+    fn flush_audio(
+        &mut self,
+        report_context: &Value,
+        frames: &mut Vec<CanonicalStreamFrame>,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        if let Some(audio) = std::mem::take(&mut self.audio).into_value() {
+            let (id, model) = self.identity(report_context);
+            frames.push(CanonicalStreamFrame {
+                id,
+                model,
+                event: CanonicalStreamEvent::AudioOutput {
+                    audio,
+                    format: output_audio_format(report_context).map(str::to_owned),
+                },
+            });
+        }
+        Ok(())
+    }
+
+    /// Observation only needs the terminal metadata. A partial tool identity
+    /// must not turn EOF observation into a content conversion failure.
+    pub(crate) fn finish_observation(
+        &mut self,
+        report_context: &Value,
+    ) -> Vec<CanonicalStreamFrame> {
+        self.finish_frames(report_context)
     }
 
     pub fn finish(
         &mut self,
         report_context: &Value,
     ) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError> {
-        if !self.started || self.finished {
-            return Ok(Vec::new());
+        let mut frames = Vec::new();
+        self.flush_audio(report_context, &mut frames)?;
+        frames.extend(self.finish_frames(report_context));
+        self.close_custom_frames(report_context, &mut frames)?;
+        if !self.citations_observation_only {self.citations.take_ready(true)?;}
+        Ok(frames)
+    }
+
+    fn flush_citations(&mut self, report_context: &Value, frames: &mut Vec<CanonicalStreamFrame>, finished: bool) -> Result<(), AiSurfaceFinalizeError> {
+        if self.citations_observation_only {return Ok(());}
+        for frame in frames.iter() {
+            if let CanonicalStreamEvent::TextDelta(text) = &frame.event { self.citations.text("chat", text); }
         }
-        self.finished = true;
-        let (id, model) = self.identity(report_context);
-        Ok(vec![CanonicalStreamFrame {
-            id,
-            model,
-            event: CanonicalStreamEvent::Finish {
-                finish_reason: self.pending_finish_reason.take(),
-                usage: None,
-            },
-        }])
+        let citations = self.citations.take_ready(finished)?;
+        if !citations.is_empty() {
+            let (id, model) = self.identity(report_context);
+            let position = frames.iter().position(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. })).unwrap_or(frames.len());
+            frames.insert(position, CanonicalStreamFrame {id, model, event: CanonicalStreamEvent::Citations(citations)});
+        }
+        Ok(())
     }
 }
 
 impl OpenAIResponsesProviderState {
+    pub(crate) fn citation_observation() -> Self {
+        Self { citations_observation_only: true, ..Self::default() }
+    }
     pub(crate) fn observed_end(&self) -> bool {
         self.finished
     }
@@ -459,6 +1447,7 @@ impl OpenAIResponsesProviderState {
     pub(crate) fn terminal_observation() -> Self {
         Self {
             terminal_only: true,
+            citations_observation_only: true,
             ..Self::default()
         }
     }
@@ -572,6 +1561,7 @@ impl OpenAIResponsesProviderState {
             self.ensure_started(report_context, out);
             return;
         }
+        if !self.citations_observation_only {self.citations.text(&key, text);}
         self.text_parts.entry(key).or_default().push_str(text);
         self.ensure_started(report_context, out);
         let (id, model) = self.identity(report_context);
@@ -596,12 +1586,13 @@ impl OpenAIResponsesProviderState {
             return;
         }
         let missing = {
-            let current = self.text_parts.entry(key).or_default();
+            let current = self.text_parts.entry(key.clone()).or_default();
             let missing = if text.starts_with(current.as_str()) {
                 text[current.len()..].to_string()
             } else if current.as_str() == text || current.starts_with(text) {
                 String::new()
             } else {
+                if !self.citations_observation_only {self.citations.invalidate_part(&key);}
                 text.to_string()
             };
             if !missing.is_empty() {
@@ -612,6 +1603,7 @@ impl OpenAIResponsesProviderState {
         if missing.is_empty() {
             return;
         }
+        if !self.citations_observation_only {self.citations.text(&key, &missing);}
         self.ensure_started(report_context, out);
         let (id, model) = self.identity(report_context);
         out.push(CanonicalStreamFrame {
@@ -619,6 +1611,69 @@ impl OpenAIResponsesProviderState {
             model,
             event: CanonicalStreamEvent::TextDelta(missing),
         });
+    }
+
+    fn emit_refusal_text(
+        &mut self,
+        report_context: &Value,
+        out: &mut Vec<CanonicalStreamFrame>,
+        key: String,
+        text: &str,
+        authoritative: bool,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.ensure_started(report_context, out);
+        if self.terminal_only {
+            return;
+        }
+        let current = self.refusal_parts.entry(key).or_default();
+        let missing = if !authoritative {
+            text.to_owned()
+        } else if let Some(rest) = text.strip_prefix(current.as_str()) {
+            rest.to_owned()
+        } else if current.starts_with(text) {
+            String::new()
+        } else {
+            text.to_owned()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        current.push_str(&missing);
+        let (id, model) = self.identity(report_context);
+        out.push(CanonicalStreamFrame {
+            id,
+            model,
+            event: CanonicalStreamEvent::RefusalDelta(missing),
+        });
+    }
+
+    fn emit_refusal_part(
+        &mut self,
+        report_context: &Value,
+        out: &mut Vec<CanonicalStreamFrame>,
+        key: String,
+        part: &Map<String, Value>,
+    ) {
+        let block = CanonicalContentBlock::Unknown {
+            raw_type: "refusal".into(),
+            payload: Value::Object(part.clone()),
+            extensions: Default::default(),
+        };
+        if let Some(text) = crate::protocol::canonical::canonical_refusal_text(&block) {
+            self.emit_refusal_text(report_context, out, key, text, true);
+        } else if !(part
+            .keys()
+            .all(|key| matches!(key.as_str(), "type" | "refusal"))
+            && part
+                .get("refusal")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.trim().is_empty()))
+        {
+            out.push(self.unknown_frame(report_context, Value::Object(part.clone())));
+        }
     }
 
     fn emit_missing_reasoning(
@@ -844,6 +1899,9 @@ impl OpenAIResponsesProviderState {
         // sync Responses aggregator retains the original item verbatim. Treat these
         // sidecars as recognized while continuing to fail closed for semantic fields
         // (for example `caller`) that the canonical tool-call events cannot represent.
+        // Permissive cross-format streams must still emit the executable call when
+        // the target cannot carry these sidecars. Strict conversion keeps rejecting
+        // that metadata loss for non-OpenAI targets.
         const EXECUTION_FIELDS: &[&str] = &[
             "type",
             "id",
@@ -865,9 +1923,11 @@ impl OpenAIResponsesProviderState {
                     "openai:chat" | "openai:responses" | "openai:responses:compact"
                 )
             });
+        let allow_chat_metadata = chat_metadata_target_supported
+            || !strict_format_conversion(report_context).unwrap_or(false);
         if item.keys().any(|field| {
             !EXECUTION_FIELDS.contains(&field.as_str())
-                && !(chat_metadata_target_supported
+                && !(allow_chat_metadata
                     && (field == "internal_chat_message_metadata_passthrough"
                         || (field == "metadata" && has_chat_metadata_passthrough)))
         }) {
@@ -920,6 +1980,7 @@ impl OpenAIResponsesProviderState {
         out: &mut Vec<CanonicalStreamFrame>,
         item: &Map<String, Value>,
         output_index: Option<usize>,
+        final_item: bool,
     ) {
         if item.get("type").and_then(Value::as_str) != Some("custom_tool_call") {
             return;
@@ -931,15 +1992,70 @@ impl OpenAIResponsesProviderState {
             .filter(|value| !value.is_empty())
             .unwrap_or("custom_tool")
             .to_string();
-        let arguments = if self.terminal_only {
-            String::new()
-        } else {
-            tool_arguments_from_maybe_json_string(
-                item.get("input").or_else(|| item.get("arguments")),
-                "input",
+        self.ensure_started(report_context, out);
+        let key = item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let index = self.tool_index_for_key(key, output_index);
+        let state = self.tool_calls.entry(index).or_default();
+        if let Some(id) = item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+        {
+            state.call_id = id.to_owned();
+        }
+        state.name = name;
+        if !self.terminal_only
+            && !Self::append_custom_input(
+                state,
+                item.get("input")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                true,
+                final_item,
             )
+        {
+            out.push(self.unknown_frame(report_context, Value::Object(item.clone())));
+            return;
+        }
+        self.emit_ready_tool_call(report_context, out, index);
+    }
+
+    fn append_custom_input(
+        state: &mut OpenAIResponsesProviderToolState,
+        input: &str,
+        snapshot: bool,
+        done: bool,
+    ) -> bool {
+        if state.custom_finished {
+            return !snapshot || input == state.custom_input;
+        }
+        let piece = if snapshot {
+            let Some(piece) = input.strip_prefix(state.custom_input.as_str()) else {
+                return false;
+            };
+            piece
+        } else {
+            input
         };
-        self.emit_generic_tool_call_item(report_context, out, item, output_index, name, arguments);
+        if state.custom_input.len().saturating_add(piece.len()) > 16 * 1024 * 1024 {
+            return false;
+        }
+        if !state.custom_started {
+            state.arguments.push_str("{\"input\":\"");
+            state.custom_started = true;
+        }
+        let quoted = serde_json::to_string(piece).expect("string serialization");
+        state.arguments.push_str(&quoted[1..quoted.len() - 1]);
+        state.custom_input.push_str(piece);
+        if done {
+            state.arguments.push_str("\"}");
+            state.custom_finished = true;
+        }
+        true
     }
 
     fn emit_shell_tool_call_item(
@@ -1225,6 +2341,15 @@ impl OpenAIResponsesProviderState {
                         self.emit_missing_text(report_context, out, key, text);
                     }
                 }
+                if !self.citations_observation_only {
+                    if let Some(annotations) = content.get("annotations").and_then(Value::as_array) {
+                        let key = Self::text_part_key_from_message_item(output_index, item, content_index);
+                        for annotation in annotations {self.citations.observe(&key, annotation, false);}
+                    }
+                }
+            } else if content.get("type").and_then(Value::as_str) == Some("refusal") {
+                let key = Self::text_part_key_from_message_item(output_index, item, content_index);
+                self.emit_refusal_part(report_context, out, key, content);
             }
         }
     }
@@ -1440,7 +2565,13 @@ impl OpenAIResponsesProviderState {
                 true
             }
             "custom_tool_call" => {
-                self.emit_custom_tool_call_item(report_context, out, item, output_index);
+                self.emit_custom_tool_call_item(
+                    report_context,
+                    out,
+                    item,
+                    output_index,
+                    final_item,
+                );
                 true
             }
             "local_shell_call" | "shell_call" => {
@@ -1558,7 +2689,23 @@ impl OpenAIResponsesProviderState {
                     .opaque_completed_item_keys
                     .contains(&self.retained_output_item_key(item))
             {
-                out.push(self.unknown_frame(report_context, Value::Object(item.clone())));
+                if crate::provider_compat::tool_search::native_search_item_type(raw_item).is_some()
+                {
+                    // Some Responses providers send native search items only in
+                    // the terminal snapshot. Keep their native calls/results for
+                    // Responses clients; the matrix decides foreign support.
+                    let event = json!({"type":"response.output_item.done","output_index":output_index,"item":raw_item});
+                    self.emit_output_item_event(
+                        report_context,
+                        out,
+                        &event,
+                        item,
+                        Some(output_index),
+                        true,
+                    );
+                } else {
+                    out.push(self.unknown_frame(report_context, Value::Object(item.clone())));
+                }
             }
         }
     }
@@ -1627,6 +2774,13 @@ impl OpenAIResponsesProviderState {
                 }
                 _ => {}
             },
+            "response.output_text.annotation.added" => {
+                self.ensure_started(report_context, &mut out);
+                if !self.citations_observation_only {
+                    let annotation = value.get("annotation").ok_or_else(|| AiSurfaceFinalizeError::new("Responses annotation event is missing its annotation"))?;
+                    self.citations.observe(&Self::text_part_key_from_event(value), annotation, false);
+                }
+            }
             "response.content_part.added" | "response.content_part.done" => {
                 if let Some(part) = value.get("part").and_then(Value::as_object) {
                     if part.get("type").and_then(Value::as_str) == Some("output_text") {
@@ -1636,6 +2790,15 @@ impl OpenAIResponsesProviderState {
                                 self.emit_missing_text(report_context, &mut out, key, text);
                             }
                         }
+                        if !self.citations_observation_only {
+                            if let Some(annotations) = part.get("annotations").and_then(Value::as_array) {
+                                let key = Self::text_part_key_from_event(value);
+                                for annotation in annotations {self.citations.observe(&key, annotation, false);}
+                            }
+                        }
+                    } else if part.get("type").and_then(Value::as_str) == Some("refusal") {
+                        let key = Self::text_part_key_from_event(value);
+                        self.emit_refusal_part(report_context, &mut out, key, part);
                     }
                 }
             }
@@ -1682,24 +2845,15 @@ impl OpenAIResponsesProviderState {
                     .unwrap_or_default();
                 if !piece.is_empty() {
                     let key = Self::text_part_key_from_event(value);
-                    self.emit_text_delta(report_context, &mut out, key, piece);
+                    self.emit_refusal_text(report_context, &mut out, key, piece, false);
                 }
             }
             "response.refusal.done" => {
-                let refusal = value
-                    .get("refusal")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        value
-                            .get("part")
-                            .and_then(Value::as_object)
-                            .and_then(|part| part.get("refusal"))
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or_default();
-                if !refusal.is_empty() {
-                    let key = Self::text_part_key_from_event(value);
-                    self.emit_missing_text(report_context, &mut out, key, refusal);
+                let key = Self::text_part_key_from_event(value);
+                if let Some(refusal) = value.get("refusal").and_then(Value::as_str) {
+                    self.emit_refusal_text(report_context, &mut out, key, refusal, true);
+                } else if let Some(part) = value.get("part").and_then(Value::as_object) {
+                    self.emit_refusal_part(report_context, &mut out, key, part);
                 }
             }
             "response.audio.transcript.delta" => {
@@ -1835,7 +2989,11 @@ impl OpenAIResponsesProviderState {
                         .to_string();
                 }
                 if !self.terminal_only {
-                    state.arguments.push_str(delta);
+                    if !Self::append_custom_input(state, delta, false, false) {
+                        return Err(AiSurfaceFinalizeError::new(
+                            "invalid or oversized custom tool input",
+                        ));
+                    }
                 }
                 self.emit_ready_tool_call(report_context, &mut out, index);
             }
@@ -1865,11 +3023,11 @@ impl OpenAIResponsesProviderState {
                         .to_string();
                 }
                 if !self.terminal_only {
-                    let arguments = tool_arguments_from_maybe_json_string(
-                        Some(&Value::String(input.to_string())),
-                        "input",
-                    );
-                    Self::merge_tool_call_arguments(state, &arguments);
+                    if !Self::append_custom_input(state, input, true, true) {
+                        return Err(AiSurfaceFinalizeError::new(
+                            "custom tool input disagrees with streamed fragments",
+                        ));
+                    }
                 }
                 self.emit_ready_tool_call(report_context, &mut out, index);
             }
@@ -2136,15 +3294,29 @@ impl OpenAIResponsesProviderState {
             }
         }
 
+        self.flush_citations(report_context, &mut out, self.finished)?;
         Ok(out)
+    }
+
+    fn flush_citations(&mut self, report_context: &Value, out: &mut Vec<CanonicalStreamFrame>, finished: bool) -> Result<(), AiSurfaceFinalizeError> {
+        if self.citations_observation_only {return Ok(());}
+        let citations = self.citations.take_ready(finished)?;
+        if !citations.is_empty() {
+            let (id, model) = self.identity(report_context);
+            let position = out.iter().position(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. })).unwrap_or(out.len());
+            out.insert(position, CanonicalStreamFrame {id, model, event: CanonicalStreamEvent::Citations(citations)});
+        }
+        Ok(())
     }
 
     pub fn finish(
         &mut self,
         report_context: &Value,
     ) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError> {
+        let mut out = Vec::new();
+        self.flush_citations(report_context, &mut out, true)?;
         if !self.started || self.finished {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         self.finished = true;
         let (id, model) = self.identity(report_context);
@@ -2153,14 +3325,15 @@ impl OpenAIResponsesProviderState {
         } else {
             Some("tool_calls".to_string())
         };
-        Ok(vec![CanonicalStreamFrame {
+        out.push(CanonicalStreamFrame {
             id,
             model,
             event: CanonicalStreamEvent::Finish {
                 finish_reason,
                 usage: None,
             },
-        }])
+        });
+        Ok(out)
     }
 }
 
@@ -2196,6 +3369,8 @@ pub struct OpenAIChatClientEmitter {
     finished: bool,
     next_tool_call_index: usize,
     tool_call_index_by_canonical: BTreeMap<usize, usize>,
+    pending_tool_signatures: BTreeMap<usize, String>,
+    started_tool_calls: BTreeSet<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -2210,6 +3385,8 @@ struct OpenAIResponsesClientToolState {
     web_search: bool,
     wrapped_custom: bool,
     custom_input: Option<String>,
+    custom_input_stream: crate::provider_compat::custom_tools::CustomInputStream,
+    custom_input_emitted: String,
 }
 
 impl OpenAIResponsesClientToolState {
@@ -2246,6 +3423,7 @@ struct OpenAIResponsesClientToolResultState {
     content: String,
     output_index: Option<usize>,
     item_started: bool,
+    snapshot: Option<Value>,
 }
 
 fn web_search_query_from_arguments(arguments: &str) -> String {
@@ -2279,6 +3457,9 @@ pub struct OpenAIResponsesClientEmitter {
     text_item_started: bool,
     text_part_started: bool,
     message_output_index: Option<usize>,
+    refusal_output_index: Option<usize>,
+    refusal_item_id: Option<String>,
+    refusal: String,
     /// Citations projected onto the answer text, kept on the finished message
     /// item so non-incremental clients see them too.
     annotations: Vec<Value>,
@@ -2354,6 +3535,13 @@ impl OpenAIChatClientEmitter {
         self.update_identity(&frame);
         match frame.event {
             CanonicalStreamEvent::Start => self.ensure_started(),
+            CanonicalStreamEvent::RefusalDelta(text) => {
+                let mut out = self.ensure_started()?;
+                out.extend(self.encode_chunk(json!({"id":self.response_id.as_deref().unwrap_or("chatcmpl-local-stream"),
+                    "object":"chat.completion.chunk","created":openai_responses_current_timestamp(),"model":self.model.as_deref().unwrap_or("unknown"),
+                    "choices":[{"index":0,"delta":{"refusal":text},"finish_reason":null}]}))?);
+                Ok(out)
+            }
             CanonicalStreamEvent::TextDelta(text) => {
                 let mut out = self.ensure_started()?;
                 out.extend(
@@ -2407,8 +3595,14 @@ impl OpenAIChatClientEmitter {
                 }))?);
                 Ok(out)
             }
+            CanonicalStreamEvent::ClaudeCitation { .. } => Err(AiSurfaceFinalizeError::new(
+                "native Claude citation locations and sealed pointers cannot be represented in Chat annotations",
+            )),
             CanonicalStreamEvent::Citations(citations) => {
-                let annotations = canonical_citations_to_openai_annotations(&citations);
+                let annotations = crate::formats::shared::citations::canonical_citations_to_openai_chat_annotations(&citations);
+                if annotations.iter().any(|annotation| !crate::formats::shared::citations::openai_url_annotation_has_span(annotation, None)) {
+                    return Err(AiSurfaceFinalizeError::new("Chat URL citations require a reliable answer span"));
+                }
                 if annotations.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -2430,6 +3624,25 @@ impl OpenAIChatClientEmitter {
                 Ok(out)
             }
             CanonicalStreamEvent::ReasoningSignature(_) => Ok(Vec::new()),
+            CanonicalStreamEvent::TextSignature(signature) => {
+                let Some(detail) =
+                    crate::provider_compat::gemini_signature::text_reference_detail(&signature, 0)
+                else {
+                    return Ok(Vec::new());
+                };
+                let mut out = self.ensure_started()?;
+                out.extend(self.encode_chunk(json!({"id":self.response_id.as_deref().unwrap_or("chatcmpl-local-stream"), "object":"chat.completion.chunk", "model":self.model.as_deref().unwrap_or("unknown"), "choices":[{"index":0,"delta":{"reasoning_details":[detail]},"finish_reason":null}]}))?);
+                Ok(out)
+            }
+            CanonicalStreamEvent::AudioOutput { audio, .. } => {
+                let mut out = self.ensure_started()?;
+                out.extend(self.encode_chunk(json!({
+                    "id":self.response_id.as_deref().unwrap_or("chatcmpl-local-stream"),
+                    "object":"chat.completion.chunk", "model":self.model.as_deref().unwrap_or("unknown"),
+                    "choices":[{"index":0,"delta":{"audio":audio},"finish_reason":Value::Null}],
+                }))?);
+                Ok(out)
+            }
             CanonicalStreamEvent::ContentPart(part) => {
                 let placeholder = openai_stream_placeholder_for_content_part(&part);
                 let mut out = self.ensure_started()?;
@@ -2477,6 +3690,11 @@ impl OpenAIChatClientEmitter {
             } => {
                 let mut out = self.ensure_started()?;
                 let chat_index = self.chat_tool_call_index(index);
+                self.started_tool_calls.insert(index);
+                let mut call = json!({"index":chat_index,"id":call_id,"type":"function","function":{"name":name,"arguments":""}});
+                if let Some(signature) = self.pending_tool_signatures.remove(&index) {
+                    call["extra_content"] = json!({"google":{"thought_signature":signature}});
+                }
                 out.extend(
                     self.encode_chunk(build_openai_chat_chunk(
                         self.response_id
@@ -2484,21 +3702,24 @@ impl OpenAIChatClientEmitter {
                             .unwrap_or("chatcmpl-local-stream"),
                         self.model.as_deref().unwrap_or("unknown"),
                         String::new(),
-                        Some(vec![json!({
-                            "index": chat_index,
-                            "id": call_id,
-                            "type": "function",
-                            "function": {
-                                "name": name,
-                                "arguments": "",
-                            }
-                        })]),
+                        Some(vec![call]),
                         None,
                     ))?,
                 );
                 Ok(out)
             }
-            CanonicalStreamEvent::ToolCallSignature { .. } => Ok(Vec::new()),
+            CanonicalStreamEvent::ToolCallSignature { index, signature } => {
+                if !self.started_tool_calls.contains(&index) {
+                    if self.pending_tool_signatures.len() < 128 && signature.len() <= 256 * 1024 {
+                        self.pending_tool_signatures.insert(index, signature);
+                    }
+                    return Ok(Vec::new());
+                }
+                let mut out = self.ensure_started()?;
+                let index = self.chat_tool_call_index(index);
+                out.extend(self.encode_chunk(json!({"id":self.response_id.as_deref().unwrap_or("chatcmpl-local-stream"), "object":"chat.completion.chunk", "model":self.model.as_deref().unwrap_or("unknown"), "choices":[{"index":0,"delta":{"tool_calls":[{"index":index,"extra_content":{"google":{"thought_signature":signature}}}]},"finish_reason":null}]}))?);
+                Ok(out)
+            }
             CanonicalStreamEvent::ToolCallArgumentsDelta { index, arguments } => {
                 let mut out = self.ensure_started()?;
                 let chat_index = self.chat_tool_call_index(index);
@@ -2550,6 +3771,64 @@ impl OpenAIChatClientEmitter {
                     }]
                 }))?);
                 Ok(out)
+            }
+            CanonicalStreamEvent::ToolResultSnapshot { block, .. } => {
+                let crate::protocol::canonical::CanonicalContentBlock::ToolResult {
+                    tool_use_id,
+                    name,
+                    output,
+                    content_text,
+                    is_error,
+                    extensions,
+                } = *block
+                else {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "invalid typed tool result snapshot",
+                    ));
+                };
+                let blocks = crate::protocol::canonical::canonical_tool_result_content_blocks(
+                    output.as_ref(),
+                    content_text.as_deref(),
+                    &extensions,
+                )
+                .ok_or_else(|| AiSurfaceFinalizeError::new("invalid typed tool result content"))?;
+                if blocks.iter().any(|block| {
+                    !matches!(
+                        block,
+                        crate::protocol::canonical::CanonicalContentBlock::Text { .. }
+                    )
+                }) {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "Chat streaming tool results cannot represent native media",
+                    ));
+                }
+                let (content, extra) =
+                    crate::formats::openai::responses::request::responses_tool_result_payload(
+                        output.as_ref(),
+                        content_text.as_deref(),
+                        is_error,
+                        &extensions,
+                    )
+                    .ok_or_else(|| {
+                        AiSurfaceFinalizeError::new("Chat cannot represent this tool result")
+                    })?;
+                let content = content
+                    .as_str()
+                    .filter(|_| extra.is_empty())
+                    .ok_or_else(|| {
+                        AiSurfaceFinalizeError::new("Chat streaming tool results require text")
+                    })?
+                    .to_owned();
+                self.emit(CanonicalStreamFrame {
+                    id: frame.id,
+                    model: frame.model,
+                    event: CanonicalStreamEvent::ToolResultDelta {
+                        index: 0,
+                        tool_use_id,
+                        name,
+                        content,
+                    },
+                })
             }
             CanonicalStreamEvent::UnknownEvent(payload)
                 if openai_stream_terminal_error_body(&payload).is_some() =>
@@ -2956,6 +4235,46 @@ impl OpenAIResponsesClientEmitter {
         Ok(out)
     }
 
+    fn ensure_refusal_item_started(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        let mut out = self.ensure_started()?;
+        if self.refusal_output_index.is_some() {
+            return Ok(out);
+        }
+        let index = self.next_output_index;
+        self.next_output_index += 1;
+        self.refusal_output_index = Some(index);
+        let item_id = format!(
+            "{}_refusal",
+            openai_responses_message_item_id(self.response_id(), index)
+        );
+        self.refusal_item_id = Some(item_id.clone());
+        out.extend(self.encode_response_event("response.output_item.added",json!({"type":"response.output_item.added","response_id":self.response_id(),
+            "output_index":index,"item":{"id":item_id,"type":"message","role":"assistant","status":"in_progress","content":[]}}))?);
+        out.extend(self.encode_response_event("response.content_part.added",json!({"type":"response.content_part.added","response_id":self.response_id(),
+            "output_index":index,"item_id":self.refusal_item_id,"content_index":0,"part":{"type":"refusal","refusal":""}}))?);
+        Ok(out)
+    }
+
+    fn refusal_item(&self) -> Value {
+        json!({"id":self.refusal_item_id,"type":"message","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":self.refusal}]})
+    }
+
+    fn finish_refusal_item(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        let Some(index) = self.refusal_output_index else {
+            return Ok(Vec::new());
+        };
+        let mut out=self.encode_response_event("response.refusal.done",json!({"type":"response.refusal.done","response_id":self.response_id(),
+            "output_index":index,"item_id":self.refusal_item_id,"content_index":0,"refusal":self.refusal}))?;
+        out.extend(self.encode_response_event("response.content_part.done",json!({"type":"response.content_part.done","response_id":self.response_id(),
+            "output_index":index,"item_id":self.refusal_item_id,"content_index":0,"part":{"type":"refusal","refusal":self.refusal}}))?);
+        out.extend(self.encode_response_event(
+            "response.output_item.done",
+            json!({"type":"response.output_item.done","response_id":self.response_id(),
+            "output_index":index,"item":self.refusal_item()}),
+        )?);
+        Ok(out)
+    }
+
     fn finish_text_item(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
         if !self.text_item_started {
             return Ok(Vec::new());
@@ -3095,13 +4414,26 @@ impl OpenAIResponsesClientEmitter {
                 continue;
             }
             if let Some(input) = &state.custom_input {
+                if !input.starts_with(&state.custom_input_emitted) {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "custom tool input disagrees with streamed fragments",
+                    ));
+                }
                 for (event, field) in [
                     ("response.custom_tool_call_input.delta", "delta"),
                     ("response.custom_tool_call_input.done", "input"),
                 ] {
+                    let text = if field == "delta" {
+                        &input[state.custom_input_emitted.len()..]
+                    } else {
+                        input.as_str()
+                    };
+                    if field == "delta" && text.is_empty() {
+                        continue;
+                    }
                     out.extend(self.encode_response_event(event, json!({
                         "type": event, "response_id": self.response_id(), "output_index": output_index,
-                        "item_id": item_id, "call_id": call_id, (field): input,
+                        "item_id": item_id, "call_id": call_id, (field): text,
                     }))?);
                 }
             } else {
@@ -3138,6 +4470,16 @@ impl OpenAIResponsesClientEmitter {
         for index in indices {
             let output_index = self.ensure_tool_result_output_index(index);
             let state = self.tool_results.get(&index).cloned().unwrap_or_default();
+            if let Some(item) = state.snapshot {
+                out.extend(self.encode_response_event(
+                    "response.output_item.done",
+                    json!({
+                        "type":"response.output_item.done","response_id":self.response_id(),
+                        "output_index":output_index,"item":item,
+                    }),
+                )?);
+                continue;
+            }
             let item_id = if state.tool_use_id.is_empty() {
                 build_generated_tool_call_id(index)
             } else {
@@ -3237,6 +4579,9 @@ impl OpenAIResponsesClientEmitter {
                 }),
             ));
         }
+        if let Some(index) = self.refusal_output_index {
+            ordered_output.push((index, self.refusal_item()));
+        }
         for (index, state) in &self.tool_calls {
             if let (Some(output_index), Some(carrier)) = (
                 state.thought_signature_output_index,
@@ -3284,6 +4629,10 @@ impl OpenAIResponsesClientEmitter {
         }
         for (index, state) in &self.tool_results {
             if let Some(output_index) = state.output_index {
+                if let Some(item) = &state.snapshot {
+                    ordered_output.push((output_index, item.clone()));
+                    continue;
+                }
                 let item_id = if state.tool_use_id.is_empty() {
                     build_generated_tool_call_id(*index)
                 } else {
@@ -3396,6 +4745,7 @@ impl OpenAIResponsesClientEmitter {
         let mut out = self.ensure_started()?;
         out.extend(self.finish_reasoning_item()?);
         out.extend(self.finish_text_item()?);
+        out.extend(self.finish_refusal_item()?);
         out.extend(self.finish_tool_items()?);
         out.extend(self.finish_tool_result_items()?);
         if event_type == "response.completed" {
@@ -3416,6 +4766,13 @@ impl OpenAIResponsesClientEmitter {
         self.update_identity(&frame);
         match frame.event {
             CanonicalStreamEvent::Start => self.ensure_started(),
+            CanonicalStreamEvent::RefusalDelta(text) => {
+                let mut out = self.ensure_refusal_item_started()?;
+                self.refusal.push_str(&text);
+                out.extend(self.encode_response_event("response.refusal.delta",json!({"type":"response.refusal.delta","response_id":self.response_id(),
+                    "output_index":self.refusal_output_index,"item_id":self.refusal_item_id,"content_index":0,"delta":text}))?);
+                Ok(out)
+            }
             CanonicalStreamEvent::TextDelta(text) => {
                 let mut out = self.ensure_text_item_started()?;
                 self.text.push_str(&text);
@@ -3439,8 +4796,14 @@ impl OpenAIResponsesClientEmitter {
                 out.extend(self.encode_reasoning_text_delta(&text)?);
                 Ok(out)
             }
+            CanonicalStreamEvent::ClaudeCitation { .. } => Err(AiSurfaceFinalizeError::new(
+                "native Claude citation locations and sealed pointers cannot be represented in Responses annotations",
+            )),
             CanonicalStreamEvent::Citations(citations) => {
                 let annotations = canonical_citations_to_openai_annotations(&citations);
+                if annotations.iter().any(|annotation| !crate::formats::shared::citations::openai_url_annotation_has_span(annotation, None)) {
+                    return Err(AiSurfaceFinalizeError::new("Responses URL citations require a reliable answer span"));
+                }
                 if annotations.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -3489,7 +4852,38 @@ impl OpenAIResponsesClientEmitter {
                 self.reasoning_part_started = false;
                 Ok(out)
             }
-            CanonicalStreamEvent::ReasoningSignature(_) => Ok(Vec::new()),
+            CanonicalStreamEvent::ReasoningSignature(_)
+            | CanonicalStreamEvent::TextSignature(_) => Ok(Vec::new()),
+            CanonicalStreamEvent::AudioOutput { audio, .. } => {
+                let object = super::audio::validate_audio(&audio)?;
+                let data = object
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let transcript = object
+                    .get("transcript")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
+                if data.is_none() {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "Chat output audio has no transferable audio bytes",
+                    ));
+                }
+                let mut out = self.ensure_started()?;
+                if let Some(data) = data {
+                    super::audio::decode_audio_data(data)?;
+                    out.extend(self.encode_response_event("response.audio.delta",json!({"type":"response.audio.delta","response_id":self.response_id(),"delta":data}))?);
+                }
+                if let Some(text) = transcript {
+                    out.extend(self.encode_response_event("response.audio.transcript.delta",json!({"type":"response.audio.transcript.delta","response_id":self.response_id(),"delta":text}))?);
+                    out.extend(self.encode_response_event("response.audio.transcript.done",json!({"type":"response.audio.transcript.done","response_id":self.response_id()}))?);
+                }
+                out.extend(self.encode_response_event(
+                    "response.audio.done",
+                    json!({"type":"response.audio.done","response_id":self.response_id()}),
+                )?);
+                Ok(out)
+            }
             CanonicalStreamEvent::ContentPart(part) => {
                 let placeholder = openai_stream_placeholder_for_content_part(&part);
                 let mut out = self.ensure_text_item_started()?;
@@ -3670,7 +5064,25 @@ impl OpenAIResponsesClientEmitter {
                 let response_id = self.response_id().to_string();
                 let state = self.tool_calls.entry(index).or_default();
                 state.arguments.push_str(&arguments);
-                if state.web_search || state.wrapped_custom {
+                if state.wrapped_custom {
+                    let text = state.custom_input_stream.feed(&arguments)?;
+                    if text.is_empty() {
+                        return Ok(out);
+                    }
+                    state.custom_input_emitted.push_str(&text);
+                    let call_id = if state.call_id.is_empty() {
+                        build_generated_tool_call_id(index)
+                    } else {
+                        state.call_id.clone()
+                    };
+                    let item_id = self.tool_call_item_id(index);
+                    out.extend(self.encode_response_event("response.custom_tool_call_input.delta", json!({
+                        "type":"response.custom_tool_call_input.delta", "response_id":response_id,
+                        "output_index":output_index, "item_id":item_id, "call_id":call_id, "delta":text,
+                    }))?);
+                    return Ok(out);
+                }
+                if state.web_search {
                     return Ok(out);
                 }
                 let call_id = if state.call_id.is_empty() {
@@ -3698,6 +5110,15 @@ impl OpenAIResponsesClientEmitter {
                 name,
                 content,
             } => {
+                if self
+                    .tool_results
+                    .get(&index)
+                    .is_some_and(|state| state.snapshot.is_some())
+                {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "tool result text arrived after its complete snapshot",
+                    ));
+                }
                 let mut out = self.ensure_started()?;
                 let output_index = self.ensure_tool_result_output_index(index);
                 let response_id = self.response_id().to_string();
@@ -3767,6 +5188,72 @@ impl OpenAIResponsesClientEmitter {
                 }
                 Ok(out)
             }
+            CanonicalStreamEvent::ToolResultSnapshot { index, block } => {
+                let crate::protocol::canonical::CanonicalContentBlock::ToolResult {
+                    tool_use_id,
+                    name,
+                    output,
+                    content_text,
+                    is_error,
+                    extensions,
+                } = *block
+                else {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "invalid typed tool result snapshot",
+                    ));
+                };
+                let (payload, extra) =
+                    crate::formats::openai::responses::request::responses_tool_result_payload(
+                        output.as_ref(),
+                        content_text.as_deref(),
+                        is_error,
+                        &extensions,
+                    )
+                    .ok_or_else(|| {
+                        AiSurfaceFinalizeError::new(
+                            "Responses cannot represent this tool result media",
+                        )
+                    })?;
+                if !extra.is_empty() {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "Responses tool-result media requires unsupported extra user content",
+                    ));
+                }
+                let mut item = json!({"id":format!("{tool_use_id}_output"),"type":"function_call_output",
+                    "call_id":tool_use_id,"output":payload});
+                if let Some(name) = &name {
+                    item["name"] = name.clone().into();
+                }
+                let state = self.tool_results.entry(index).or_default();
+                if let Some(previous) = &state.snapshot {
+                    return if previous == &item {
+                        Ok(Vec::new())
+                    } else {
+                        Err(AiSurfaceFinalizeError::new(
+                            "tool result snapshot changed after emission",
+                        ))
+                    };
+                }
+                if state.item_started || !state.content.is_empty() {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "tool result changed from text deltas to a typed snapshot",
+                    ));
+                }
+                state.tool_use_id = tool_use_id;
+                state.name = name;
+                state.snapshot = Some(item.clone());
+                state.item_started = true;
+                let mut out = self.ensure_started()?;
+                let output_index = self.ensure_tool_result_output_index(index);
+                out.extend(self.encode_response_event(
+                    "response.output_item.added",
+                    json!({
+                        "type":"response.output_item.added","response_id":self.response_id(),
+                        "output_index":output_index,"item":item,
+                    }),
+                )?);
+                Ok(out)
+            }
             CanonicalStreamEvent::UnknownEvent(payload)
                 if openai_stream_terminal_error_body(&payload).is_some() =>
             {
@@ -3801,6 +5288,7 @@ impl OpenAIResponsesClientEmitter {
                 let mut out = self.ensure_started()?;
                 out.extend(self.finish_reasoning_item()?);
                 out.extend(self.finish_text_item()?);
+                out.extend(self.finish_refusal_item()?);
                 out.extend(self.finish_tool_items()?);
                 out.extend(self.finish_tool_result_items()?);
                 let usage = usage.unwrap_or_default();
@@ -3893,31 +5381,6 @@ fn openai_tool_result_content_from_value(value: Option<&Value>) -> String {
         Some(Value::Null) | None => String::new(),
         Some(value) => value.to_string(),
     }
-}
-
-fn tool_arguments_from_maybe_json_string(value: Option<&Value>, fallback_key: &str) -> String {
-    match value {
-        Some(Value::String(text)) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return String::new();
-            }
-            match serde_json::from_str::<Value>(trimmed) {
-                Ok(Value::Object(_)) => trimmed.to_string(),
-                Ok(parsed) => single_field_tool_arguments(fallback_key, parsed),
-                Err(_) => single_field_tool_arguments(fallback_key, Value::String(text.clone())),
-            }
-        }
-        Some(value @ Value::Object(_)) => value.to_string(),
-        Some(Value::Null) | None => String::new(),
-        Some(value) => single_field_tool_arguments(fallback_key, value.clone()),
-    }
-}
-
-fn single_field_tool_arguments(key: &str, value: Value) -> String {
-    let mut arguments = Map::new();
-    arguments.insert(key.to_string(), value);
-    Value::Object(arguments).to_string()
 }
 
 fn tool_arguments_from_named_fields(item: &Map<String, Value>, field_names: &[&str]) -> String {
@@ -4034,6 +5497,19 @@ fn openai_responses_incomplete_finish_reason(payload: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reasoning_text_only_delta_is_recognized_as_reasoning() {
+        let mut state = super::OpenAIChatProviderState::default();
+        let frames = state.push_line(&serde_json::json!({}),
+            b"data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_text\":\"thought\"}}]}\n".to_vec()).unwrap();
+        assert!(frames.iter().any(|frame| matches!(&frame.event,
+            crate::protocol::stream::CanonicalStreamEvent::ReasoningDelta(text) if text == "thought")));
+        assert!(!frames.iter().any(|frame| matches!(
+            &frame.event,
+            crate::protocol::stream::CanonicalStreamEvent::UnknownEvent(_)
+        )));
+    }
+
     use super::*;
     use crate::formats::claude::messages::stream::ClaudeClientEmitter;
     use crate::formats::gemini::generate_content::stream::GeminiClientEmitter;
@@ -4041,6 +5517,1987 @@ mod tests {
 
     fn data_line(value: Value) -> Vec<u8> {
         format!("data: {}\n", value).into_bytes()
+    }
+
+    fn round14_wire(events: Vec<Value>) -> Vec<u8> {
+        (events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>()
+            + "data: [DONE]\n\n")
+            .into_bytes()
+    }
+
+    fn round14_legacy_wire() -> Vec<u8> {
+        round14_wire(vec![
+            json!({"id":"round14-call","model":"m","choices":[{"index":0,"delta":{"role":"assistant","function_call":{"name":"lookup","arguments":"{\"q\":\"a"}}}]}),
+            json!({"choices":[{"index":0,"delta":{"function_call":{"arguments":"bc\"}"}},"finish_reason":"function_call"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}),
+        ])
+    }
+
+    fn round14_legacy_json() -> Value {
+        json!({"id":"round14-call","model":"m","choices":[{"index":0,
+            "message":{"role":"assistant","content":null,"function_call":{"name":"lookup","arguments":"{\"q\":\"abc\"}"}},
+            "finish_reason":"function_call"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}})
+    }
+
+    fn round14_context(target: &str) -> Value {
+        json!({"provider_api_format":"openai:chat","client_api_format":target,"needs_conversion":target!="openai:chat",
+            "original_request_body":{"functions":[{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}})
+    }
+
+    fn round14_rewrite(wire: &[u8], target: &str) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        let context = round14_context(target);
+        let mut rewriter =
+            crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(Some(
+                &context,
+            ))
+            .unwrap();
+        // Exercise transport chunking independently from the two tool fragments.
+        let cut = wire.len() / 2;
+        let mut out = rewriter.push_chunk(&wire[..cut])?;
+        out.extend(rewriter.push_chunk(&wire[cut..])?);
+        out.extend(rewriter.finish()?);
+        Ok(out)
+    }
+
+    fn round14_assert_call(body: &Value, target: &str, name: &str, input: Value) {
+        let parsed = crate::formats::registry::parse_response_pure(target, body).unwrap();
+        let calls = parsed
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                CanonicalContentBlock::ToolUse {
+                    id, name, input, ..
+                } => Some((id, name, input)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 1, "{target}: {body}");
+        assert!(!calls[0].0.is_empty());
+        assert_eq!(calls[0].1, name);
+        assert_eq!(calls[0].2, &input);
+    }
+
+    #[test]
+    fn round14_legacy_function_call_survives_all_four_bridges() {
+        use crate::formats::{
+            registry::{convert_response, FormatContext},
+            shared::{
+                sync_products::aggregate_standard_chat_stream_sync_response,
+                sync_to_stream::maybe_bridge_standard_sync_json_to_stream,
+            },
+        };
+        for target in [
+            "openai:responses",
+            "claude:messages",
+            "gemini:generate_content",
+        ] {
+            for source_stream in [false, true] {
+                for client_stream in [false, true] {
+                    let body = match (source_stream, client_stream) {
+                        (false, false) => convert_response(
+                            "openai:chat",
+                            target,
+                            &round14_legacy_json(),
+                            &FormatContext::default(),
+                        )
+                        .unwrap(),
+                        (true, false) => {
+                            let source = aggregate_standard_chat_stream_sync_response(
+                                &round14_legacy_wire(),
+                                "openai:chat",
+                            )
+                            .unwrap();
+                            convert_response(
+                                "openai:chat",
+                                target,
+                                &source,
+                                &FormatContext::default(),
+                            )
+                            .unwrap()
+                        }
+                        (false, true) => {
+                            let wire = maybe_bridge_standard_sync_json_to_stream(
+                                &round14_legacy_json(),
+                                "openai:chat",
+                                target,
+                                Some(&round14_context(target)),
+                            )
+                            .unwrap()
+                            .unwrap()
+                            .sse_body;
+                            aggregate_standard_chat_stream_sync_response(&wire, target).unwrap()
+                        }
+                        (true, true) => {
+                            let wire = round14_rewrite(&round14_legacy_wire(), target).unwrap();
+                            aggregate_standard_chat_stream_sync_response(&wire, target).unwrap()
+                        }
+                    };
+                    round14_assert_call(&body, target, "lookup", json!({"q":"abc"}));
+                    let parsed =
+                        crate::formats::registry::parse_response_pure(target, &body).unwrap();
+                    let usage = parsed.usage.unwrap();
+                    assert_eq!(
+                        (usage.input_tokens, usage.output_tokens),
+                        (2, 3),
+                        "{target} SSE source={source_stream} client={client_stream}"
+                    );
+                    match target {
+                        "claude:messages" => assert_eq!(body["stop_reason"], "tool_use"),
+                        "openai:responses" => assert_eq!(body["status"], "completed"),
+                        _ => assert_eq!(body["candidates"][0]["finishReason"], "STOP"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round14_native_legacy_aggregation_retains_original_shape_and_choices() {
+        let wire = round14_wire(vec![
+            json!({"id":"r","model":"m","choices":[{"index":7,"delta":{"role":"assistant","function_call":{"name":"lookup","arguments":"{\"q\":"}}},{"index":1,"delta":{"role":"assistant","function_call":{"name":"other","arguments":"{}"}}}]}),
+            json!({"choices":[{"index":7,"delta":{"function_call":{"arguments":"\"abc\"}"}},"finish_reason":"function_call"},{"index":1,"delta":{},"finish_reason":"function_call"}]}),
+        ]);
+        let native =
+            crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response(
+                &wire,
+            )
+            .unwrap();
+        let choices = native["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        let selected = choices.iter().find(|choice| choice["index"] == 7).unwrap();
+        assert_eq!(
+            selected["message"]["function_call"],
+            json!({"name":"lookup","arguments":"{\"q\":\"abc\"}"})
+        );
+        assert!(selected["message"].get("tool_calls").is_none());
+        assert_eq!(selected["finish_reason"], "function_call");
+        assert_eq!(
+            choices.iter().find(|choice| choice["index"] == 1).unwrap()["message"]["function_call"]
+                ["name"],
+            "other"
+        );
+        let rewritten = round14_rewrite(&wire, "openai:chat").unwrap();
+        assert_eq!(
+            rewritten, wire,
+            "valid native legacy SSE stays byte-for-byte"
+        );
+        let cross = round14_rewrite(&wire, "openai:responses").unwrap();
+        let result =
+            crate::formats::shared::sync_products::aggregate_openai_responses_stream_sync_response(
+                &cross,
+            )
+            .unwrap();
+        round14_assert_call(&result, "openai:responses", "lookup", json!({"q":"abc"}));
+    }
+
+    #[test]
+    fn round14_legacy_arguments_before_late_name_are_held_until_identity_is_complete() {
+        let wire = round14_wire(vec![
+            json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant","function_call":{"name":"","arguments":"{\"q\":"}}}]}),
+            json!({"choices":[{"index":0,"delta":{"function_call":{}}}]}),
+            json!({"choices":[{"index":0,"delta":{"function_call":{"arguments":"\"abc\"}"}}}]}),
+            json!({"choices":[{"index":0,"delta":{"function_call":{"name":"lookup"}},"finish_reason":"function_call"}]}),
+        ]);
+        for target in ["openai:responses", "claude:messages"] {
+            let converted = round14_rewrite(&wire, target).unwrap();
+            let result = crate::formats::shared::sync_products::aggregate_standard_chat_stream_sync_response(&converted,target).unwrap();
+            round14_assert_call(&result, target, "lookup", json!({"q":"abc"}));
+            let events = String::from_utf8(converted)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>();
+            let names = events
+                .iter()
+                .filter_map(|event| {
+                    if event["type"] == "response.output_item.added"
+                        && event["item"]["type"] == "function_call"
+                    {
+                        event["item"]["name"].as_str()
+                    } else if event["type"] == "content_block_start"
+                        && event["content_block"]["type"] == "tool_use"
+                    {
+                        event["content_block"]["name"].as_str()
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                names,
+                vec!["lookup"],
+                "never emit an empty or partial tool name"
+            );
+        }
+    }
+
+    #[test]
+    fn round14_declared_legacy_names_accept_repeated_headers_and_split_names() {
+        for names in [vec!["lookup", "lookup"], vec!["look", "up"]] {
+            let wire = round14_wire(vec![
+                json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant","function_call":{"name":names[0],"arguments":"{\"q\":"}}}]}),
+                json!({"choices":[{"index":0,"delta":{"function_call":{"name":names[1],"arguments":"\"abc\"}"}},"finish_reason":"function_call"}]}),
+            ]);
+            for target in [
+                "openai:responses",
+                "claude:messages",
+                "gemini:generate_content",
+            ] {
+                let converted = round14_rewrite(&wire, target).unwrap();
+                let result = crate::formats::shared::sync_products::aggregate_standard_chat_stream_sync_response(&converted, target).unwrap();
+                round14_assert_call(&result, target, "lookup", json!({"q":"abc"}));
+            }
+            let context = round14_context("openai:chat");
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&wire);
+            let native = crate::formats::shared::sync_products::maybe_build_standard_same_format_sync_body_from_normalized_payload("openai_chat_sync_finalize", 200, Some(&context), None, Some(&encoded)).unwrap().unwrap();
+            assert_eq!(
+                native["choices"][0]["message"]["function_call"],
+                json!({"name":"lookup","arguments":"{\"q\":\"abc\"}"})
+            );
+            assert!(native["choices"][0]["message"].get("tool_calls").is_none());
+        }
+    }
+
+    #[test]
+    fn round14_modern_tools_win_over_legacy_on_the_same_choice_in_every_order() {
+        let legacy =
+            json!({"function_call":{"name":"legacy_ignored","arguments":"{\"ignored\":true}"}});
+        let modern = json!({"tool_calls":[{"index":0,"id":"modern_id","type":"function","function":{"name":"modern","arguments":"{\"ok\":true}"}}]});
+        let mut both = modern.clone();
+        both["function_call"] = legacy["function_call"].clone();
+        for deltas in [
+            vec![both],
+            vec![legacy.clone(), modern.clone()],
+            vec![modern.clone(), legacy.clone()],
+        ] {
+            let mut events = vec![
+                json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}),
+            ];
+            events.extend(
+                deltas
+                    .into_iter()
+                    .map(|delta| json!({"choices":[{"index":0,"delta":delta}]})),
+            );
+            events.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}));
+            let wire = round14_wire(events);
+            let native =
+                crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response(
+                    &wire,
+                )
+                .unwrap();
+            assert!(native["choices"][0]["message"]
+                .get("function_call")
+                .is_none());
+            round14_assert_call(&native, "openai:chat", "modern", json!({"ok":true}));
+            for target in ["claude:messages", "openai:responses"] {
+                let converted = round14_rewrite(&wire, target).unwrap();
+                let result = crate::formats::shared::sync_products::aggregate_standard_chat_stream_sync_response(&converted,target).unwrap();
+                round14_assert_call(&result, target, "modern", json!({"ok":true}));
+                assert!(!String::from_utf8(converted)
+                    .unwrap()
+                    .contains("legacy_ignored"));
+            }
+        }
+    }
+
+    #[test]
+    fn round14_no_legacy_payload_never_invents_a_tool_call() {
+        for function in [Value::Null, json!({}), json!({"name":"","arguments":""})] {
+            let wire = round14_wire(vec![
+                json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"{\"function_call\":{\"name\":\"business\"}}","function_call":function},"finish_reason":"function_call"}]}),
+            ]);
+            for target in [
+                "openai:responses",
+                "claude:messages",
+                "gemini:generate_content",
+            ] {
+                let converted = round14_rewrite(&wire, target).unwrap();
+                let result = crate::formats::shared::sync_products::aggregate_standard_chat_stream_sync_response(&converted,target).unwrap();
+                let parsed =
+                    crate::formats::registry::parse_response_pure(target, &result).unwrap();
+                assert!(!parsed
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, CanonicalContentBlock::ToolUse { .. })));
+                assert!(parsed.content.iter().any(|block|matches!(block,CanonicalContentBlock::Text{text,..} if text.contains("business"))));
+            }
+        }
+    }
+
+    #[test]
+    fn round14_legacy_history_pairs_function_results_after_each_conversion() {
+        let source = json!({"model":"m","messages":[
+            {"role":"assistant","content":null,"function_call":{"name":"lookup","arguments":"{\"q\":\"abc\"}"}},
+            {"role":"function","name":"lookup","content":"result"}
+        ]});
+        for target in [
+            "openai:responses",
+            "claude:messages",
+            "gemini:generate_content",
+        ] {
+            let converted = crate::formats::registry::convert_request(
+                "openai:chat",
+                target,
+                &source,
+                &crate::formats::registry::FormatContext::default(),
+            )
+            .unwrap();
+            let parsed = crate::formats::registry::parse_request_pure(target, &converted).unwrap();
+            let blocks = parsed
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .collect::<Vec<_>>();
+            let call_id = blocks
+                .iter()
+                .find_map(|block| match block {
+                    CanonicalContentBlock::ToolUse { id, name, .. } if name == "lookup" => Some(id),
+                    _ => None,
+                })
+                .unwrap();
+            let result_id = blocks
+                .iter()
+                .find_map(|block| match block {
+                    CanonicalContentBlock::ToolResult {
+                        tool_use_id,
+                        content_text,
+                        ..
+                    } if content_text.as_deref() == Some("result") => Some(tool_use_id),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                call_id, result_id,
+                "{target}: preserve legacy call/result association"
+            );
+        }
+    }
+
+    #[test]
+    fn round14_legacy_tool_header_overflow_is_an_explicit_conversion_failure() {
+        let wire = round14_wire(vec![
+            json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant","function_call":{"name":"n".repeat(2048),"arguments":"{}"}},"finish_reason":"function_call"}]}),
+        ]);
+        assert!(round14_rewrite(&wire, "openai:responses").is_err());
+        assert!(
+            crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response(
+                &wire
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn round14_native_json_provider_bridge_reaches_outer_legacy_conversion() {
+        let context = json!({"provider_api_format":"openai:chat","client_api_format":"openai:chat","needs_conversion":false,"_aether_provider_frames_only":true});
+        let provider =
+            crate::formats::shared::sync_to_stream::maybe_bridge_standard_sync_json_to_stream(
+                &round14_legacy_json(),
+                "openai:chat",
+                "openai:chat",
+                Some(&context),
+            )
+            .unwrap()
+            .unwrap();
+        for target in [
+            "claude:messages",
+            "openai:responses",
+            "gemini:generate_content",
+        ] {
+            let converted = round14_rewrite(&provider.sse_body, target).unwrap();
+            let body = crate::formats::shared::sync_products::aggregate_standard_chat_stream_sync_response(&converted, target).unwrap();
+            round14_assert_call(&body, target, "lookup", json!({"q":"abc"}));
+        }
+    }
+
+    #[test]
+    fn round14_legacy_wrong_types_and_missing_name_fail_without_fabricating_identity() {
+        for function in [
+            json!({"name":7,"arguments":"{}"}),
+            json!({"name":"lookup","arguments":{}}),
+            json!({"arguments":"{}"}),
+            json!({"name":"lookup","arguments":"{}","unknown":"must not disappear"}),
+        ] {
+            let wire = round14_wire(vec![
+                json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant","function_call":function},"finish_reason":"function_call"}]}),
+            ]);
+            assert!(round14_rewrite(&wire, "openai:responses").is_err());
+            assert!(
+                crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response(
+                    &wire
+                )
+                .is_none()
+            );
+        }
+    }
+
+    fn round13_chat_refusal_wire() -> Vec<u8> {
+        let events = [
+            json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"prefix","refusal":"cannot "}}]}),
+            json!({"choices":[{"index":0,"delta":{"refusal":"comply"}}]}),
+            json!({"choices":[{"index":0,"delta":{"refusal":null},"finish_reason":"stop"}]}),
+        ];
+        (events
+            .iter()
+            .map(|value| format!("data: {value}\n\n"))
+            .collect::<String>()
+            + "data: [DONE]\n\n")
+            .into_bytes()
+    }
+
+    fn round13_convert_refusal_stream(target: &str, strict: bool, wire: &[u8]) -> String {
+        let context = json!({"provider_api_format":"openai:chat","client_api_format":target,"needs_conversion":target!="openai:chat","routing_execution_policy":{"strict_format_conversion":strict}});
+        let mut rewriter =
+            crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(Some(
+                &context,
+            ))
+            .unwrap();
+        let mut output = rewriter.push_chunk(wire).unwrap();
+        output.extend(rewriter.finish().unwrap());
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn round13_chat_refusal_stream_keeps_responses_native_refusal() {
+        for strict in [false, true] {
+            let output = round13_convert_refusal_stream(
+                "openai:responses",
+                strict,
+                &round13_chat_refusal_wire(),
+            );
+            assert!(output.contains("response.refusal.delta"), "{output}");
+            assert!(output.contains("response.refusal.done"), "{output}");
+            assert!(!output.contains("response.failed"), "{output}");
+            let result=crate::formats::shared::sync_products::aggregate_openai_responses_stream_sync_response(output.as_bytes()).unwrap();
+            let content = result["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["content"].as_array())
+                .flatten()
+                .collect::<Vec<_>>();
+            assert!(content
+                .iter()
+                .any(|part| part["type"] == "output_text" && part["text"] == "prefix"));
+            assert!(content
+                .iter()
+                .any(|part| part["type"] == "refusal" && part["refusal"] == "cannot comply"));
+            assert_eq!(result["status"], "completed");
+        }
+    }
+
+    #[test]
+    fn round13_chat_refusal_stream_lenient_projection_and_strict_protection() {
+        for target in ["claude:messages", "gemini:generate_content"] {
+            let output =
+                round13_convert_refusal_stream(target, false, &round13_chat_refusal_wire());
+            assert!(
+                output.contains("cannot ") && output.contains("comply"),
+                "{target}: {output}"
+            );
+            assert!(
+                output.contains(if target == "claude:messages" {
+                    "refusal"
+                } else {
+                    "SAFETY"
+                }),
+                "{output}"
+            );
+            assert!(!output.contains("\"error\""), "{output}");
+            let strict = round13_convert_refusal_stream(target, true, &round13_chat_refusal_wire());
+            assert!(strict.contains("\"error\""), "{target}: {strict}");
+        }
+        let native =
+            round13_convert_refusal_stream("openai:chat", false, &round13_chat_refusal_wire());
+        assert_eq!(native.as_bytes(), round13_chat_refusal_wire());
+    }
+
+    #[test]
+    fn round13_chat_json_refusal_bridges_as_native_responses_refusal() {
+        let source = json!({"id":"r","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"refusal":"cannot comply"},"finish_reason":"stop"}]});
+        let output =
+            crate::formats::shared::sync_to_stream::maybe_bridge_standard_sync_json_to_stream(
+                &source,
+                "openai:chat",
+                "openai:responses",
+                Some(&json!({"routing_execution_policy":{"strict_format_conversion":true}})),
+            )
+            .unwrap()
+            .unwrap();
+        let wire = String::from_utf8(output.sse_body).unwrap();
+        assert!(wire.contains("response.refusal.delta"), "{wire}");
+        let result =
+            crate::formats::shared::sync_products::aggregate_openai_responses_stream_sync_response(
+                wire.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(result["output"][0]["content"][0]["type"], "refusal");
+        assert_eq!(
+            result["output"][0]["content"][0]["refusal"],
+            "cannot comply"
+        );
+    }
+
+    #[test]
+    fn round13_refusal_snapshot_unknown_metadata_keeps_strict_boundary() {
+        let part = json!({"type":"refusal","refusal":"no","provider_detail":{"opaque":true}});
+        let context = json!({"provider_api_format":"openai:responses","client_api_format":"openai:chat","needs_conversion":true,"routing_execution_policy":{"strict_format_conversion":true}});
+        for event_type in ["response.content_part.done", "response.refusal.done"] {
+            let mut rewriter =
+                crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(
+                    Some(&context),
+                )
+                .unwrap();
+            let wire = format!(
+                "data: {}\n\n",
+                json!({"type":event_type,"output_index":0,"content_index":0,"part":part})
+            );
+            let output = String::from_utf8(rewriter.push_chunk(wire.as_bytes()).unwrap()).unwrap();
+            assert!(output.contains("\"error\""), "{output}");
+            assert!(!output.contains("\"delta\":{\"refusal\""), "{output}");
+        }
+    }
+
+    fn round11_chat_frames(chunks: Vec<Value>, observer: bool) -> Vec<CanonicalStreamFrame> {
+        let context = json!({});
+        let mut state = if observer {
+            OpenAIChatProviderState::terminal_observation()
+        } else {
+            OpenAIChatProviderState::default()
+        };
+        let mut frames = Vec::new();
+        for chunk in chunks {
+            frames.extend(state.push_line(&context, data_line(chunk)).unwrap());
+        }
+        frames.extend(
+            state
+                .push_line(&context, b"data: [DONE]\n".to_vec())
+                .unwrap(),
+        );
+        assert!(state.observed_end);
+        frames.extend(if observer {
+            state.finish_observation(&context)
+        } else {
+            state.finish(&context).unwrap()
+        });
+        frames
+    }
+
+    #[test]
+    fn round12_google_marked_thought_stream_strips_only_its_split_wrapper() {
+        for pieces in [
+            vec![("<thought>plan", true), ("</thought>answer", false)],
+            vec![
+                ("<tho", true),
+                ("ught>pl", false),
+                ("an</th", false),
+                ("ought>answer", false),
+            ],
+            vec![("plan", true), ("answer", false)],
+        ] {
+            let mut events = pieces
+                .into_iter()
+                .map(|(text, marked)| {
+                    let mut delta = json!({"content":text});
+                    if marked {
+                        delta["extra_content"] = json!({"google":{"thought":true}});
+                    }
+                    json!({"choices":[{"index":0,"delta":delta}]})
+                })
+                .collect::<Vec<_>>();
+            events.push(json!({"choices":[{"index":0,"delta":{"content":" <thought>quoted</thought>"},"finish_reason":"stop"}]}));
+            let frames = round11_chat_frames(events, false);
+            let mut pieces = Vec::<(&str, String)>::new();
+            for frame in &frames {
+                let (kind, text) = match &frame.event {
+                    CanonicalStreamEvent::TextDelta(text) => ("text", text),
+                    CanonicalStreamEvent::ReasoningDelta(text) => ("thinking", text),
+                    _ => continue,
+                };
+                if let Some((last_kind, last_text)) = pieces.last_mut() {
+                    if *last_kind == kind {
+                        last_text.push_str(text);
+                        continue;
+                    }
+                }
+                pieces.push((kind, text.clone()));
+            }
+            assert_eq!(
+                pieces,
+                vec![
+                    ("thinking", "plan".into()),
+                    ("text", "answer <thought>quoted</thought>".into())
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn round12_google_marked_thought_stream_keeps_typed_unknown_and_one_reasoning_source() {
+        let frames = round11_chat_frames(
+            vec![json!({"choices":[{"index":0,"delta":{
+            "content":[{"type":"text","text":"plan"},{"type":"future_media","data":{"thought":true,"text":"business"}}],
+            "extra_content":{"google":{"thought":true}},"reasoning_content":"plan"},"finish_reason":"stop"}]})],
+            false,
+        );
+        let texts = frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::ReasoningDelta(text) => Some(("thinking", text.as_str())),
+                CanonicalStreamEvent::TextDelta(text) => Some(("text", text.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts, vec![("thinking", "plan")]);
+        assert!(frames.iter().any(|frame|matches!(&frame.event,CanonicalStreamEvent::UnknownEvent(value) if value["type"]=="future_media")));
+    }
+
+    #[test]
+    fn round12_google_thought_pending_prefix_is_flushed_before_content_boundaries() {
+        for prefix in ["<tho", "<thought>plan</th"] {
+            let expected = if prefix == "<tho" { "<tho" } else { "plan</th" };
+            for boundary in [
+                json!({}),
+                json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"exec","arguments":"{}"}}]}),
+                json!({"content":[{"type":"future_media","data":"opaque"}]}),
+            ] {
+                let frames = round11_chat_frames(
+                    vec![
+                        json!({"choices":[{"index":0,"delta":{"content":prefix,"extra_content":{"google":{"thought":true}}}}]}),
+                        json!({"choices":[{"index":0,"delta":boundary,"finish_reason":"stop"}]}),
+                    ],
+                    false,
+                );
+                let reasoning = frames
+                    .iter()
+                    .filter_map(|frame| match &frame.event {
+                        CanonicalStreamEvent::ReasoningDelta(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>();
+                assert_eq!(reasoning, expected);
+                let first_boundary = frames
+                    .iter()
+                    .position(|frame| {
+                        matches!(
+                            frame.event,
+                            CanonicalStreamEvent::ToolCallStart { .. }
+                                | CanonicalStreamEvent::UnknownEvent(_)
+                                | CanonicalStreamEvent::Finish { .. }
+                        )
+                    })
+                    .unwrap();
+                assert!(frames
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, frame)| matches!(
+                        frame.event,
+                        CanonicalStreamEvent::ReasoningDelta(_)
+                    ))
+                    .all(|(i, _)| i < first_boundary));
+            }
+        }
+    }
+
+    #[test]
+    fn round12_google_false_marker_and_parallel_choice_cannot_start_thought() {
+        for google in [
+            json!({"thought":false,"thought_tag_marker":true}),
+            json!({"thought":"true"}),
+            json!({"thought_signature":"s"}),
+        ] {
+            let frames = round11_chat_frames(
+                vec![json!({"choices":[
+                    {"index":0,"delta":{"content":"<thought>literal</thought>","extra_content":{"google":google}},"finish_reason":"stop"},
+                    {"index":1,"delta":{"content":"private","extra_content":{"google":{"thought":true}}},"finish_reason":"stop"}
+                ]})],
+                false,
+            );
+            assert!(!frames
+                .iter()
+                .any(|frame| matches!(frame.event, CanonicalStreamEvent::ReasoningDelta(_))));
+            let text = frames
+                .iter()
+                .filter_map(|frame| match &frame.event {
+                    CanonicalStreamEvent::TextDelta(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(text, "<thought>literal</thought>");
+        }
+    }
+
+    #[test]
+    fn round12_google_false_marker_overrides_an_open_wrapper() {
+        for parts in [
+            vec!["answer"],
+            vec!["</thought>answer"],
+            vec!["</th", "ought>answer"],
+        ] {
+            let mut events = vec![
+                json!({"choices":[{"index":0,"delta":{"content":"<thought>plan","extra_content":{"google":{"thought":true}}}}]}),
+            ];
+            for part in parts {
+                events.push(json!({"choices":[{"index":0,"delta":{"content":part,"extra_content":{"google":{"thought":false}}}}]}));
+            }
+            events.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+            let frames = round11_chat_frames(events, false);
+            let thinking = frames
+                .iter()
+                .filter_map(|frame| match &frame.event {
+                    CanonicalStreamEvent::ReasoningDelta(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            let text = frames
+                .iter()
+                .filter_map(|frame| match &frame.event {
+                    CanonicalStreamEvent::TextDelta(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(thinking, "plan");
+            assert_eq!(text, "answer");
+        }
+    }
+
+    #[test]
+    fn round12_google_empty_typed_text_keeps_wrapper() {
+        fn coalesce(
+            parts: impl Iterator<Item = (&'static str, String)>,
+        ) -> Vec<(&'static str, String)> {
+            let mut out: Vec<(&'static str, String)> = Vec::new();
+            for (kind, text) in parts {
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some((last_kind, last_text)) = out.last_mut() {
+                    if *last_kind == kind {
+                        last_text.push_str(&text);
+                        continue;
+                    }
+                }
+                out.push((kind, text));
+            }
+            out
+        }
+        for empty in [Value::Null, json!([]), json!([{"type":"text","text":""}])] {
+            let events = vec![
+                json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"<thought>plan","extra_content":{"google":{"thought":true}}}}]}),
+                json!({"choices":[{"index":0,"delta":{"content":empty}}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"</thought>answer"},"finish_reason":"stop"}]}),
+            ];
+            let wire = events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>()
+                + "data: [DONE]\n\n";
+            let frames = round11_chat_frames(events, false);
+            let stream = coalesce(frames.into_iter().filter_map(|frame| match frame.event {
+                CanonicalStreamEvent::ReasoningDelta(text) => Some(("thinking", text)),
+                CanonicalStreamEvent::TextDelta(text) => Some(("text", text)),
+                _ => None,
+            }));
+            let response =
+                crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response(
+                    wire.as_bytes(),
+                )
+                .unwrap();
+            let response = crate::formats::openai::chat::response::from_raw(&response).unwrap();
+            let aggregate = coalesce(response.content.into_iter().filter_map(
+                |block| match block {
+                    CanonicalContentBlock::Thinking { text, .. } => Some(("thinking", text)),
+                    CanonicalContentBlock::Text { text, .. } => Some(("text", text)),
+                    _ => None,
+                },
+            ));
+            let expected = vec![("thinking", "plan".into()), ("text", "answer".into())];
+            assert_eq!(
+                (stream, aggregate),
+                (expected.clone(), expected),
+                "empty content {empty}"
+            );
+        }
+    }
+
+    #[test]
+    fn round12_google_json_provider_bridge_keeps_marker_for_outer_conversion() {
+        let body = json!({"id":"r","model":"gemini","choices":[{"index":0,"message":{"role":"assistant","content":"<thought>plan</thought>",
+            "extra_content":{"google":{"thought":true}}},"finish_reason":"stop"}]});
+        let provider_context = json!({"provider_api_format":"openai:chat","client_api_format":"openai:chat","needs_conversion":false,"_aether_provider_frames_only":true});
+        let provider =
+            crate::formats::shared::sync_to_stream::maybe_bridge_standard_sync_json_to_stream(
+                &body,
+                "openai:chat",
+                "openai:chat",
+                Some(&provider_context),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&provider.sse_body).contains("extra_content"));
+        for target in ["claude:messages", "openai:responses"] {
+            let context = json!({"provider_api_format":"openai:chat","client_api_format":target,"needs_conversion":true});
+            let mut rewriter =
+                crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(
+                    Some(&context),
+                )
+                .unwrap();
+            let mut output = rewriter.push_chunk(&provider.sse_body).unwrap();
+            output.extend(rewriter.finish().unwrap());
+            let wire = String::from_utf8(output).unwrap();
+            assert!(!wire.contains("<thought>"), "{wire}");
+            assert!(wire.contains("plan"));
+            assert!(
+                wire.contains(if target == "claude:messages" {
+                    "thinking_delta"
+                } else {
+                    "reasoning_text.delta"
+                }),
+                "{wire}"
+            );
+        }
+    }
+
+    #[test]
+    fn round11_chat_invalid_empty_usage_never_consumes_pending_finish() {
+        for reason in ["stop", "length", "tool_calls"] {
+            for invalid in [
+                json!({"choices":[]}),
+                json!({"choices":[],"usage":null}),
+                json!({"choices":[],"usage":{}}),
+                json!({"choices":[],"usage":{"prompt_tokens":null}}),
+            ] {
+                for observer in [false, true] {
+                    let frames = round11_chat_frames(
+                        vec![
+                            json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"answer"}}]}),
+                            json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}],"usage":null}),
+                            invalid.clone(),
+                            invalid.clone(),
+                            json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}),
+                            invalid.clone(),
+                        ],
+                        observer,
+                    );
+                    let terminals: Vec<_> = frames
+                        .iter()
+                        .filter_map(|frame| match &frame.event {
+                            CanonicalStreamEvent::Finish {
+                                finish_reason,
+                                usage,
+                            } => Some((finish_reason, usage)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        terminals.len(),
+                        1,
+                        "{reason}; observer={observer}; {invalid}"
+                    );
+                    assert_eq!(terminals[0].0.as_deref(), Some(reason));
+                    let usage = terminals[0]
+                        .1
+                        .as_ref()
+                        .expect("known usage survives empty events");
+                    assert_eq!(
+                        (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+                        (2, 3, 5)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round11_chat_partial_usage_snapshots_merge_without_summing() {
+        let frames = round11_chat_frames(
+            vec![
+                json!({"choices":[],"usage":{"prompt_tokens":2}}),
+                json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"answer"}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":3}}),
+                json!({"choices":[],"usage":null}),
+            ],
+            false,
+        );
+        let (reason, usage) = frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::Finish {
+                    finish_reason,
+                    usage,
+                } => Some((finish_reason, usage)),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert_eq!(reason.as_deref(), Some("length"));
+        let usage = usage.as_ref().unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+            (2, 3, 5)
+        );
+    }
+
+    #[test]
+    fn round11_chat_typed_content_keeps_thinking_text_order_and_one_reasoning_source() {
+        for thinking in [
+            json!("plan"),
+            json!([{"type":"text","text":"pl"},{"type":"text","text":"an"}]),
+        ] {
+            let frames = round11_chat_frames(
+                vec![
+                    json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant",
+                    "content":[{"type":"thinking","thinking":thinking},{"type":"text","text":"answer-prefix"}],
+                    "reasoning_content":"plan"}}]}),
+                    json!({"choices":[{"index":0,"delta":{"content":" answer-tail"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}),
+                ],
+                false,
+            );
+            let order: Vec<_> = frames
+                .iter()
+                .filter_map(|frame| match &frame.event {
+                    CanonicalStreamEvent::ReasoningDelta(text) => Some(("thinking", text.as_str())),
+                    CanonicalStreamEvent::TextDelta(text) => Some(("text", text.as_str())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                order,
+                vec![
+                    ("thinking", "plan"),
+                    ("text", "answer-prefix"),
+                    ("text", " answer-tail")
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn round11_chat_content_arrays_recognize_only_known_blocks() {
+        let mut state = OpenAIChatProviderState::default();
+        let frames=state.push_line(&json!({}),data_line(json!({"choices":[{"index":0,"delta":{
+            "content":[{"type":"text","text":"A"},{"type":"vendor_media","text":"not ordinary text","data":{"text":"not nested text"}}]
+        }}]}))).unwrap();
+        assert!(frames.iter().any(
+            |frame| matches!(&frame.event,CanonicalStreamEvent::TextDelta(text) if text=="A")
+        ));
+        assert!(frames.iter().any(|frame|matches!(&frame.event,CanonicalStreamEvent::UnknownEvent(value) if value["type"]=="vendor_media")));
+        assert!(!frames.iter().any(|frame|matches!(&frame.event,CanonicalStreamEvent::TextDelta(text) if text.contains("not"))));
+        for content in [
+            Value::Null,
+            json!([]),
+            json!([{"type":"thinking","thinking":[]}]),
+        ] {
+            let frames = state
+                .push_line(
+                    &json!({}),
+                    data_line(json!({"choices":[{"index":0,"delta":{
+                        "content":content,"reasoning_text":"fallback"
+                    }}]})),
+                )
+                .unwrap();
+            assert_eq!(frames.iter().filter(|frame|matches!(&frame.event,CanonicalStreamEvent::ReasoningDelta(text) if text=="fallback")).count(),1);
+        }
+    }
+
+    #[test]
+    fn round11_chat_usage_does_not_create_an_observed_terminal() {
+        let context = json!({"provider_api_format":"openai:chat","client_api_format":"claude:messages",
+            "upstream_url":"https://api.openai.com/v1/chat/completions"});
+        assert!(required_stream_end("openai:chat", &context).is_some());
+        for observer in [false, true] {
+            let mut state = if observer {
+                OpenAIChatProviderState::terminal_observation()
+            } else {
+                OpenAIChatProviderState::default()
+            };
+            for chunk in [
+                json!({"choices":[{"index":0,"delta":{"content":"partial"}}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}),
+                json!({"choices":[],"usage":null}),
+            ] {
+                state.push_line(&context, data_line(chunk)).unwrap();
+            }
+            assert!(!state.observed_end, "usage is not a completion marker");
+            state
+                .push_line(
+                    &context,
+                    data_line(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})),
+                )
+                .unwrap();
+            assert!(
+                state.observed_end,
+                "existing Chat contract accepts finish_reason or DONE"
+            );
+        }
+    }
+
+    fn round8_chat_name_context(target: &str, custom: bool) -> Value {
+        let tool = if target == "claude:messages" {
+            json!({"name":"exec","input_schema":{"type":"object","properties":{"value":{"type":"string"}}}})
+        } else if custom {
+            json!({"type":"custom","name":"exec","format":{"type":"text"}})
+        } else {
+            json!({"type":"function","name":"exec","parameters":{"type":"object","properties":{"value":{"type":"string"}}}})
+        };
+        json!({"provider_api_format":"openai:chat","client_api_format":target,"needs_conversion":true,
+            "original_request_body":{"model":"m","tools":[tool]}})
+    }
+
+    fn round8_chat_name_wire(first: &str, second: &str, custom: bool) -> (Vec<u8>, Value) {
+        let arguments = if custom {
+            json!({"input":"echo 184467440737095516160\n"})
+        } else {
+            json!({"value":"argument before complete name"})
+        };
+        let encoded = serde_json::to_string(&arguments).unwrap();
+        let split = encoded.len() / 2;
+        let chunks = [
+            json!({"id":"chatcmpl-round8","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-round8","type":"function","function":{"name":first,"arguments":&encoded[..split]}}]},"finish_reason":null}]}),
+            json!({"id":"chatcmpl-round8","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":second,"arguments":&encoded[split..]}}]},"finish_reason":null}]}),
+            json!({"id":"chatcmpl-round8","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}),
+        ];
+        let mut wire = Vec::new();
+        for chunk in chunks {
+            wire.extend(format!("data: {chunk}\n\n").as_bytes());
+        }
+        wire.extend_from_slice(b"data: [DONE]\n\n");
+        (wire, arguments)
+    }
+
+    fn round8_assert_chat_name_stream(first: &str, second: &str) {
+        use crate::formats::shared::sse_framing::parse_sse_events;
+        use crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter;
+        for target in ["openai:responses", "claude:messages"] {
+            for custom in [false, true]
+                .into_iter()
+                .filter(|custom| target != "claude:messages" || !*custom)
+            {
+                let context = round8_chat_name_context(target, custom);
+                let (wire, arguments) = round8_chat_name_wire(first, second, custom);
+                let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
+                let mut output = Vec::new();
+                for chunk in wire.chunks(7) {
+                    output.extend(rewriter.push_chunk(chunk).unwrap());
+                }
+                output.extend(rewriter.finish().unwrap());
+                let events: Vec<Value> = parse_sse_events(&output)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|record| serde_json::from_str(&record.data).ok())
+                    .collect();
+                let calls: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match target {
+                        "openai:responses" if event["type"] == "response.output_item.added" => {
+                            event.get("item")
+                        }
+                        "claude:messages"
+                            if event["type"] == "content_block_start"
+                                && event["content_block"]["type"] == "tool_use" =>
+                        {
+                            event.get("content_block")
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(calls.len(), 1, "{target}; custom={custom}");
+                assert_eq!(
+                    calls[0]["name"], "exec",
+                    "only the complete name reaches a client start: {target}; custom={custom}"
+                );
+                if target == "openai:responses" {
+                    let expected_type = if custom {
+                        "custom_tool_call"
+                    } else {
+                        "function_call"
+                    };
+                    assert_eq!(calls[0]["type"], expected_type);
+                    assert_eq!(calls[0]["call_id"], "call-round8");
+                    let terminal: Vec<_> = events
+                        .iter()
+                        .filter(|event| event["type"] == "response.completed")
+                        .collect();
+                    assert_eq!(terminal.len(), 1);
+                    let items = terminal[0]["response"]["output"].as_array().unwrap();
+                    let call = items
+                        .iter()
+                        .find(|item| item["type"] == expected_type)
+                        .unwrap();
+                    assert_eq!(call["name"], "exec");
+                    if custom {
+                        assert_eq!(call["input"], arguments["input"]);
+                    } else {
+                        assert_eq!(
+                            serde_json::from_str::<Value>(call["arguments"].as_str().unwrap())
+                                .unwrap(),
+                            arguments
+                        );
+                    }
+                    assert_eq!(terminal[0]["response"]["usage"]["total_tokens"], 10);
+                } else {
+                    assert_eq!(calls[0]["id"], "call-round8");
+                    let arguments_text: String = events
+                        .iter()
+                        .filter_map(|event| event["delta"]["partial_json"].as_str())
+                        .collect();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&arguments_text).unwrap(),
+                        arguments
+                    );
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| event["type"] == "message_stop")
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round8_cross_chat_empty_tool_name_never_emits_an_empty_start() {
+        round8_assert_chat_name_stream("", "exec");
+    }
+
+    #[test]
+    fn round8_cross_chat_split_tool_name_and_early_arguments_reach_one_complete_call() {
+        round8_assert_chat_name_stream("ex", "ec");
+    }
+
+    #[test]
+    fn round8_cross_chat_sse_aggregation_keeps_split_name_and_arguments() {
+        use crate::formats::shared::sync_products::{
+            maybe_build_standard_sync_finalize_product_from_normalized_payload,
+            StandardSyncFinalizeNormalizedProduct,
+        };
+        use base64::Engine as _;
+        for target in ["openai:responses", "claude:messages"] {
+            for custom in [false, true]
+                .into_iter()
+                .filter(|custom| target != "claude:messages" || !*custom)
+            {
+                let context = round8_chat_name_context(target, custom);
+                let (wire, arguments) = round8_chat_name_wire("ex", "ec", custom);
+                let body = base64::engine::general_purpose::STANDARD.encode(wire);
+                let report_kind = if target == "openai:responses" {
+                    "openai_responses_sync_finalize"
+                } else {
+                    "claude_chat_sync_finalize"
+                };
+                let product = maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                    report_kind,
+                    200,
+                    Some(&context),
+                    None,
+                    Some(&body),
+                )
+                .unwrap()
+                .unwrap();
+                let response = match product {
+                    StandardSyncFinalizeNormalizedProduct::SuccessBody(body) => body,
+                    StandardSyncFinalizeNormalizedProduct::CrossFormat(product) => {
+                        product.client_body_json
+                    }
+                    StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { .. } => {
+                        panic!("a declared split tool name must be convertible")
+                    }
+                };
+                let calls = if target == "openai:responses" {
+                    &response["output"]
+                } else {
+                    &response["content"]
+                };
+                let calls: Vec<_> = calls
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| {
+                        matches!(
+                            item["type"].as_str(),
+                            Some("function_call" | "custom_tool_call" | "tool_use")
+                        )
+                    })
+                    .collect();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(
+                    calls[0]["name"], "exec",
+                    "aggregated name: {target}; custom={custom}"
+                );
+                if target == "claude:messages" {
+                    assert_eq!(calls[0]["input"], arguments);
+                } else if custom {
+                    assert_eq!(calls[0]["type"], "custom_tool_call");
+                    assert_eq!(calls[0]["input"], arguments["input"]);
+                } else {
+                    assert_eq!(
+                        serde_json::from_str::<Value>(calls[0]["arguments"].as_str().unwrap())
+                            .unwrap(),
+                        arguments
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round8_chat_catalogue_keeps_multiple_gemini_groups_and_namespace_aliases() {
+        let gemini = json!({"original_request_body":{"tools":[
+            {"functionDeclarations":[{"name":"first","parameters":{"type":"OBJECT"}}]},
+            {"function_declarations":[{"name":"second","parameters":{"type":"OBJECT"}}]}
+        ]}});
+        assert_eq!(
+            chat_tool_name_declarations(&gemini),
+            BTreeSet::from([
+                (String::new(), "first".into()),
+                (String::new(), "second".into())
+            ])
+        );
+        let namespaces = json!({"original_request_body":{"model":"source","tools":[
+            {"type":"function","name":"exec","parameters":{"type":"object"}},
+            {"type":"namespace","name":"editing","description":"Editing tools","tools":[{"type":"custom","name":"exec"}]}
+        ],"input":[
+            {"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"later","parameters":{"type":"object"}}]},
+            {"role":"user","content":"Use the declared tools."}
+        ]}});
+        let names = chat_tool_name_declarations(&namespaces);
+        for name in ["exec", "editing__exec", "later"] {
+            assert!(
+                names.contains(&(String::new(), name.into())),
+                "missing {name}"
+            );
+        }
+        let converted = crate::formats::registry::convert_request(
+            "openai:responses",
+            "openai:chat",
+            &namespaces["original_request_body"],
+            &crate::formats::registry::FormatContext::default()
+                .with_report_context(namespaces.clone()),
+        )
+        .unwrap();
+        let converted_names = converted["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                (
+                    String::new(),
+                    tool["function"]["name"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(names, converted_names);
+    }
+
+    #[test]
+    fn round8_cross_name_candidates_do_not_restart_after_invalid_continuations() {
+        let declarations = BTreeSet::from([(String::new(), "exec".into())]);
+        let mut name = OpenAIChatToolNameState::default();
+        for fragment in ["", "ex", "invalid", "exec"] {
+            name.observe(fragment, &declarations).unwrap();
+            assert_eq!(name.resolved_name(), None);
+        }
+        assert!(name.finish(&declarations).is_err());
+        let mut operator_name = OpenAIChatToolNameState::default();
+        operator_name
+            .observe("operator_tool", &declarations)
+            .unwrap();
+        operator_name
+            .observe("operator_tool", &declarations)
+            .unwrap();
+        operator_name.finish(&declarations).unwrap();
+        assert_eq!(operator_name.resolved_name(), Some("operator_tool"));
+        let mut repeated = OpenAIChatToolNameState::default();
+        for fragment in ["", "exec", "exec", ""] {
+            repeated.observe(fragment, &declarations).unwrap();
+        }
+        repeated.finish(&declarations).unwrap();
+        assert_eq!(repeated.resolved_name(), Some("exec"));
+    }
+
+    #[test]
+    fn round8_cross_ambiguous_name_never_emits_a_guessed_tool_start() {
+        let context = json!({"provider_api_format":"openai:chat","client_api_format":"openai:responses",
+            "original_request_body":{"tools":[{"type":"custom","name":"abab"},{"type":"function","name":"ab","parameters":{"type":"object"}}]}});
+        let mut parser = OpenAIChatProviderState::default();
+        for (name, args) in [("ab", "{\"input\":"), ("ab", "\"x\"}")] {
+            let frames = parser.push_line(&context, data_line(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ambiguous","function":{"name":name,"arguments":args}}]},"finish_reason":""}]}))).unwrap();
+            assert!(!frames.iter().any(|frame| matches!(
+                frame.event,
+                CanonicalStreamEvent::ToolCallStart { .. }
+                    | CanonicalStreamEvent::ToolCallArgumentsDelta { .. }
+            )));
+        }
+        assert!(parser
+            .push_line(
+                &context,
+                data_line(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn round8_native_custom_pending_name_closes_before_terminal_with_usage() {
+        let context = json!({"provider_api_format":"openai:chat","client_api_format":"openai:responses",
+            "original_request_body":{"tools":[{"type":"custom","name":"aaaaa"}]}});
+        let mut parser = OpenAIChatProviderState::default();
+        let mut frames = Vec::new();
+        for name in ["a", "aa", "aaa"] {
+            let chunk = parser.push_line(&context, data_line(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"custom-late","type":"custom","custom":{"name":name,"input":"x"}}]},"finish_reason":""}]}))).unwrap();
+            assert!(!chunk
+                .iter()
+                .any(|frame| matches!(frame.event, CanonicalStreamEvent::ToolCallStart { .. })));
+            frames.extend(chunk);
+        }
+        frames.extend(parser.push_line(&context, data_line(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}))).unwrap());
+        let start = frames.iter().position(|frame| matches!(&frame.event, CanonicalStreamEvent::ToolCallStart { name, .. } if name == "aaaaa")).unwrap();
+        let finish = frames
+            .iter()
+            .position(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. }))
+            .unwrap();
+        let arguments: String = frames[start + 1..finish]
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::ToolCallArgumentsDelta { arguments, .. } => {
+                    Some(arguments.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"input":"xxx"})
+        );
+        assert!(frames[finish + 1..].is_empty());
+        assert!(
+            matches!(&frames[finish].event, CanonicalStreamEvent::Finish { usage:Some(usage), .. } if usage.total_tokens == 10)
+        );
+    }
+
+    #[test]
+    fn round8_cross_reused_wire_index_flushes_pending_old_name_before_new_call() {
+        let context = json!({"original_request_body":{"tools":[
+            {"type":"function","name":"abab","parameters":{"type":"object"}},
+            {"type":"function","name":"exec","parameters":{"type":"object"}}
+        ]}});
+        let mut parser = OpenAIChatProviderState::default();
+        for (name, args) in [("ab", "{\"value\":"), ("ab", "\"first\"}")] {
+            let frames = parser.push_line(&context, data_line(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"old","function":{"name":name,"arguments":args}}]}}]}))).unwrap();
+            assert!(!frames
+                .iter()
+                .any(|frame| matches!(frame.event, CanonicalStreamEvent::ToolCallStart { .. })));
+        }
+        let frames = parser.push_line(&context, data_line(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"new","function":{"name":"exec","arguments":"{}"}}]}}]}))).unwrap();
+        let starts: Vec<_> = frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::ToolCallStart { call_id, name, .. } => {
+                    Some((call_id.as_str(), name.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [("old", "abab"), ("new", "exec")]);
+        assert_eq!(parser.pending_tool_argument_bytes, 0);
+        assert_eq!(parser.tool_name_bytes, "exec".len());
+    }
+
+    #[test]
+    fn native_chat_custom_input_is_escaped_into_one_function_string() {
+        let mut provider = OpenAIChatProviderState::default();
+        let ctx =
+            json!({"provider_api_format":"openai:chat","client_api_format":"claude:messages"});
+        let raw = "{ \"ticket\":18446744073709551617 }\n";
+        let mut frames = provider.push_line(&ctx, data_line(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"custom","custom":{"name":"exec","input":raw}}]},"finish_reason":null}]}))).unwrap();
+        frames.extend(
+            provider
+                .push_line(
+                    &ctx,
+                    data_line(
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                    ),
+                )
+                .unwrap(),
+        );
+        frames.extend(provider.finish(&ctx).unwrap());
+        let arguments = frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::ToolCallArgumentsDelta { arguments, .. } => {
+                    Some(arguments.as_str())
+                }
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(
+            crate::provider_compat::custom_tools::custom_input(&arguments).as_deref(),
+            Some(raw)
+        );
+    }
+
+    #[test]
+    fn native_responses_custom_input_preserves_json_text_through_deltas_and_snapshot() {
+        let mut provider = OpenAIResponsesProviderState::default();
+        let ctx =
+            json!({"provider_api_format":"openai:responses","client_api_format":"claude:messages"});
+        let raw = "{ \"ticket\":18446744073709551617 }";
+        let events = [
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"fc","call_id":"c","name":"exec","input":"","status":"in_progress"}}),
+            json!({"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"fc","delta":raw}),
+            json!({"type":"response.custom_tool_call_input.done","output_index":0,"item_id":"fc","input":raw}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"fc","call_id":"c","name":"exec","input":raw,"status":"completed"}}),
+        ];
+        let mut frames = Vec::new();
+        for event in events {
+            frames.extend(provider.push_line(&ctx, data_line(event)).unwrap());
+        }
+        let arguments = frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::ToolCallArgumentsDelta { arguments, .. } => {
+                    Some(arguments.as_str())
+                }
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(
+            crate::provider_compat::custom_tools::custom_input(&arguments).as_deref(),
+            Some(raw)
+        );
+    }
+
+    #[test]
+    fn chat_signature_waits_for_named_tool_header() {
+        let mut emitter = OpenAIChatClientEmitter::default();
+        assert!(emitter
+            .emit(CanonicalStreamFrame {
+                id: "r".into(),
+                model: "gemini".into(),
+                event: CanonicalStreamEvent::ToolCallSignature {
+                    index: 0,
+                    signature: "signed".into()
+                }
+            })
+            .unwrap()
+            .is_empty());
+        let output = emitter
+            .emit(CanonicalStreamFrame {
+                id: "r".into(),
+                model: "gemini".into(),
+                event: CanonicalStreamEvent::ToolCallStart {
+                    index: 0,
+                    call_id: "c".into(),
+                    name: "exec".into(),
+                },
+            })
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let tool = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|event| event.pointer("/choices/0/delta/tool_calls/0").cloned())
+            .unwrap();
+        assert_eq!(tool["id"], "c");
+        assert_eq!(tool["function"]["name"], "exec");
+        assert_eq!(
+            tool["extra_content"]["google"]["thought_signature"],
+            "signed"
+        );
+    }
+
+    #[test]
+    fn chat_repeated_tool_header_continues_unfinished_arguments_at_new_wire_index() {
+        let mut provider = OpenAIChatProviderState::default();
+        let mut frames = Vec::new();
+        for call in [
+            json!({"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"cmd\":\"ls"}}),
+            json!({"index":1,"id":"call_1","function":{"name":"exec","arguments":" -la\"}"}}),
+        ] {
+            frames.extend(
+                provider
+                    .push_line(
+                        &json!({}),
+                        data_line(json!({
+                            "choices":[{"index":0,"delta":{"tool_calls":[call]}}]
+                        })),
+                    )
+                    .unwrap(),
+            );
+        }
+        let starts = frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::ToolCallStart {
+                    index,
+                    call_id,
+                    name,
+                } => Some((*index, call_id.as_str(), name.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(starts, vec![(0, "call_1", "exec")]);
+        let deltas = frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::ToolCallArgumentsDelta { index, arguments } => {
+                    Some((*index, arguments.as_str()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(deltas, vec![(0, "{\"cmd\":\"ls"), (0, " -la\"}")]);
+    }
+
+    fn chat_tool_frames(calls: &[Value]) -> Vec<CanonicalStreamFrame> {
+        let mut provider = OpenAIChatProviderState::default();
+        calls
+            .iter()
+            .flat_map(|call| {
+                provider
+                    .push_line(
+                        &json!({}),
+                        data_line(json!({
+                            "choices":[{"index":0,"delta":{"tool_calls":[call]}}]
+                        })),
+                    )
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn chat_started_calls(frames: &[CanonicalStreamFrame]) -> Vec<(usize, String, String)> {
+        frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::ToolCallStart {
+                    index,
+                    call_id,
+                    name,
+                } => Some((*index, call_id.clone(), name.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chat_repeated_tool_header_keeps_complete_or_ambiguous_calls_separate() {
+        let repeated =
+            json!({"index":1,"id":"call_1","function":{"name":"exec","arguments":"{\"next\":2}"}});
+        for whole in [
+            "{}",
+            "[]",
+            "null",
+            "false",
+            "42",
+            "\"text\"",
+            " {\"nested\":[{\"x\":\"}\"}]} \n",
+        ] {
+            let frames = chat_tool_frames(&[
+                json!({"index":0,"id":"call_1","function":{"name":"exec","arguments":whole}}),
+                repeated.clone(),
+            ]);
+            assert_eq!(
+                chat_started_calls(&frames).len(),
+                2,
+                "whole arguments: {whole}"
+            );
+        }
+        for second in [
+            json!({"index":1,"id":"call_2","function":{"name":"exec","arguments":"{}"}}),
+            json!({"index":1,"id":"call_1","function":{"name":"read","arguments":"{}"}}),
+            json!({"index":1,"function":{"name":"exec","arguments":"{}"}}),
+            json!({"index":1,"id":"","function":{"name":"exec","arguments":"{}"}}),
+            json!({"index":1,"id":"call_1","function":{"arguments":"{}"}}),
+            json!({"index":1,"id":"call_1","function":{"name":"","arguments":"{}"}}),
+        ] {
+            let repeated_name = second["function"]["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("exec");
+            let frames = chat_tool_frames(&[
+                json!({"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"first\":"}}),
+                second.clone(),
+                json!({"index":1,"id":"call_1","function":{"name":repeated_name}}),
+            ]);
+            assert!(
+                chat_started_calls(&frames)
+                    .iter()
+                    .any(|(index, _, name)| *index == 1 && name == repeated_name),
+                "ambiguous header: {second}"
+            );
+            assert!(frames.iter().any(|frame| matches!(&frame.event,
+                CanonicalStreamEvent::ToolCallArgumentsDelta { index: 1, arguments } if arguments == "{}")));
+        }
+        for prefix in ["{\"x\":no", "{\"x\":}", "{} trailing"] {
+            let frames = chat_tool_frames(&[
+                json!({"index":0,"id":"call_1","function":{"name":"exec","arguments":prefix}}),
+                repeated.clone(),
+            ]);
+            assert_eq!(
+                chat_started_calls(&frames).len(),
+                2,
+                "invalid arguments: {prefix}"
+            );
+        }
+        let oversized = format!("{{\"x\":\"{}", "x".repeat(1024 * 1024));
+        let frames = chat_tool_frames(&[
+            json!({"index":0,"id":"call_1","function":{"name":"exec","arguments":oversized}}),
+            repeated,
+        ]);
+        assert_eq!(chat_started_calls(&frames).len(), 2);
+    }
+
+    #[test]
+    fn round8_cross_confirmed_tool_name_cannot_change_identity() {
+        for context in [
+            json!({}),
+            json!({"original_request_body":{"tools":[
+                {"type":"function","name":"exec","parameters":{"type":"object"}},
+                {"type":"function","name":"read","parameters":{"type":"object"}}
+            ]}}),
+        ] {
+            let mut provider = OpenAIChatProviderState::default();
+            let frames = provider
+                .push_line(
+                    &context,
+                    data_line(json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"call_1","function":{"name":"exec","arguments":"{}"}}
+                    ]}}]})),
+                )
+                .unwrap();
+            assert_eq!(
+                chat_started_calls(&frames),
+                vec![(0, "call_1".into(), "exec".into())]
+            );
+            let error = provider
+                .push_line(
+                    &context,
+                    data_line(json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"call_1","function":{"name":"read"}}
+                    ]}}]})),
+                )
+                .unwrap_err();
+            assert!(format!("{error}").contains("tool name changed after confirmation"));
+        }
+    }
+
+    #[test]
+    fn chat_repeated_tool_header_does_not_merge_after_interleaving_or_parallel_headers() {
+        let frames = chat_tool_frames(&[
+            json!({"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"first\":"}}),
+            json!({"index":1,"id":"call_2","function":{"name":"read","arguments":"{\"other\":1}"}}),
+            json!({"index":2,"id":"call_1","function":{"name":"exec","arguments":"{\"last\":2}"}}),
+            json!({"index":0,"function":{"arguments":"0}"}}),
+        ]);
+        assert_eq!(
+            chat_started_calls(&frames),
+            vec![
+                (0, "call_1".into(), "exec".into()),
+                (1, "call_2".into(), "read".into()),
+                (2, "call_1".into(), "exec".into()),
+            ]
+        );
+        let mut arguments = BTreeMap::<usize, String>::new();
+        for frame in &frames {
+            if let CanonicalStreamEvent::ToolCallArgumentsDelta {
+                index,
+                arguments: delta,
+            } = &frame.event
+            {
+                arguments.entry(*index).or_default().push_str(delta);
+            }
+        }
+        assert_eq!(arguments.get(&0).unwrap(), "{\"first\":0}");
+        assert_eq!(arguments.get(&1).unwrap(), "{\"other\":1}");
+        assert_eq!(arguments.get(&2).unwrap(), "{\"last\":2}");
+
+        let mut provider = OpenAIChatProviderState::default();
+        let frames = provider
+            .push_line(
+                &json!({}),
+                data_line(json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"call_1","function":{"name":"exec","arguments":""}},
+                    {"index":1,"id":"call_1","function":{"name":"exec","arguments":""}}
+                ]}}]})),
+            )
+            .unwrap();
+        assert_eq!(chat_started_calls(&frames).len(), 2);
+    }
+
+    #[test]
+    fn chat_repeated_tool_header_requires_unambiguous_original_identity_and_index() {
+        for first in [
+            json!({"index":0,"function":{"name":"exec","arguments":"{\"x\":"}}),
+            json!({"index":0,"id":"","function":{"name":"exec","arguments":"{\"x\":"}}),
+            json!({"index":0,"id":"call_1","function":{"arguments":"{\"x\":"}}),
+            json!({"index":0,"id":"call_1","function":{"name":"","arguments":"{\"x\":"}}),
+            json!({"id":"call_1","function":{"name":"exec","arguments":"{\"x\":"}}),
+        ] {
+            let frames = chat_tool_frames(&[
+                first.clone(),
+                json!({"index":1,"id":"call_1","function":{"name":"exec","arguments":"{\"y\":2}"}}),
+                json!({"index":0,"id":"call_1","function":{"name":"exec","arguments":"1}"}}),
+            ]);
+            assert_eq!(
+                chat_started_calls(&frames).len(),
+                2,
+                "initial header: {first}"
+            );
+        }
+        let frames = chat_tool_frames(&[
+            json!({"index":4,"id":"call_1","function":{"name":"exec","arguments":"{\"x\":"}}),
+            json!({"id":"call_1","function":{"name":"exec","arguments":"{\"y\":2}"}}),
+        ]);
+        assert_eq!(chat_started_calls(&frames).len(), 2);
+    }
+
+    #[test]
+    fn chat_repeated_tool_header_streams_one_call_to_responses_claude_and_gemini() {
+        use crate::formats::shared::stream_core::StreamingStandardFormatMatrix;
+        for target in [
+            "openai:responses",
+            "claude:messages",
+            "gemini:generate_content",
+        ] {
+            let context = json!({"provider_api_format":"openai:chat","client_api_format":target});
+            let mut matrix = StreamingStandardFormatMatrix::default();
+            let chunks = [
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"cmd\":\"a\\"}}]}}]}),
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":4,"id":"call_1","function":{"name":"exec","arguments":""}}]}}]}),
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":4,"function":{"arguments":"\"b\"}"}}]}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}),
+            ];
+            let mut output = Vec::new();
+            for (index, chunk) in chunks.iter().enumerate() {
+                let emitted = matrix
+                    .transform_event(&context, None, &chunk.to_string())
+                    .unwrap();
+                if index == 2 && target != "gemini:generate_content" {
+                    let text = String::from_utf8_lossy(&emitted);
+                    assert!(
+                        text.contains("delta"),
+                        "continuation should stream before finish: {target}: {text}"
+                    );
+                    assert!(
+                        !text.contains("output_item.added")
+                            && !text.contains("content_block_start")
+                    );
+                }
+                output.extend(emitted);
+            }
+            output.extend(matrix.transform_event(&context, None, "[DONE]").unwrap());
+            output.extend(matrix.finish(&context).unwrap());
+            let text = String::from_utf8(output).unwrap();
+            let events = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                .collect::<Vec<_>>();
+            match target {
+                "openai:responses" => {
+                    let items = events
+                        .iter()
+                        .filter(|event| event["type"] == "response.output_item.done")
+                        .map(|event| &event["item"])
+                        .filter(|item| item["type"] == "function_call")
+                        .collect::<Vec<_>>();
+                    assert_eq!(items.len(), 1, "{text}");
+                    assert_eq!(items[0]["call_id"], "call_1");
+                    assert_eq!(items[0]["arguments"], "{\"cmd\":\"a\\\"b\"}");
+                    assert_eq!(
+                        events
+                            .iter()
+                            .find(|event| event["type"] == "response.completed")
+                            .unwrap()["response"]["usage"]["total_tokens"],
+                        10
+                    );
+                }
+                "claude:messages" => {
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| event["type"] == "content_block_start"
+                                && event["content_block"]["type"] == "tool_use")
+                            .count(),
+                        1,
+                        "{text}"
+                    );
+                    let arguments = events
+                        .iter()
+                        .filter_map(|event| event["delta"]["partial_json"].as_str())
+                        .collect::<String>();
+                    assert_eq!(arguments, "{\"cmd\":\"a\\\"b\"}");
+                    let usage = &events
+                        .iter()
+                        .find(|event| event["type"] == "message_delta")
+                        .unwrap()["usage"];
+                    assert_eq!(usage["output_tokens"], 3);
+                }
+                _ => {
+                    let calls = events
+                        .iter()
+                        .filter_map(|event| event["candidates"][0]["content"]["parts"].as_array())
+                        .flatten()
+                        .filter_map(|part| part.get("functionCall"))
+                        .collect::<Vec<_>>();
+                    assert_eq!(calls.len(), 1, "{text}");
+                    assert_eq!(calls[0]["name"], "exec");
+                    assert_eq!(calls[0]["args"], json!({"cmd":"a\"b"}));
+                    assert!(events
+                        .iter()
+                        .any(|event| event["usageMetadata"]["totalTokenCount"] == 10));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chat_repeated_tool_header_rewriter_handles_byte_splits_without_changing_native_mode() {
+        use crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter;
+        let native = json!({"provider_api_format":"openai:chat","client_api_format":"openai:chat","needs_conversion":false});
+        let context = json!({"provider_api_format":"openai:chat","client_api_format":"openai:responses","needs_conversion":true});
+        let mut wire = Vec::new();
+        for chunk in [
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"cmd\":\"你\\"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":4,"id":"call_1","function":{"name":"exec","arguments":"\"好\"}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ] {
+            wire.extend(data_line(chunk));
+            wire.push(b'\n');
+        }
+        wire.extend_from_slice(b"data: [DONE]\n\n");
+        let mut native_rewriter = maybe_build_ai_surface_stream_rewriter(Some(&native)).unwrap();
+        let mut native_output = native_rewriter.push_chunk(&wire).unwrap();
+        native_output.extend(native_rewriter.finish().unwrap());
+        assert_eq!(native_output, wire);
+        assert!(native_rewriter.take_response_adaptation_report().is_none());
+        for split in 0..=wire.len() {
+            let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
+            let mut output = rewriter.push_chunk(&wire[..split]).unwrap();
+            output.extend(rewriter.push_chunk(&wire[split..]).unwrap());
+            output.extend(rewriter.finish().unwrap());
+            let text = String::from_utf8(output).unwrap();
+            let events = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>();
+            let items = events
+                .iter()
+                .filter(|event| event["type"] == "response.output_item.done")
+                .map(|event| &event["item"])
+                .filter(|item| item["type"] == "function_call")
+                .collect::<Vec<_>>();
+            assert_eq!(items.len(), 1, "split {split}");
+            assert_eq!(
+                items[0]["arguments"], "{\"cmd\":\"你\\\"好\"}",
+                "split {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_repeated_tool_header_sync_aggregation_keeps_one_complete_call() {
+        use crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response;
+        let mut wire = Vec::new();
+        for chunk in [
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"cmd\":\"ls"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":4,"id":"call_1","function":{"name":"exec","arguments":" -la\"}"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}),
+        ] {
+            wire.extend(data_line(chunk));
+            wire.push(b'\n');
+        }
+        wire.extend_from_slice(b"data: [DONE]\n\n");
+        let response = aggregate_openai_chat_stream_sync_response(&wire).unwrap();
+        let calls = response["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["id"], "call_1");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"cmd\":\"ls -la\"}");
+        assert_eq!(response["usage"]["total_tokens"], 10);
+    }
+
+    #[test]
+    fn chat_repeated_tool_header_sync_aggregation_isolates_choices_and_keeps_separate_calls() {
+        use crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response;
+        let mut wire = Vec::new();
+        for choices in [
+            json!([
+                {"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"left\":"}}]}},
+                {"index":1,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"right\":"}}]}}
+            ]),
+            json!([
+                {"index":0,"delta":{"tool_calls":[{"index":4,"id":"call_1","function":{"name":"exec","arguments":"1}"}}]}},
+                {"index":1,"delta":{"tool_calls":[{"index":4,"id":"call_1","function":{"name":"exec","arguments":"2}"}}]}}
+            ]),
+            json!([
+                {"index":0,"delta":{"tool_calls":[{"index":5,"id":"call_1","function":{"name":"exec","arguments":"{}"}}]},"finish_reason":"tool_calls"},
+                {"index":1,"delta":{},"finish_reason":"tool_calls"}
+            ]),
+        ] {
+            wire.extend(data_line(json!({"choices":choices})));
+            wire.push(b'\n');
+        }
+        let response = aggregate_openai_chat_stream_sync_response(&wire).unwrap();
+        let choices = response["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        let first_calls = choices[0]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(first_calls.len(), 2);
+        assert_eq!(first_calls[0]["function"]["arguments"], "{\"left\":1}");
+        assert_eq!(first_calls[1]["function"]["arguments"], "{}");
+        let second_calls = choices[1]["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(second_calls.len(), 1);
+        assert_eq!(second_calls[0]["function"]["arguments"], "{\"right\":2}");
+    }
+
+    #[test]
+    fn chat_stream_selects_first_readable_choice_without_mixing_other_outputs() {
+        let mut provider = OpenAIChatProviderState::default();
+        let records = [
+            json!({"choices":[{"delta":{"role":"assistant"}}]}),
+            json!({"choices":[
+                {"index":"1","delta":{"content":"first","tool_calls":[{"index":0,"id":"chosen","function":{"name":"right","arguments":"{}"}}]}},
+                {"index":0,"delta":{"content":"wrong","tool_calls":[{"index":0,"id":"other","function":{"name":"wrong","arguments":"{}"}}]},"finish_reason":"length"}
+            ]}),
+            json!({"choices":[{"index":1.0,"delta":{"content":" continued"}}]}),
+            json!({"choices":[{"index":null,"delta":{"content":"!"}}]}),
+            json!({"choices":[{"index":1,"delta":{},"finish_reason":"tool_calls"}]}),
+        ];
+        let mut frames = Vec::new();
+        for record in records {
+            frames.extend(provider.push_line(&json!({}), data_line(record)).unwrap());
+        }
+        frames.extend(provider.finish(&json!({})).unwrap());
+        let text = frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        let calls = frames
+            .iter()
+            .filter_map(|frame| match &frame.event {
+                CanonicalStreamEvent::ToolCallStart { call_id, name, .. } => {
+                    Some((call_id.as_str(), name.as_str()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(text, "first continued!");
+        assert_eq!(calls, vec![("chosen", "right")]);
+        assert!(frames.iter().any(|frame| matches!(&frame.event,
+            CanonicalStreamEvent::Finish { finish_reason: Some(reason), .. } if reason == "tool_calls")));
     }
 
     fn terminal_frames(frames: Vec<CanonicalStreamFrame>) -> Vec<CanonicalStreamFrame> {
@@ -4863,11 +8320,12 @@ mod tests {
     }
 
     #[test]
-    fn openai_responses_provider_state_rejects_chat_metadata_for_non_openai_clients() {
+    fn openai_responses_provider_state_strict_rejects_chat_metadata_for_non_openai_clients() {
         let mut state = OpenAIResponsesProviderState::default();
         let frames = state
             .push_line(
-                &json!({"client_api_format": "claude:messages"}),
+                &json!({"client_api_format": "claude:messages",
+                    "routing_execution_policy": {"strict_format_conversion": true}}),
                 data_line(json!({
                     "type": "response.output_item.added",
                     "output_index": 0,
@@ -5317,11 +8775,11 @@ mod tests {
 
         assert!(frames.iter().any(|frame| matches!(
             &frame.event,
-            CanonicalStreamEvent::TextDelta(text) if text == "I can't"
+            CanonicalStreamEvent::RefusalDelta(text) if text == "I can't"
         )));
         assert!(frames.iter().any(|frame| matches!(
             &frame.event,
-            CanonicalStreamEvent::TextDelta(text) if text == " help with that."
+            CanonicalStreamEvent::RefusalDelta(text) if text == " help with that."
         )));
     }
 
@@ -6240,7 +9698,11 @@ mod tests {
         assert_eq!(done["name"], "write");
         assert_eq!(done["input"], payload);
         assert_eq!(
-            event("response.custom_tool_call_input.delta")["delta"],
+            events
+                .iter()
+                .filter(|value| value["type"] == "response.custom_tool_call_input.delta")
+                .filter_map(|value| value["delta"].as_str())
+                .collect::<String>(),
             payload
         );
         assert_eq!(

@@ -328,6 +328,7 @@ pub fn build_same_format_provider_request_body(
         aether_ai_formats::OpenAiResponsesReasoningReplayPolicy::OpenAiItemIds,
         false,
         false,
+        "",
     )
 }
 
@@ -358,6 +359,22 @@ pub fn build_same_format_provider_request_body_for_operation(
     api_operation: Option<aether_ai_formats::ApiOperation>,
     strict_format_conversion: bool,
 ) -> Option<SameFormatProviderRequestBodyOutput> {
+    build_same_format_provider_request_body_for_operation_and_provider_type(
+        input,
+        reasoning_replay_policy,
+        api_operation,
+        strict_format_conversion,
+        "",
+    )
+}
+
+pub fn build_same_format_provider_request_body_for_operation_and_provider_type(
+    input: SameFormatProviderRequestBodyInput<'_>,
+    reasoning_replay_policy: aether_ai_formats::OpenAiResponsesReasoningReplayPolicy,
+    api_operation: Option<aether_ai_formats::ApiOperation>,
+    strict_format_conversion: bool,
+    provider_type: &str,
+) -> Option<SameFormatProviderRequestBodyOutput> {
     let native_memories =
         api_operation == Some(aether_ai_formats::ApiOperation::OpenAiMemoriesSummarize);
     if native_memories
@@ -379,6 +396,7 @@ pub fn build_same_format_provider_request_body_for_operation(
         reasoning_replay_policy,
         native_memories,
         strict_format_conversion,
+        provider_type,
     )?;
     Some(SameFormatProviderRequestBodyOutput {
         body,
@@ -409,6 +427,7 @@ fn build_same_format_provider_request_body_inner(
     reasoning_replay_policy: aether_ai_formats::OpenAiResponsesReasoningReplayPolicy,
     native_memories: bool,
     strict_format_conversion: bool,
+    provider_type: &str,
 ) -> Option<Value> {
     if let Some(kiro_auth_config) = input.kiro_auth_config {
         let body = build_kiro_provider_request_body(
@@ -546,6 +565,22 @@ fn build_same_format_provider_request_body_inner(
                 );
             }
         }
+    }
+    if provider_type.trim().eq_ignore_ascii_case("antigravity")
+        && aether_ai_formats::api_format_alias_matches(input.provider_api_format, "gemini:generate_content")
+        && input.mapped_model.rsplit('/').next().unwrap_or(input.mapped_model).starts_with("gemini-")
+        && !["tools", "request.tools"].iter().any(|path| {
+            aether_ai_formats::provider_compat::proxy::rules::body_rules_handle_subtree(input.body_rules, path)
+        })
+        && aether_ai_formats::provider_compat::gemini_free_objects::lower_free_objects_in_restricted_gemini_tools(&mut provider_request_body)
+    {
+        if strict_format_conversion { return None; }
+        record_compatibility_edit(
+            &mut compatibility_edits,
+            "tools",
+            SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite,
+            "represented free-form Gemini tool object arguments as JSON text",
+        );
     }
     let before_body_rules = compatibility_edits
         .is_some()
@@ -2017,13 +2052,14 @@ mod tests {
     }
 
     #[test]
-    fn cross_format_standard_body_fails_closed_for_lossy_chat_fields() {
-        let body = build_same_format_provider_request_body(SameFormatProviderRequestBodyInput {
-            body_json: &json!({
-                "model": "client-model",
-                "messages": [{"role": "user", "content": "hello"}],
-                "n": 2
-            }),
+    fn cross_format_standard_body_uses_single_answer_unless_strict() {
+        let original = json!({
+            "model": "client-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "n": 2
+        });
+        let input = SameFormatProviderRequestBodyInput {
+            body_json: &original,
             mapped_model: "upstream-model",
             client_api_format: "openai:chat",
             provider_api_format: "openai:responses",
@@ -2037,9 +2073,17 @@ mod tests {
             is_claude_code: false,
             is_vertex: false,
             enable_model_directives: false,
-        });
+        };
 
-        assert!(body.is_none());
+        let body = build_same_format_provider_request_body(input).unwrap();
+        assert!(body.get("n").is_none());
+        assert!(build_same_format_provider_request_body_for_operation(
+            input,
+            aether_ai_formats::OpenAiResponsesReasoningReplayPolicy::OpenAiItemIds,
+            None,
+            true,
+        )
+        .is_none());
     }
 
     #[test]
@@ -2219,6 +2263,96 @@ mod tests {
         .expect("body should build");
 
         assert!(body.get("stream").is_none());
+    }
+
+    #[test]
+    fn native_restricted_gemini_tools_lower_before_operator_rules_and_respect_strict_policy() {
+        for parameter in [
+            "parameters",
+            "parametersJsonSchema",
+            "parameters_json_schema",
+        ] {
+            let mut declaration = json!({"name":"save"});
+            declaration[parameter] = json!({"type":"object","properties":{
+                "payload":{"type":"object"},
+                "opaque":{"type":"object","patternProperties":{".*":{"type":"string"}}}
+            }});
+            let original = json!({"contents":[],"tools":[{"functionDeclarations":[declaration]}]});
+            let build =
+                |provider_type: &str, mapped_model: &str, strict: bool, rules: Option<&Value>| {
+                    build_same_format_provider_request_body_for_operation_and_provider_type(
+                        SameFormatProviderRequestBodyInput {
+                            body_json: &original,
+                            mapped_model,
+                            client_api_format: "gemini:generate_content",
+                            provider_api_format: "gemini:generate_content",
+                            source_model: None,
+                            family: SameFormatProviderFamily::Gemini,
+                            body_rules: rules,
+                            request_headers: None,
+                            upstream_is_stream: false,
+                            force_body_stream_field: false,
+                            kiro_auth_config: None,
+                            is_claude_code: false,
+                            is_vertex: false,
+                            enable_model_directives: false,
+                        },
+                        aether_ai_formats::OpenAiResponsesReasoningReplayPolicy::OpenAiItemIds,
+                        None,
+                        strict,
+                        provider_type,
+                    )
+                };
+            let emitted = build("antigravity", "models/gemini-3-flash", false, None).unwrap();
+            assert_eq!(
+                emitted.body["tools"][0]["functionDeclarations"][0][parameter]["properties"]
+                    ["payload"]["type"],
+                "string"
+            );
+            assert_eq!(
+                emitted.body["tools"][0]["functionDeclarations"][0][parameter]["properties"]
+                    ["opaque"],
+                original["tools"][0]["functionDeclarations"][0][parameter]["properties"]["opaque"]
+            );
+            assert!(emitted.compatibility_edits.iter().any(|edit| edit.field == "tools" && edit.action == SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite));
+            assert!(
+                aether_ai_formats::provider_compat::gemini_free_objects::has_lowered_free_objects(
+                    "gemini:generate_content",
+                    &original,
+                    "gemini:generate_content",
+                    &emitted.body
+                )
+            );
+            assert!(build("antigravity", "gemini-3-flash", true, None).is_none());
+            for (provider, model) in [
+                ("gemini", "gemini-3-flash"),
+                ("antigravity", "claude-sonnet-4-5"),
+            ] {
+                assert_eq!(
+                    build(provider, model, true, None).unwrap().body["tools"],
+                    original["tools"]
+                );
+            }
+            for path in [
+                "tools".to_string(),
+                format!("tools[0].functionDeclarations[0].{parameter}.properties.payload"),
+            ] {
+                let replacement = if path == "tools" {
+                    original["tools"].clone()
+                } else {
+                    json!({"type":"object","description":"operator schema"})
+                };
+                let rules = json!([{"action":"set","path":path,"value":replacement}]);
+                let emitted = build("antigravity", "gemini-3-flash", true, Some(&rules))
+                    .expect("operator tool rules own their schema");
+                assert_eq!(
+                    emitted.body["tools"][0]["functionDeclarations"][0][parameter]["properties"]
+                        ["payload"]["type"],
+                    "object"
+                );
+                assert!(!aether_ai_formats::provider_compat::gemini_free_objects::has_lowered_free_objects("gemini:generate_content", &original, "gemini:generate_content", &emitted.body));
+            }
+        }
     }
 
     #[test]

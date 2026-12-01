@@ -35,6 +35,10 @@ impl LocalStreamRewriter<'_> {
     pub(crate) fn take_response_history_record(&mut self) -> Option<ResponseHistoryRecord> {
         self.inner.take_response_history_record()
     }
+
+    pub(crate) fn take_response_adaptation_report(&mut self) -> Option<Value> {
+        self.inner.take_response_adaptation_report()
+    }
 }
 
 fn map_surface_error(error: AiSurfaceFinalizeError) -> GatewayError {

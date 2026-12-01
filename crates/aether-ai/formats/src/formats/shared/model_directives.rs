@@ -121,6 +121,35 @@ impl ReasoningEffort {
         }
     }
 
+    pub(crate) fn as_gemini_level_value_for_model(self, model: &str) -> &'static str {
+        let normalized = model.trim().to_ascii_lowercase();
+        let model = normalized.rsplit('/').next().unwrap_or_default();
+        // Only the documented models below accept MINIMAL. Newer Flash names
+        // do not imply it: e.g. Gemini 3.7/3.8 start at LOW.
+        if matches!(self, Self::None | Self::Minimal)
+            && matches!(
+                model,
+                "gemini-3-flash-preview"
+                    | "gemini-3.1-flash-lite"
+                    | "gemini-3.1-flash-lite-preview"
+                    | "gemini-3.5-flash"
+                    | "gemini-3.5-flash-lite"
+                    | "gemini-3.6-flash"
+            )
+        {
+            return "minimal";
+        }
+        // Google's GenerateContent guides document XHIGH for these models only.
+        // A generation number or an opaque deployment alias is not a capability.
+        if matches!(self, Self::XHigh | Self::Max)
+            && matches!(model, "gemini-4-neon" | "gemini-4-hydrogen")
+        {
+            "xhigh"
+        } else {
+            self.as_gemini_level_value()
+        }
+    }
+
     pub fn thinking_budget_tokens(self) -> u64 {
         match self {
             Self::None => 0,
@@ -130,6 +159,21 @@ impl ReasoningEffort {
             Self::High => 4096,
             Self::XHigh | Self::Max => 8192,
         }
+    }
+
+    pub(crate) fn gemini_thinking_budget_tokens(self, model: &str) -> u64 {
+        gemini_minimum_thinking_budget(model, self.thinking_budget_tokens())
+    }
+}
+
+pub(crate) fn gemini_minimum_thinking_budget(model: &str, budget: u64) -> u64 {
+    let normalized = model.trim().to_ascii_lowercase();
+    // Gemini 2.5 Pro cannot disable thinking. Preserve native Gemini controls
+    // elsewhere; this bounds only effort/budget translated from another API.
+    if normalized.rsplit('/').next() == Some("gemini-2.5-pro") {
+        budget.max(128)
+    } else {
+        budget
     }
 }
 
@@ -610,25 +654,25 @@ fn gemini_reasoning_effort_config(
     if gemini_model_uses_thinking_level(provider_model) {
         if thinking_key == "thinking_config" {
             return json!({
-                "include_thoughts": true,
-                "thinking_level": effort.as_gemini_level_value(),
+                "include_thoughts": effort != ReasoningEffort::None,
+                "thinking_level": effort.as_gemini_level_value_for_model(provider_model),
             });
         }
         return json!({
-            "includeThoughts": true,
-            "thinkingLevel": effort.as_gemini_level_value(),
+            "includeThoughts": effort != ReasoningEffort::None,
+            "thinkingLevel": effort.as_gemini_level_value_for_model(provider_model),
         });
     }
 
     if thinking_key == "thinking_config" {
         return json!({
-            "include_thoughts": true,
-            "thinking_budget": effort.thinking_budget_tokens(),
+            "include_thoughts": effort != ReasoningEffort::None,
+            "thinking_budget": effort.gemini_thinking_budget_tokens(provider_model),
         });
     }
     json!({
-        "includeThoughts": true,
-        "thinkingBudget": effort.thinking_budget_tokens(),
+        "includeThoughts": effort != ReasoningEffort::None,
+        "thinkingBudget": effort.gemini_thinking_budget_tokens(provider_model),
     })
 }
 
@@ -641,7 +685,19 @@ pub fn claude_model_uses_adaptive_effort(model: &str) -> bool {
 }
 
 pub fn gemini_model_uses_thinking_level(model: &str) -> bool {
-    gemini_model_supports_mixed_tools(model)
+    let normalized = model.trim().to_ascii_lowercase();
+    let model = normalized.rsplit('/').next().unwrap_or_default();
+    // Thinking configuration and mixed-tool support are independent. Gemini 4
+    // rejects thinkingBudget, but that does not establish any tool capability.
+    model.starts_with("gemini-3")
+        || matches!(
+            model,
+            "gemini-4-carbon"
+                | "gemini-4-argon"
+                | "gemini-4-argon-cyber-permissive"
+                | "gemini-4-neon"
+                | "gemini-4-hydrogen"
+        )
 }
 
 pub(crate) fn gemini_model_supports_mixed_tools(model: &str) -> bool {
@@ -1047,6 +1103,89 @@ mod tests {
         assert_eq!(
             gemini["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             2048
+        );
+    }
+
+    #[test]
+    fn documented_gemini_four_directives_use_model_specific_levels() {
+        for (model, high_level) in [
+            ("gemini-4-carbon", "high"),
+            ("gemini-4-argon", "high"),
+            ("gemini-4-argon-cyber-permissive", "high"),
+            ("gemini-4-neon", "xhigh"),
+            ("models/GEMINI-4-HYDROGEN", "xhigh"),
+        ] {
+            for (suffix, level) in [
+                ("low", "low"),
+                ("medium", "medium"),
+                ("high", "high"),
+                ("xhigh", high_level),
+                ("max", high_level),
+            ] {
+                for snake_case in [false, true] {
+                    let mut body = if snake_case {
+                        json!({"generation_config": {"thinking_config": {"thinking_budget": 123}}})
+                    } else {
+                        json!({"generationConfig": {"thinkingConfig": {"thinkingBudget": 123}}})
+                    };
+                    apply_model_directive_overrides_from_model(
+                        &mut body,
+                        "gemini:generate_content",
+                        model,
+                        &format!("public-alias-{suffix}"),
+                    )
+                    .expect("directive should apply");
+                    let config = if snake_case {
+                        &body["generation_config"]["thinking_config"]
+                    } else {
+                        &body["generationConfig"]["thinkingConfig"]
+                    };
+                    let expected = if snake_case {
+                        json!({"include_thoughts": true, "thinking_level": level})
+                    } else {
+                        json!({"includeThoughts": true, "thinkingLevel": level})
+                    };
+                    assert_eq!(config, &expected, "model={model}, suffix={suffix}");
+                }
+            }
+            assert!(!super::gemini_model_supports_mixed_tools(model));
+        }
+    }
+
+    #[test]
+    fn gemini_four_levels_do_not_guess_unknown_model_capabilities() {
+        for model in [
+            "gemini-2.5-pro",
+            "gemini-4-future",
+            "gemini-4-neon-preview",
+            "gemini-5-pro",
+            "gemini-4-neon/opaque-model",
+        ] {
+            let mut body = json!({});
+            apply_model_directive_overrides_from_model(
+                &mut body,
+                "gemini:generate_content",
+                model,
+                "public-alias-xhigh",
+            )
+            .expect("directive should apply");
+            assert_eq!(
+                body["generationConfig"]["thinkingConfig"],
+                json!({"includeThoughts": true, "thinkingBudget": 8192}),
+                "model={model}"
+            );
+        }
+        let mut body = json!({});
+        apply_model_directive_overrides_from_model(
+            &mut body,
+            "gemini:generate_content",
+            "gemini-3.1-pro-preview",
+            "public-alias-xhigh",
+        )
+        .expect("directive should apply");
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({"includeThoughts": true, "thinkingLevel": "high"})
         );
     }
 

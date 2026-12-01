@@ -42,10 +42,20 @@ pub enum CanonicalContentPart {
 pub enum CanonicalStreamEvent {
     Start,
     TextDelta(String),
+    /// Provider-declared refusal text, distinct from both ordinary text and errors.
+    RefusalDelta(String),
+    /// Native Gemini state attached to answer text, not a thought summary.
+    TextSignature(String),
     ReasoningDelta(String),
     ReasoningSummaryDone,
     ReasoningSignature(String),
     ContentPart(CanonicalContentPart),
+    /// Complete native Chat output audio, including metadata received after
+    /// finish_reason. The source encoding is never inferred from its bytes.
+    AudioOutput {
+        audio: Value,
+        format: Option<String>,
+    },
     ImageGenerationCall {
         index: usize,
         item: Value,
@@ -74,6 +84,12 @@ pub enum CanonicalStreamEvent {
         name: Option<String>,
         content: String,
     },
+    /// A complete tool result with typed media or explicit error semantics.
+    /// Binary content remains inside the associated tool result, never text.
+    ToolResultSnapshot {
+        index: usize,
+        block: Box<super::canonical::CanonicalContentBlock>,
+    },
     /// Provider-neutral source citations for the answer text streamed so far.
     ///
     /// Emitted once, just before `Finish`, by providers that ground an answer
@@ -82,6 +98,13 @@ pub enum CanonicalStreamEvent {
     /// `start_index`/`end_index` character offsets; every target renders them
     /// into its own family's citation shape.
     Citations(Vec<Value>),
+    /// A native Claude citation belongs to a source text block. Document
+    /// locations and sealed web references are not interchangeable with URL
+    /// annotations in another protocol.
+    ClaudeCitation {
+        block_index: usize,
+        citation: Value,
+    },
     UnknownEvent(Value),
     Finish {
         finish_reason: Option<String>,

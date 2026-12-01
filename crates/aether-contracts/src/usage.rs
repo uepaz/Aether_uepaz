@@ -144,6 +144,14 @@ impl StandardizedUsage {
     }
 }
 
+/// Observation failures are diagnostics, not evidence that native delivery failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionStreamErrorKind {
+    ObservationFailure,
+    ExecutionFailure,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ExecutionStreamTerminalSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +170,26 @@ pub struct ExecutionStreamTerminalSummary {
     pub unknown_event_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parser_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parser_error_kind: Option<ExecutionStreamErrorKind>,
+}
+
+impl ExecutionStreamTerminalSummary {
+    pub fn observation_failed(&self) -> bool {
+        self.parser_error.is_some()
+            && self.parser_error_kind == Some(ExecutionStreamErrorKind::ObservationFailure)
+    }
+
+    /// Legacy summaries without a kind retain their prior execution-error semantics.
+    pub fn has_execution_error(&self) -> bool {
+        self.parser_error.is_some() && !self.observation_failed()
+    }
+
+    pub fn execution_error_message(&self) -> Option<&str> {
+        self.parser_error
+            .as_deref()
+            .filter(|_| self.has_execution_error())
+    }
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -182,6 +210,24 @@ fn as_f64(value: &serde_json::Value, default: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{ExecutionStreamTerminalSummary, StandardizedUsage, UsageTokenSource};
+
+    #[test]
+    fn observation_failure_kind_roundtrips_without_reclassifying_legacy_errors() {
+        let legacy: ExecutionStreamTerminalSummary =
+            serde_json::from_value(serde_json::json!({"parser_error":"transport failed"})).unwrap();
+        assert!(legacy.has_execution_error());
+        let observation = ExecutionStreamTerminalSummary {
+            parser_error: Some("stream usage parsing failed".into()),
+            parser_error_kind: Some(super::ExecutionStreamErrorKind::ObservationFailure),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&observation).unwrap();
+        assert_eq!(encoded["parser_error_kind"], "observation_failure");
+        let decoded: ExecutionStreamTerminalSummary = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.observation_failed());
+        assert!(!decoded.has_execution_error());
+        assert!(decoded.execution_error_message().is_none());
+    }
 
     #[test]
     fn token_source_survives_wire_roundtrip_without_affecting_usage_completeness() {

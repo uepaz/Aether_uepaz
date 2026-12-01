@@ -600,7 +600,7 @@ pub(super) async fn handle_prefetch_provider_private_stream_error(
     headers.remove("content-length");
     headers.insert("content-type".to_string(), "application/json".to_string());
 
-    let payload = GatewaySyncReportRequest {
+    let mut payload = GatewaySyncReportRequest {
         trace_id: trace_id.to_string(),
         report_kind: report_kind.to_string(),
         report_context,
@@ -611,6 +611,97 @@ pub(super) async fn handle_prefetch_provider_private_stream_error(
         body_base64: encode_bounded_stream_capture(buffered_body),
         telemetry,
     };
+    // The HTTP status was successful, but the held SSE stream has supplied an
+    // error before any client-visible content. Use the same exact-body repair
+    // coordinator as HTTP refusals, before recording a terminal usage result.
+    if retry_scope_out.is_some() {
+        let error_text = payload
+            .body_json
+            .as_ref()
+            .and_then(|body| serde_json::to_string(body).ok());
+        let prepare = if (200..300).contains(&upstream_status_code) {
+            crate::execution_runtime::protocol_repair::prepare_refused_stream_plan
+        } else {
+            crate::execution_runtime::protocol_repair::prepare_refused_plan
+        };
+        if let Some(mut prepared) = prepare(
+            plan,
+            payload.report_context.as_ref(),
+            status_code,
+            error_text.as_deref(),
+        ) {
+            let analysis = resolve_local_failover_analysis_for_attempt(
+                state,
+                plan,
+                payload.report_context.as_ref(),
+                status_code,
+                error_text.as_deref(),
+            )
+            .await;
+            prepared.continue_failover =
+                matches!(analysis.decision, LocalFailoverDecision::RetryNextCandidate);
+            prepared.fallback_retry_scope =
+                ai_attempt_retry_scope_from_failure_disposition(classify_failure_disposition(
+                    &plan.provider_api_format,
+                    analysis.classification,
+                    status_code,
+                ));
+            if let Some(body) = payload.body_json.as_ref() {
+                crate::request_diagnostics::remember_provider_response_usage(plan, body);
+            }
+            record_report_request_candidate_status(
+                state,
+                payload.report_context.as_ref(),
+                SchedulerRequestCandidateStatusUpdate {
+                    status: RequestCandidateStatus::Failed,
+                    status_code: Some(status_code),
+                    error_type: Some("protocol_field_refused".into()),
+                    error_message: Some(format!(
+                        "upstream refused protocol field; repair {}",
+                        prepared.rule.budget_key()
+                    )),
+                    latency_ms: payload
+                        .telemetry
+                        .as_ref()
+                        .and_then(|telemetry| telemetry.elapsed_ms),
+                    started_at_unix_ms: None,
+                    finished_at_unix_ms: Some(current_request_candidate_unix_ms()),
+                },
+            )
+            .await;
+            crate::orchestration::release_local_pool_key_lease(
+                state,
+                LocalExecutionEffectContext {
+                    plan,
+                    report_context: payload.report_context.as_ref(),
+                },
+            )
+            .await;
+            crate::execution_runtime::apply_endpoint_response_header_rules(
+                state,
+                plan,
+                &mut payload.headers,
+                payload.body_json.as_ref(),
+            )
+            .await?;
+            let body = payload
+                .body_json
+                .as_ref()
+                .and_then(|body| serde_json::to_vec(body).ok())
+                .unwrap_or_else(|| buffered_body.to_vec());
+            let mut response =
+                crate::execution_runtime::submission::build_protocol_repair_fallback_response(
+                    trace_id,
+                    decision,
+                    &payload,
+                    &body,
+                    request_id,
+                    candidate_id,
+                )?;
+            response.extensions_mut().insert(prepared);
+            return Ok(Some(response));
+        }
+    }
     let failure_analysis = record_stream_sync_failure(
         state,
         plan,
@@ -964,6 +1055,73 @@ mod tests {
         build_stream_failure_report, build_stream_failure_sync_payload,
         build_stream_transport_failure_report, encode_stream_capture_with_limit,
     };
+
+    #[test]
+    fn semantic_sse_api_error_reuses_the_exact_body_repair_context() {
+        use crate::execution_runtime::protocol_repair::{
+            prepare_refused_plan, prepare_refused_stream_plan,
+        };
+        use crate::execution_runtime::stream::commit_policy::{
+            StreamCommitGate, StreamCommitPolicy, StreamPrecommitObservation,
+        };
+
+        let mut gate = StreamCommitGate::new(StreamCommitPolicy::FirstSseSemanticEvent {
+            max_bytes: 65536,
+            max_wait: std::time::Duration::from_millis(750),
+        });
+        let fault = json!({"type":"error","error":{"type":"api_error","message":"Invalid reasoning_effort 'none'. Supported values: 'low', 'medium', 'high'."}});
+        let frame = format!("event: error\ndata: {fault}\n\n");
+        let StreamPrecommitObservation::UpstreamError {
+            status_code,
+            body_json,
+        } = gate.observe_provider_bytes(frame.as_bytes())
+        else {
+            panic!("held semantic error must not commit content");
+        };
+        // This is the real precommit classification from the Docker regression,
+        // not a synthetic 502 passed directly to the repair function.
+        assert_eq!(status_code, 500);
+        let plan: aether_contracts::ExecutionPlan = serde_json::from_value(json!({
+            "request_id":"semantic-effort-request", "candidate_id":"old", "provider_id":"provider",
+            "endpoint_id":"semantic-effort-endpoint", "key_id":"key", "method":"POST",
+            "url":"https://example.test/v1/responses", "headers":{},
+            "body":{"json_body":{"input":[],"reasoning":{"effort":"none"},"stream":true}},
+            "client_api_format":"openai:responses", "provider_api_format":"openai:responses"
+        }))
+        .unwrap();
+        let context = json!({"client_api_format":"openai:responses","provider_api_format":"openai:responses","reasoning_carry_scope":"7".repeat(64),"private_marker":"retained"});
+        let error = format!("{body_json}");
+        let prepared =
+            prepare_refused_stream_plan(&plan, Some(&context), status_code, Some(&error)).unwrap();
+        assert_eq!(
+            prepared.plan.body.json_body.as_ref().unwrap()["reasoning"]["effort"],
+            "low"
+        );
+        let repaired_context = prepared.report_context.as_ref().unwrap();
+        assert_eq!(
+            repaired_context["reasoning_carry_scope"],
+            context["reasoning_carry_scope"]
+        );
+        assert_eq!(repaired_context["private_marker"], "retained");
+        assert_eq!(
+            repaired_context["protocol_adaptation"]["repairs"][0]["status_code"],
+            500
+        );
+        assert_eq!(prepared.rule.budget_key(), "minimum_reasoning_effort");
+        assert!(prepare_refused_plan(&plan, Some(&context), status_code, Some(&error)).is_none());
+        for protected in [
+            json!({"routing_execution_policy":{"strict_format_conversion":true}}),
+            json!({"routing_provider_request_patch_summary":{"body_paths":["/reasoning/effort"]}}),
+        ] {
+            assert!(prepare_refused_stream_plan(
+                &plan,
+                Some(&protected),
+                status_code,
+                Some(&error)
+            )
+            .is_none());
+        }
+    }
 
     #[test]
     fn failure_capture_encoding_defensively_caps_an_oversized_slice() {

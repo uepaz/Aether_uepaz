@@ -19,7 +19,8 @@ pub(crate) use self::api::{
     gemini_generate_content_response_has_visible_output, CODEX_RESPONSES_LITE_HEADER,
 };
 pub(crate) use self::finalize::common::{
-    build_local_conversion_failure_outcome, LocalCoreSyncFinalizeOutcome,
+    build_local_conversion_failure_outcome, merge_response_adaptation_report,
+    LocalCoreSyncFinalizeOutcome,
 };
 pub(crate) use self::finalize::internal::{
     maybe_bridge_standard_sync_json_to_stream, maybe_build_stream_response_rewriter,

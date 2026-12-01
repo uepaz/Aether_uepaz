@@ -141,7 +141,8 @@ pub fn map_openai_reasoning_effort_to_gemini_budget(value: &str) -> Option<u64> 
 
 pub fn map_thinking_budget_to_openai_reasoning_effort(value: u64) -> &'static str {
     match value {
-        0..=1664 => "low",
+        0 => "none",
+        1..=1664 => "low",
         1665..=3072 => "medium",
         3073..=6144 => "high",
         _ => "xhigh",
