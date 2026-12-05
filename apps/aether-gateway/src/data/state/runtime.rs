@@ -2936,35 +2936,6 @@ impl GatewayDataState {
         }
     }
 
-    pub(crate) async fn list_provider_expenses(
-        &self,
-        query: &ProviderExpenseQuery,
-    ) -> Result<Option<ProviderExpensePage>, DataLayerError> {
-        match &self.billing_reader {
-            Some(repo) => repo.list_provider_expenses(query).await,
-            None => Ok(None),
-        }
-    }
-    pub(crate) async fn create_provider_expense(
-        &self,
-        input: &ProviderExpenseInput,
-    ) -> Result<AdminBillingMutationOutcome<ProviderExpenseRecord>, DataLayerError> {
-        match &self.billing_reader {
-            Some(repo) => repo.create_provider_expense(input).await,
-            None => Ok(AdminBillingMutationOutcome::Unavailable),
-        }
-    }
-    pub(crate) async fn void_provider_expense(
-        &self,
-        id: &str,
-        operator: Option<&str>,
-    ) -> Result<AdminBillingMutationOutcome<ProviderExpenseRecord>, DataLayerError> {
-        match &self.billing_reader {
-            Some(repo) => repo.void_provider_expense(id, operator).await,
-            None => Ok(AdminBillingMutationOutcome::Unavailable),
-        }
-    }
-
     pub(crate) async fn list_billing_plans(
         &self,
         include_disabled: bool,

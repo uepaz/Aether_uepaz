@@ -113,14 +113,14 @@ describe('main layout navigation builder', () => {
 
     const overviewItems = adminNavigation.find(group => group.title === 'tx:nav.group.overview')?.items ?? []
     expect(overviewItems.findIndex(item => item.name === '远程控制')).toBe(
-      overviewItems.findIndex(item => item.name === 'tx:nav.costAnalysis') + 1,
+      overviewItems.findIndex(item => item.name === 'tx:nav.userStats') + 1,
     )
   })
 
   it('keeps enabled overview destinations in product order', () => {
     const navigation = buildNavigation({ canAccessAdmin: true, modules: { health_monitor: healthMonitorModule() }, isModuleActive: name => name === 'health_monitor' })
     expect(navigation[0]?.items.map(item => item.href)).toEqual([
-      '/admin/dashboard', '/admin/operations', '/admin/user-stats', '/admin/cost-analysis', '/admin/health-monitor',
+      '/admin/dashboard', '/admin/user-stats', '/admin/health-monitor',
     ])
   })
 

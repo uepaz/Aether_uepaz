@@ -11,6 +11,6 @@ pub use dashboard::{
 pub use dashboard_summary::dashboard_summary_value;
 pub use query::{parse_overview_query, OverviewRequest, OVERVIEW_EXPORT_LIMIT};
 pub use response::{
-    amount, consumption_value, costs_value, envelope, metrics_value, page_value, performance_value,
-    user_finance_value, user_payments_value,
+    amount, consumption_value, envelope, metrics_value, page_value, user_finance_value,
+    user_payments_value,
 };

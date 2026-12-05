@@ -66,7 +66,6 @@ pub enum UsageAnalyticsView {
     Breakdown,
     Users,
     Consumption,
-    Performance,
     DashboardCharts,
 }
 

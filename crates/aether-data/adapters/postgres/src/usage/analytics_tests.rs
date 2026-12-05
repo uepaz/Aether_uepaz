@@ -254,27 +254,6 @@ async fn live_overview_dashboard_all_history_and_charts_share_canonical_metrics(
         assert_eq!(charts.model_rows.len(),2); assert_eq!(charts.provider_rows.len(),1);
         assert_eq!(charts.provider_rows[0].metrics.billable_amount.as_deref(),Some("0.70000000"));
         assert_eq!(charts.model_rows.iter().map(|row|row.metrics.request_count).sum::<u64>(),3);
-        // Performance model rows span the whole selected period, independently of
-        // page limits, and retain the same metrics with projection reads enabled.
-        let performance_query = UsageAnalyticsQuery {
-            view: UsageAnalyticsView::Performance,
-            offset: 1,
-            ..chart_query.clone()
-        };
-        let raw_performance = SqlxUsageReadRepository::new(pool.clone())
-            .with_overview_projection_reads(false)
-            .query_usage_analytics(&performance_query).await.unwrap();
-        assert!(repo.rebuild_overview_bucket("hour", day).await.unwrap());
-        let projected_performance = repo.query_usage_analytics(&performance_query).await.unwrap();
-        assert_eq!(projected_performance.model_rows, raw_performance.model_rows);
-        assert_eq!(projected_performance.model_rows.len(), 1);
-        let model = &projected_performance.model_rows[0];
-        assert_eq!(model.id.as_deref(), Some("current-model"));
-        assert_eq!(model.bucket_start, None);
-        assert_eq!(model.metrics.request_count, 3);
-        assert_eq!(model.metrics.successful_request_count, 2);
-        assert_eq!(model.metrics.in_flight_request_count, 1);
-        assert_eq!(model.metrics.billable_amount.as_deref(), Some("0.70000000"));
         sqlx::query("DELETE FROM usage WHERE request_id='old'").execute(&pool).await.unwrap();
         let deleted=repo.query_dashboard_analytics(&query).await.unwrap();
         assert_eq!(deleted.total.summary.request_count,3);
@@ -370,15 +349,6 @@ async fn live_overview_canonical_queries_and_dirty_rebuild() {
     let users = repo.query_usage_analytics(&query).await.unwrap();
     assert_eq!(users.users[0].user_id, zero_user);
     assert_eq!(users.users[0].metrics.request_count, 0);
-    query.view = UsageAnalyticsView::Performance;
-    query.granularity = UsageAnalyticsGranularity::Hour;
-    let performance = repo.query_usage_analytics(&query).await.unwrap();
-    assert_eq!(performance.rows.len(), 2);
-    assert_eq!(performance.rows[1].metrics.request_count, 0);
-    assert_eq!(performance.provider_rows.len(), 1);
-    assert_eq!(performance.provider_timeline_rows.len(), 1);
-    assert_eq!(performance.summary.first_byte_sample_count, 5);
-    assert_eq!(performance.summary.output_tps_sample_count, 5);
     let health = repo
         .summarize_health_observations(&HealthObservationQuery {
             from_unix_ms: query.from_unix_ms,

@@ -576,31 +576,6 @@ pub trait BillingReadRepository: Send + Sync {
         Ok(AdminBillingMutationOutcome::Unavailable)
     }
 
-    async fn list_provider_expenses(
-        &self,
-        query: &super::ProviderExpenseQuery,
-    ) -> Result<Option<super::ProviderExpensePage>, crate::DataLayerError> {
-        let _ = query;
-        Ok(None)
-    }
-    async fn create_provider_expense(
-        &self,
-        input: &super::ProviderExpenseInput,
-    ) -> Result<AdminBillingMutationOutcome<super::ProviderExpenseRecord>, crate::DataLayerError>
-    {
-        let _ = input;
-        Ok(AdminBillingMutationOutcome::Unavailable)
-    }
-    async fn void_provider_expense(
-        &self,
-        id: &str,
-        operator: Option<&str>,
-    ) -> Result<AdminBillingMutationOutcome<super::ProviderExpenseRecord>, crate::DataLayerError>
-    {
-        let _ = (id, operator);
-        Ok(AdminBillingMutationOutcome::Unavailable)
-    }
-
     async fn list_billing_plans(
         &self,
         include_disabled: bool,

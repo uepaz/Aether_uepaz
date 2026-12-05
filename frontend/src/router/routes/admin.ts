@@ -13,11 +13,6 @@ export const adminRoutes: RouteRecordRaw[] = [
         component: view(() => import('@/views/admin/AdminDashboard.vue'))
       },
       {
-        path: 'operations',
-        name: 'AdminOperationsDashboard',
-        component: view(() => import('@/views/admin/AdminOperationsDashboard.vue'))
-      },
-      {
         path: 'users',
         name: 'Users',
         component: view(() => import('@/views/admin/Users.vue'))
@@ -112,19 +107,9 @@ export const adminRoutes: RouteRecordRaw[] = [
         component: view(() => import('@/views/admin/UserStats.vue'))
       },
       {
-        path: 'cost-analysis',
-        name: 'CostAnalysis',
-        component: view(() => import('@/views/admin/CostAnalysis.vue'))
-      },
-      {
         path: 'user-stats/:userId',
         name: 'UserAnalysisDetail',
         component: view(() => import('@/views/admin/UserAnalysisDetail.vue'))
-      },
-      {
-        path: 'performance-analysis',
-        name: 'PerformanceAnalysis',
-        redirect: to => ({ path: '/admin/operations', query: { ...to.query, view: undefined } })
       },
       {
         path: 'system',

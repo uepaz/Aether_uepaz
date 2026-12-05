@@ -372,7 +372,6 @@ impl SqlxUsageReadRepository {
             };
             match query.view {
                 UsageAnalyticsView::Timeseries
-                | UsageAnalyticsView::Performance
                 | UsageAnalyticsView::Breakdown => {
                     let timeseries = query.view != UsageAnalyticsView::Breakdown;
                     // 提供商分组的行需要额外带出名称快照，并在最外层关联提供商目录解析展示名。
@@ -536,64 +535,9 @@ impl SqlxUsageReadRepository {
                 UsageAnalyticsView::Summary | UsageAnalyticsView::DashboardCharts => unreachable!(),
             }
         }
-        if matches!(
-            query.view,
-            UsageAnalyticsView::Timeseries | UsageAnalyticsView::Performance
-        ) {
+        if query.view == UsageAnalyticsView::Timeseries {
             fill_usage_analytics_timeseries(query, &mut result.rows);
             result.total = result.rows.len() as u64;
-        }
-        if query.view == UsageAnalyticsView::Performance {
-            let mut providers = QueryBuilder::<Postgres>::new("SELECT COALESCE(jsonb_agg(jsonb_build_object('id',provider_id,'label',provider_label,'bucket_start',NULL,'metrics',to_jsonb(m)-'provider_id'-'provider_label')), '[]'::jsonb) AS items FROM (SELECT provider_id, max(provider_name) AS provider_label, ");
-            providers.push(&metrics_sql);
-            push_analytics_filter(&mut providers, query);
-            providers.push(" GROUP BY provider_id ORDER BY count(*) DESC,provider_id");
-            providers.push(") m");
-            let row = providers
-                .build()
-                .fetch_one(&mut *tx)
-                .await
-                .map_postgres_err()?;
-            result.provider_rows = decode(row.try_get("items").map_postgres_err()?)?;
-        }
-        if query.view == UsageAnalyticsView::Performance {
-            // Aggregate requested models across providers in the same read snapshot.
-            // Like provider rows, retain raw samples for exact percentiles even when
-            // the summary combines verified hourly projections and raw gaps.
-            let mut models = QueryBuilder::<Postgres>::new("SELECT COALESCE(jsonb_agg(jsonb_build_object('id',model,'label',model,'bucket_start',NULL,'metrics',to_jsonb(m)-'model')), '[]'::jsonb) AS items FROM (SELECT model, ");
-            models.push(&metrics_sql);
-            push_analytics_filter(&mut models, query);
-            models.push(" GROUP BY model ORDER BY count(*) DESC,model NULLS LAST) m");
-            let row = models
-                .build()
-                .fetch_one(&mut *tx)
-                .await
-                .map_postgres_err()?;
-            result.model_rows = decode(row.try_get("items").map_postgres_err()?)?;
-
-            let mut timeline = QueryBuilder::<Postgres>::new("WITH filtered AS (SELECT *");
-            push_analytics_filter(&mut timeline, query);
-            timeline.push("), dated AS (SELECT *, date_trunc(")
-                .push_bind(if query.granularity == UsageAnalyticsGranularity::Hour { "hour" } else { "day" })
-                .push(", created_at AT TIME ZONE ").push_bind(if query.granularity == UsageAnalyticsGranularity::Hour { "UTC".into() } else { query.timezone.clone() })
-                .push(") AT TIME ZONE ").push_bind(if query.granularity == UsageAnalyticsGranularity::Hour { "UTC".into() } else { query.timezone.clone() })
-                .push(" AS bucket FROM filtered) SELECT COALESCE(jsonb_agg(jsonb_build_object('id',provider_id,'label',provider_label,'bucket_start',to_char(bucket AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),'metrics',to_jsonb(m)-'provider_id'-'provider_label'-'bucket')),'[]'::jsonb) AS items FROM (SELECT provider_id,max(provider_name) AS provider_label,bucket,")
-                .push(&metrics_sql).push(" FROM dated GROUP BY provider_id,bucket ORDER BY bucket,provider_id) m");
-            let row = timeline
-                .build()
-                .fetch_one(&mut *tx)
-                .await
-                .map_postgres_err()?;
-            result.provider_timeline_rows = decode(row.try_get("items").map_postgres_err()?)?;
-            let mut errors = QueryBuilder::<Postgres>::new("SELECT COALESCE(jsonb_agg(to_jsonb(m)), '[]'::jsonb) AS items FROM (SELECT COALESCE(failure_reason,error_category,'unknown') AS reason,count(*)::bigint AS count");
-            push_analytics_filter(&mut errors, query);
-            errors.push(" AND status='failed' GROUP BY COALESCE(failure_reason,error_category,'unknown') ORDER BY count(*) DESC) m");
-            let row = errors
-                .build()
-                .fetch_one(&mut *tx)
-                .await
-                .map_postgres_err()?;
-            result.errors = decode(row.try_get("items").map_postgres_err()?)?;
         }
         tx.commit().await.map_postgres_err()?;
         Ok(result)

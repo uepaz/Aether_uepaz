@@ -1,15 +1,13 @@
 mod dashboard;
 mod dashboard_summary;
-mod live;
 
 use crate::handlers::admin::request::{AdminAppState, AdminRequestContext};
 use crate::GatewayError;
 use aether_admin::observability::analytics::{
-    costs_value, dashboard_charts_value, envelope, export_csv, metrics_value, page_value,
-    parse_dashboard_charts_query, parse_overview_query, performance_value, user_finance_value,
-    user_payments_value,
+    dashboard_charts_value, envelope, export_csv, metrics_value, page_value,
+    parse_dashboard_charts_query, parse_overview_query, user_finance_value, user_payments_value,
 };
-use aether_data_contracts::repository::usage::{UsageAnalyticsGranularity, UsageAnalyticsView};
+use aether_data_contracts::repository::usage::UsageAnalyticsView;
 use axum::{
     body::Body,
     http::{self, StatusCode},
@@ -35,14 +33,10 @@ pub(crate) async fn maybe_build_overview_response(
     if kind == "dashboard" {
         return dashboard::response(state, context).await.map(Some);
     }
-    if matches!(kind, "operations_live" | "operations_resources") {
-        return live::response(state, context).await.map(Some);
-    }
     let view = match kind {
         "dashboard_charts" => UsageAnalyticsView::DashboardCharts,
         "summary" => UsageAnalyticsView::Summary,
-        "timeseries" | "costs" => UsageAnalyticsView::Timeseries,
-        "operations_performance" => UsageAnalyticsView::Performance,
+        "timeseries" => UsageAnalyticsView::Timeseries,
         "users" | "user_detail" => UsageAnalyticsView::Users,
         "breakdown" => UsageAnalyticsView::Breakdown,
         "consumption" => UsageAnalyticsView::Consumption,
@@ -101,15 +95,9 @@ pub(crate) async fn maybe_build_overview_response(
         request.query.limit = 1;
         request.query.offset = 0;
     }
-    if matches!(
-        view,
-        UsageAnalyticsView::Timeseries | UsageAnalyticsView::Performance
-    ) {
+    if view == UsageAnalyticsView::Timeseries {
         request.query.limit = 10_000;
         request.query.offset = 0;
-    }
-    if kind == "costs" {
-        request.query.granularity = UsageAnalyticsGranularity::Day;
     }
     if !state.as_ref().has_usage_data_reader() {
         return Ok(Some(error(
@@ -162,13 +150,11 @@ pub(crate) async fn maybe_build_overview_response(
                 "payments": user_payments_value(snapshot.user_payments.as_ref()),
             })
         }
-        "costs" => costs_value(&request, &snapshot),
         "timeseries" => {
             let mut page = page_value(&request, &snapshot);
             page["granularity"] = json!(request.query.granularity);
             page
         }
-        "operations_performance" => performance_value(&request, &snapshot),
         _ => page_value(&request, &snapshot),
     };
     let mut response = Json(envelope(&request, &snapshot, data)).into_response();

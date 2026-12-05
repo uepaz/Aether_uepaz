@@ -37,7 +37,6 @@ mod overview_dirty_events;
 mod overview_fact_metadata;
 mod overview_migration_safety;
 mod policy_nulls;
-mod provider_expenses;
 mod scoped_provider_creation;
 mod user_preferences;
 

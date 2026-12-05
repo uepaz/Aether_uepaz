@@ -3,60 +3,6 @@ use super::*;
 const RANGE: &str = "from=2026-09-01T23:45:00Z&to=2026-09-02T00:15:00Z&timezone=Asia%2FShanghai";
 
 #[tokio::test]
-async fn overview_live_rates_use_only_the_last_sixty_seconds() {
-    let now = chrono::Utc::now().timestamp();
-    let recent = sample_usage_row(
-        "live-recent",
-        "live-recent-request",
-        None,
-        None,
-        None,
-        "Provider",
-        "model-1",
-        100,
-        20,
-        1.0,
-        0.8,
-        now - 10,
-    );
-    let historical = sample_usage_row(
-        "live-earlier",
-        "live-earlier-request",
-        None,
-        None,
-        None,
-        "Provider",
-        "model-1",
-        1000,
-        200,
-        10.0,
-        8.0,
-        now - 120,
-    );
-    let repository = Arc::new(InMemoryUsageReadRepository::seed([recent, historical]));
-    let gateway = build_router_with_state(
-        AppState::new()
-            .unwrap()
-            .with_data_state_for_tests(GatewayDataState::with_usage_reader_for_tests(repository)),
-    );
-    let (url, handle) = start_server(gateway).await;
-    let response = admin_request(
-        reqwest::Client::new().get(format!("{url}/api/admin/overview/operations/live")),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let value: serde_json::Value = response.json().await.unwrap();
-    let activity = &value["data"]["recent_activity"]["data"];
-    assert_eq!(activity["window_seconds"], 60);
-    assert_eq!(activity["requests_per_minute"], 1);
-    assert_eq!(activity["tokens_per_minute"], 120);
-    assert_eq!(activity["requests_per_second"], 1.0 / 60.0);
-    handle.abort();
-}
-
-#[tokio::test]
 async fn overview_dashboard_summary_reads_only_the_new_collection_and_all_current_users() {
     let now = chrono::Utc::now();
     let since = now - chrono::Duration::minutes(1);

@@ -1,6 +1,4 @@
 import apiClient from './client'
-import type { GatewayMetricsSummary, AdminMonitoringResilienceStatus } from './monitoring'
-import type { ProviderPerformanceResponse } from './admin'
 
 export interface OverviewRange {
   from: string
@@ -222,53 +220,6 @@ export interface OverviewConsumption {
   wallet_consumed_amount: OverviewAmount
   wallet_debit_amount: OverviewAmount
 }
-export interface OverviewCosts {
-  summary: OverviewMetrics
-  timeseries?: OverviewSeriesPoint[]
-  supplier_estimated_cost: OverviewAmount
-  supplier_verified_cost: OverviewAmount
-  cache: { read_tokens: number | null; creation_tokens: number | null; read_cost: OverviewAmount; creation_cost: OverviewAmount; estimated_full_cost: OverviewAmount; estimated_savings: OverviewAmount; pricing_available_count?: number; request_count?: number }
-  forecast: { amount: OverviewAmount; method: string; status: string; sample_days: number; period_end: string | null }
-}
-export interface OverviewExecutionActivity {
-  observed_at: string
-  observed_from: string
-  window_seconds: number
-  observed_window_seconds: number
-  scope: { kind: 'node' }
-  coverage: 'complete' | 'partial'
-  providers: { provider_id: string; provider: string | null; requests_per_minute: number; current_concurrency: number }[]
-  models: { model: string | null; requests_per_minute: number; current_concurrency: number }[]
-}
-export interface OverviewLive {
-  observed_at: string | null
-  window_seconds: number | null
-  node_id: string | null
-  scope: { kind: string; node_ids?: string[] }
-  metrics?: GatewayMetricsSummary | null
-  metrics_text?: string | null
-  resilience: AdminMonitoringResilienceStatus | null
-  unavailable_sections: string[]
-  recent_activity?: OverviewResponse<OverviewMetrics>
-  execution_activity?: OverviewExecutionActivity | null
-}
-export interface OverviewModelPerformance {
-  model: string | null
-  request_count: number
-  success_count: number
-  error_count: number
-  success_rate: number | null
-  avg_first_byte_time_ms: number | null
-  avg_output_tps: number | null
-  avg_response_time_ms: number | null
-}
-export interface OverviewPerformance {
-  summary: OverviewMetrics
-  timeseries: OverviewSeriesPoint[]
-  providers: ProviderPerformanceResponse | null
-  models?: OverviewModelPerformance[]
-  errors: { reason: string; count: number }[]
-}
 
 async function get<T>(path: string, params?: OverviewQuery, signal?: AbortSignal): Promise<OverviewResponse<T>> {
   return (await apiClient.get<OverviewResponse<T>>(`/api/admin/overview/${path}`, { params, signal })).data
@@ -294,10 +245,6 @@ export const overviewApi = {
   users: (query: OverviewQuery, signal?: AbortSignal) => get<OverviewUsers>('users', query, signal),
   user: (id: string, query: OverviewQuery, signal?: AbortSignal) => get<OverviewEmployeeDetail>(`users/${encodeURIComponent(id)}`, query, signal),
   consumption: (query: OverviewQuery, signal?: AbortSignal) => get<OverviewPage<OverviewConsumption>>('consumption', query, signal),
-  costs: (query: OverviewQuery, signal?: AbortSignal) => get<OverviewCosts>('costs', query, signal),
-  performance: (query: OverviewQuery, signal?: AbortSignal) => get<OverviewPerformance>('operations/performance', query, signal),
-  live: (signal?: AbortSignal) => get<OverviewLive>('operations/live', undefined, signal),
-  resources: (signal?: AbortSignal) => get<OverviewLive>('operations/resources', undefined, signal),
   async exportCsv(path: 'users' | 'consumption' | 'breakdown', query: OverviewQuery, signal?: AbortSignal): Promise<Blob> {
     const { limit: _limit, offset: _offset, ...filters } = query
     return (await apiClient.get<Blob>(`/api/admin/overview/${path}`, {

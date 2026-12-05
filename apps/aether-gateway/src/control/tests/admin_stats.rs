@@ -15,10 +15,6 @@ fn overview_routes_require_the_admin_stats_principal_and_get_method() {
         ("users", "users"),
         ("users/employee-1", "user_detail"),
         ("consumption", "consumption"),
-        ("costs", "costs"),
-        ("operations/live", "operations_live"),
-        ("operations/performance", "operations_performance"),
-        ("operations/resources", "operations_resources"),
     ] {
         for trailing in ["", "/"] {
             let uri: Uri = format!("/api/admin/overview/{suffix}{trailing}")

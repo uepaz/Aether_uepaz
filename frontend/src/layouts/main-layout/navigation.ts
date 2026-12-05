@@ -118,9 +118,7 @@ export function buildNavigation(options: {
       title: t('nav.group.overview'),
       items: [
         { name: t('nav.dashboard'), href: '/admin/dashboard', icon: Home },
-        { name: t('nav.operations'), href: '/admin/operations', icon: Activity },
         { name: t('nav.userStats'), href: '/admin/user-stats', icon: Users },
-        { name: t('nav.costAnalysis'), href: '/admin/cost-analysis', icon: Gauge },
         ...(isModuleActive('health_monitor') && modules.health_monitor?.visibility?.admin_enabled !== false
           ? [{ name: t('nav.healthMonitor'), href: '/admin/health-monitor', icon: Activity }] : []),
         ...activeModuleItems(modules, 'overview'),

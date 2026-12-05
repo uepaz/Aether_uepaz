@@ -5,7 +5,7 @@ use aether_data_contracts::repository::candidates::{
 use aether_data_contracts::repository::usage::*;
 use aether_data_contracts::repository::users::StoredUserSummary;
 use aether_data_contracts::DataLayerError;
-use chrono::{DateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn metadata<'a>(row: &'a StoredRequestUsageAudit, group: &str, field: &str) -> Option<&'a str> {
@@ -652,7 +652,6 @@ impl InMemoryUsageReadRepository {
                     .collect();
             }
             UsageAnalyticsView::Timeseries
-            | UsageAnalyticsView::Performance
             | UsageAnalyticsView::DashboardCharts
             | UsageAnalyticsView::Breakdown => {
                 let mut groups = BTreeMap::<Option<String>, Vec<&StoredRequestUsageAudit>>::new();
@@ -765,9 +764,7 @@ impl InMemoryUsageReadRepository {
         }
         if matches!(
             query.view,
-            UsageAnalyticsView::Timeseries
-                | UsageAnalyticsView::Performance
-                | UsageAnalyticsView::DashboardCharts
+            UsageAnalyticsView::Timeseries | UsageAnalyticsView::DashboardCharts
         ) {
             fill_usage_analytics_timeseries(query, &mut result.rows);
             result.total = result.rows.len() as u64;
@@ -826,91 +823,6 @@ impl InMemoryUsageReadRepository {
                 .map(|((bucket, model), rows)| UsageAnalyticsRow {
                     id: Some(model.clone()),
                     label: Some(model),
-                    bucket_start: Some(bucket),
-                    metrics: metrics(&rows, query.slow_threshold_ms.unwrap_or(5000)),
-                })
-                .collect();
-        }
-        if query.view == UsageAnalyticsView::Performance {
-            let mut providers = BTreeMap::<Option<String>, Vec<&StoredRequestUsageAudit>>::new();
-            let mut models = BTreeMap::<String, Vec<&StoredRequestUsageAudit>>::new();
-            let mut timeline =
-                BTreeMap::<(String, Option<String>), Vec<&StoredRequestUsageAudit>>::new();
-            let mut errors = BTreeMap::<String, u64>::new();
-            for row in filtered {
-                models.entry(row.model.clone()).or_default().push(row);
-                let date = DateTime::<Utc>::from_timestamp_millis(usage_started_ms(row) as i64)
-                    .unwrap_or_default();
-                let bucket = if query.granularity == UsageAnalyticsGranularity::Hour {
-                    date.with_minute(0)
-                        .and_then(|value| value.with_second(0))
-                        .and_then(|value| value.with_nanosecond(0))
-                        .unwrap_or(date)
-                } else {
-                    tz.from_local_datetime(
-                        &date
-                            .with_timezone(&tz)
-                            .date_naive()
-                            .and_hms_opt(0, 0, 0)
-                            .unwrap(),
-                    )
-                    .earliest()
-                    .map(|date| date.with_timezone(&Utc))
-                    .unwrap_or(date)
-                };
-                timeline
-                    .entry((bucket.to_rfc3339(), row.provider_id.clone()))
-                    .or_default()
-                    .push(row);
-                providers
-                    .entry(row.provider_id.clone())
-                    .or_default()
-                    .push(row);
-                if row.status == "failed" {
-                    *errors
-                        .entry(
-                            metadata(row, "analytics_failure", "reason")
-                                .or(row.error_category.as_deref())
-                                .unwrap_or("unknown")
-                                .into(),
-                        )
-                        .or_default() += 1;
-                }
-            }
-            result.provider_rows = providers
-                .into_iter()
-                .map(|(id, rows)| UsageAnalyticsRow {
-                    label: rows.first().map(|row| row.provider_name.clone()),
-                    id,
-                    bucket_start: None,
-                    metrics: metrics(&rows, query.slow_threshold_ms.unwrap_or(5000)),
-                })
-                .collect();
-            result.model_rows = models
-                .into_iter()
-                .map(|(model, rows)| UsageAnalyticsRow {
-                    label: Some(model.clone()),
-                    id: Some(model),
-                    bucket_start: None,
-                    metrics: metrics(&rows, query.slow_threshold_ms.unwrap_or(5000)),
-                })
-                .collect();
-            result.model_rows.sort_by(|left, right| {
-                right
-                    .metrics
-                    .request_count
-                    .cmp(&left.metrics.request_count)
-                    .then(left.id.cmp(&right.id))
-            });
-            result.errors = errors
-                .into_iter()
-                .map(|(reason, count)| UsageAnalyticsErrorCount { reason, count })
-                .collect();
-            result.provider_timeline_rows = timeline
-                .into_iter()
-                .map(|((bucket, id), rows)| UsageAnalyticsRow {
-                    label: rows.first().map(|row| row.provider_name.clone()),
-                    id,
                     bucket_start: Some(bucket),
                     metrics: metrics(&rows, query.slow_threshold_ms.unwrap_or(5000)),
                 })

@@ -751,10 +751,6 @@ fn classify_overview_route(method: &http::Method, path: &str) -> Option<&'static
         "breakdown" => Some("breakdown"),
         "users" => Some("users"),
         "consumption" => Some("consumption"),
-        "costs" => Some("costs"),
-        "operations/live" => Some("operations_live"),
-        "operations/performance" => Some("operations_performance"),
-        "operations/resources" => Some("operations_resources"),
         detail
             if detail
                 .strip_prefix("users/")
