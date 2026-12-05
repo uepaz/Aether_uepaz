@@ -7266,25 +7266,6 @@ FOR UPDATE
                         ));
                     }
 
-                    let redeemed_count_row = sqlx::query(
-                        r#"
-SELECT COUNT(*) AS total
-FROM redeem_codes
-WHERE batch_id = $1
-  AND status = 'redeemed'
-                        "#,
-                    )
-                    .bind(&input.batch_id)
-                    .fetch_one(&mut **tx)
-                    .await
-                    .map_postgres_err()?;
-                    let redeemed_count = read_count(redeemed_count_row)?;
-                    if redeemed_count > 0 {
-                        return Ok(WalletMutationOutcome::Invalid(
-                            "redeemed batch cannot be deleted".to_string(),
-                        ));
-                    }
-
                     let row = sqlx::query(
                         r#"
 SELECT

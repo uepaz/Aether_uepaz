@@ -2628,14 +2628,6 @@ impl WalletWriteRepository for InMemoryWalletRepository {
         }
 
         let codes = self.redeem_codes_by_id.read().expect("wallet repo lock");
-        if codes
-            .values()
-            .any(|code| code.batch_id == input.batch_id && code.status == "redeemed")
-        {
-            return Ok(WalletMutationOutcome::Invalid(
-                "redeemed batch cannot be deleted".to_string(),
-            ));
-        }
         let code_ids = codes
             .values()
             .filter(|code| code.batch_id == input.batch_id)

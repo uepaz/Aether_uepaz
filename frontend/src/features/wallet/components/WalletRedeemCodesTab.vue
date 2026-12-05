@@ -167,7 +167,6 @@
                         v-if="batch.status === 'disabled'"
                         size="sm"
                         variant="destructive"
-                        :disabled="batch.redeemed_count > 0"
                         @click="deleteRedeemBatch(batch)"
                       >
                         {{ t('ui.deleteBatch') }}
@@ -602,10 +601,6 @@ async function disableRedeemBatch(batchId: string) {
 }
 
 async function deleteRedeemBatch(batch: RedeemCodeBatch) {
-  if (batch.redeemed_count > 0) {
-    showError('已有兑换记录的批次不能删除')
-    return
-  }
   if (!(await confirmDanger(t('ui.deleteBatchValueThisCannotBeUndone', { name: batch.name }), t('ui.deleteBatch')))) {
     return
   }
