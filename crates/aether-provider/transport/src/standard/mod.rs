@@ -315,6 +315,23 @@ pub fn apply_standard_provider_request_body_rules_with_request_headers(
     Some(provider_request_body)
 }
 
+pub fn apply_standard_provider_request_body_rules_with_request_headers_and_track_key(
+    mut provider_request_body: Value,
+    body_rules: Option<&Value>,
+    original_request_body: &Value,
+    request_headers: &http::HeaderMap,
+    tracked_key: &str,
+) -> Option<(Value, bool)> {
+    let handled = crate::rules::apply_local_body_rules_with_request_headers_and_track_key(
+        &mut provider_request_body,
+        body_rules,
+        Some(original_request_body),
+        Some(request_headers),
+        tracked_key,
+    )?;
+    Some((provider_request_body, handled))
+}
+
 pub fn build_standard_provider_request_headers(
     input: StandardProviderRequestHeadersInput<'_>,
 ) -> Option<StandardProviderRequestHeaders> {

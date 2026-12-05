@@ -69,6 +69,7 @@ pub(crate) use aether_provider_transport::{
     apply_local_header_rules_with_request_headers, apply_provider_outbound_request_policies,
     apply_standard_provider_request_body_rules,
     apply_standard_provider_request_body_rules_with_request_headers,
+    apply_standard_provider_request_body_rules_with_request_headers_and_track_key,
     apply_transport_request_body_semantics, body_rules_are_locally_supported,
     body_rules_handle_path, body_rules_have_enabled_rules,
     build_cross_format_openai_chat_upstream_url, build_cross_format_openai_responses_upstream_url,

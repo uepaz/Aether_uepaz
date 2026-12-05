@@ -26,9 +26,11 @@ use crate::ai_serving::planner::redaction::{
 };
 use crate::ai_serving::planner::standard::{
     apply_codex_openai_responses_special_body_edits, apply_codex_openai_special_headers,
-    apply_deepseek_tool_call_thinking_compat, build_cross_format_openai_chat_request_body,
+    apply_deepseek_tool_call_thinking_compat,
+    build_cross_format_openai_chat_request_body_with_cache_rule_tracking,
     build_cross_format_openai_chat_upstream_url, build_local_openai_chat_request_body,
     build_local_openai_chat_upstream_url, codex_model_capabilities_for_transport,
+    maybe_add_claude_chat_cache_breakpoints,
     openai_provider_request_contract_failure_extra_data, openai_responses_reasoning_replay_policy,
     request_body_build_failure_extra_data, request_conversion_failure_extra_data,
 };
@@ -110,10 +112,19 @@ fn finalize_openai_chat_provider_request_body(
     original_body: &Value,
     transport: &GatewayProviderTransportSnapshot,
     mapped_model: &str,
+    body_rules_handled_cache_control: bool,
 ) -> Option<Value> {
     if let Some(mapping) = custom_directive_mapping {
         crate::ai_serving::apply_model_directive_mapping_patch(provider_request_body, mapping);
     }
+
+    maybe_add_claude_chat_cache_breakpoints(
+        provider_request_body,
+        original_body,
+        transport.provider.provider_type.as_str(),
+        provider_api_format,
+        body_rules_handled_cache_control,
+    );
 
     // Mapping and endpoint body rules can both write `stream`. The resolved transport
     // policy is authoritative and therefore runs after every body mutation.
@@ -322,6 +333,7 @@ pub(crate) async fn resolve_local_openai_chat_candidate_payload_parts(
             body_json,
             transport,
             &prepared_candidate.mapped_model,
+            false,
         ) {
             mark_skipped_local_openai_chat_candidate_with_extra_data(
                 state,
@@ -531,6 +543,7 @@ pub(crate) async fn resolve_local_openai_chat_candidate_payload_parts(
             body_json,
             transport,
             &prepared_candidate.mapped_model,
+            false,
         ) {
             mark_skipped_local_openai_chat_candidate_with_extra_data(
                 state,
@@ -793,23 +806,25 @@ pub(crate) async fn resolve_local_openai_chat_candidate_payload_parts(
         }
     };
 
-    let Some(mut provider_request_body) = build_cross_format_openai_chat_request_body(
-        body_json,
-        &prepared_candidate.mapped_model,
-        transport.provider.provider_type.as_str(),
-        provider_api_format.as_str(),
-        upstream_is_stream,
-        force_body_stream_field,
-        if is_kiro_claude_cli {
-            None
-        } else {
-            transport.endpoint.body_rules.as_ref()
-        },
-        Some(input.auth_context.api_key_id.as_str()),
-        effective_headers,
-        false,
-        input.strict_format_conversion(),
-    ) else {
+    let Some((mut provider_request_body, body_rules_handled_cache_control)) =
+        build_cross_format_openai_chat_request_body_with_cache_rule_tracking(
+            body_json,
+            &prepared_candidate.mapped_model,
+            transport.provider.provider_type.as_str(),
+            provider_api_format.as_str(),
+            upstream_is_stream,
+            force_body_stream_field,
+            if is_kiro_claude_cli {
+                None
+            } else {
+                transport.endpoint.body_rules.as_ref()
+            },
+            Some(input.auth_context.api_key_id.as_str()),
+            effective_headers,
+            false,
+            input.strict_format_conversion(),
+        )
+    else {
         mark_skipped_local_openai_chat_candidate_with_extra_data(
             state,
             input,
@@ -840,6 +855,7 @@ pub(crate) async fn resolve_local_openai_chat_candidate_payload_parts(
         body_json,
         transport,
         &prepared_candidate.mapped_model,
+        body_rules_handled_cache_control,
     ) {
         mark_skipped_local_openai_chat_candidate_with_extra_data(
             state,
@@ -2426,7 +2442,8 @@ mod tests {
             "input": reasoning_items
         });
         let transport = sample_custom_deepseek_responses_transport();
-        let mut provider_body = build_cross_format_openai_chat_request_body(
+        let mut provider_body =
+            crate::ai_serving::planner::standard::build_cross_format_openai_chat_request_body(
             &original_body,
             "deepseek-v4-flash",
             "custom",
@@ -2450,6 +2467,7 @@ mod tests {
             &original_body,
             &transport,
             "deepseek-v4-flash",
+            false,
         )
         .is_none());
         let input = provider_body["input"].as_array().expect("provider input");

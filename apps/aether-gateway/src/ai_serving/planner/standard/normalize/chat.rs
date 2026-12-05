@@ -1,7 +1,8 @@
 use serde_json::{json, Value};
 
 use crate::ai_serving::transport::{
-    apply_standard_provider_request_body_rules_with_request_headers, body_rules_handle_path,
+    apply_standard_provider_request_body_rules_with_request_headers,
+    apply_standard_provider_request_body_rules_with_request_headers_and_track_key,
 };
 use crate::ai_serving::{
     apply_codex_openai_responses_chat_body_edits,
@@ -61,7 +62,7 @@ pub(crate) fn build_local_openai_chat_upstream_url(
     crate::ai_serving::transport::build_local_openai_chat_upstream_url(transport, parts.uri.query())
 }
 
-pub(crate) fn build_cross_format_openai_chat_request_body(
+pub(crate) fn build_cross_format_openai_chat_request_body_with_cache_rule_tracking(
     body_json: &Value,
     mapped_model: &str,
     provider_type: &str,
@@ -73,7 +74,7 @@ pub(crate) fn build_cross_format_openai_chat_request_body(
     request_headers: &http::HeaderMap,
     enable_model_directives: bool,
     strict_format_conversion: bool,
-) -> Option<Value> {
+) -> Option<(Value, bool)> {
     let provider_request_body = surface_build_cross_format_openai_chat_request_body(
         body_json,
         mapped_model,
@@ -84,21 +85,14 @@ pub(crate) fn build_cross_format_openai_chat_request_body(
         user_api_key_id,
         strict_format_conversion,
     )?;
-    let mut provider_request_body =
-        apply_standard_provider_request_body_rules_with_request_headers(
+    let (mut provider_request_body, body_rules_handled_cache_control) =
+        apply_standard_provider_request_body_rules_with_request_headers_and_track_key(
             provider_request_body,
             body_rules,
             body_json,
             request_headers,
+            "cache_control",
         )?;
-    if provider_type.trim().eq_ignore_ascii_case("custom")
-        && normalize_api_format_alias(provider_api_format) == "claude:messages"
-        && body_json.get("messages").is_some_and(Value::is_array)
-        && !is_claude_messages_shaped_body_on_openai_chat_endpoint(body_json)
-        && !body_rules_handle_path(body_rules, "cache_control")
-    {
-        add_claude_chat_cache_breakpoints(&mut provider_request_body);
-    }
     apply_codex_openai_responses_chat_body_edits(
         &mut provider_request_body,
         provider_type,
@@ -122,29 +116,95 @@ pub(crate) fn build_cross_format_openai_chat_request_body(
         body_json,
         &provider_request_body,
     )?;
+    Some((provider_request_body, body_rules_handled_cache_control))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cross_format_openai_chat_request_body(
+    body_json: &Value,
+    mapped_model: &str,
+    provider_type: &str,
+    provider_api_format: &str,
+    upstream_is_stream: bool,
+    force_body_stream_field: bool,
+    body_rules: Option<&Value>,
+    user_api_key_id: Option<&str>,
+    request_headers: &http::HeaderMap,
+    enable_model_directives: bool,
+    strict_format_conversion: bool,
+) -> Option<Value> {
+    let (mut provider_request_body, body_rules_handled_cache_control) =
+        build_cross_format_openai_chat_request_body_with_cache_rule_tracking(
+            body_json,
+            mapped_model,
+            provider_type,
+            provider_api_format,
+            upstream_is_stream,
+            force_body_stream_field,
+            body_rules,
+            user_api_key_id,
+            request_headers,
+            enable_model_directives,
+            strict_format_conversion,
+        )?;
+    maybe_add_claude_chat_cache_breakpoints(
+        &mut provider_request_body,
+        body_json,
+        provider_type,
+        provider_api_format,
+        body_rules_handled_cache_control,
+    );
     Some(provider_request_body)
+}
+
+pub(crate) fn maybe_add_claude_chat_cache_breakpoints(
+    provider_request_body: &mut Value,
+    original_body: &Value,
+    provider_type: &str,
+    provider_api_format: &str,
+    body_rules_handled_cache_control: bool,
+) {
+    if !body_rules_handled_cache_control
+        && provider_type.trim().eq_ignore_ascii_case("custom")
+        && normalize_api_format_alias(provider_api_format) == "claude:messages"
+        && original_body.get("messages").is_some_and(Value::is_array)
+        && !is_claude_messages_shaped_body_on_openai_chat_endpoint(original_body)
+    {
+        add_claude_chat_cache_breakpoints(provider_request_body);
+    }
+}
+
+const MAX_CLAUDE_CACHE_BREAKPOINTS: usize = 4;
+
+fn count_claude_cache_breakpoints(body: &serde_json::Map<String, Value>) -> usize {
+    let mut count = usize::from(body.contains_key("cache_control"));
+    for key in ["system", "tools"] {
+        if let Some(items) = body.get(key).and_then(Value::as_array) {
+            count += items
+                .iter()
+                .filter(|block| block.get("cache_control").is_some())
+                .count();
+        }
+    }
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+                count += blocks
+                    .iter()
+                    .filter(|block| block.get("cache_control").is_some())
+                    .count();
+            }
+        }
+    }
+    count
 }
 
 fn add_claude_chat_cache_breakpoints(body: &mut Value) {
     let Some(body) = body.as_object_mut() else {
         return;
     };
-    let has_mark = |block: &Value| block.get("cache_control").is_some();
-    if body.contains_key("cache_control")
-        || ["system", "tools"]
-            .into_iter()
-            .filter_map(|key| body.get(key).and_then(Value::as_array))
-            .flatten()
-            .any(has_mark)
-        || body
-            .get("messages")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|message| message.get("content").and_then(Value::as_array))
-            .flatten()
-            .any(has_mark)
-    {
+    let existing = count_claude_cache_breakpoints(body);
+    if existing > 0 || existing >= MAX_CLAUDE_CACHE_BREAKPOINTS {
         return;
     }
 
@@ -325,6 +385,83 @@ mod tests {
         assert!(blocks[1..]
             .iter()
             .all(|block| block.get("cache_control").is_none()));
+    }
+
+    #[test]
+    fn chat_to_claude_respects_nested_drop_unmatched_condition_and_four_mapping_breakpoints() {
+        let chat = json!({
+            "model": "chat-alias",
+            "messages": [
+                {"role": "system", "content": "Be concise"},
+                {"role": "user", "content": "Hello"}
+            ]
+        });
+
+        // 1. Nested drop rule suppresses auto-injection for both stream and non-stream.
+        let nested_drop = json!([{"action": "drop", "path": "messages[*].content[*].cache_control"}]);
+        for stream in [false, true] {
+            let sent = chat_to_claude(&chat, "custom", stream, Some(&nested_drop));
+            assert!(!sent.to_string().contains("cache_control"));
+        }
+
+        // 2. Unmatched conditional drop rule does NOT suppress auto-injection.
+        let unmatched_drop = json!([{
+            "action": "drop",
+            "path": "cache_control",
+            "condition": {"path": "metadata.opt_out", "op": "eq", "value": true}
+        }]);
+        for stream in [false, true] {
+            let sent = chat_to_claude(&chat, "custom", stream, Some(&unmatched_drop));
+            assert_eq!(
+                sent["system"][0]["cache_control"],
+                json!({"type": "ephemeral"})
+            );
+            assert_eq!(
+                sent["messages"][0]["content"][0]["cache_control"],
+                json!({"type": "ephemeral"})
+            );
+        }
+
+        // 3. When a subsequent directive mapping provides 4 breakpoints, finalization keeps 4 (never 5).
+        let mark = json!({"type": "ephemeral", "ttl": "1h"});
+        let directive_mapping = json!({
+            "system": [
+                {"type": "text", "text": "s1", "cache_control": mark},
+                {"type": "text", "text": "s2", "cache_control": mark},
+                {"type": "text", "text": "s3", "cache_control": mark},
+                {"type": "text", "text": "s4", "cache_control": mark}
+            ]
+        });
+        for stream in [false, true] {
+            let (mut body, handled) =
+                build_cross_format_openai_chat_request_body_with_cache_rule_tracking(
+                    &chat,
+                    "claude-sonnet-4-5",
+                    "custom",
+                    "claude:messages",
+                    stream,
+                    false,
+                    None,
+                    None,
+                    &http::HeaderMap::new(),
+                    false,
+                    false,
+                )
+                .expect("converted body");
+            assert!(!handled);
+            crate::ai_serving::apply_model_directive_mapping_patch(&mut body, &directive_mapping);
+            maybe_add_claude_chat_cache_breakpoints(
+                &mut body,
+                &chat,
+                "custom",
+                "claude:messages",
+                handled,
+            );
+            assert_eq!(
+                count_claude_cache_breakpoints(body.as_object().unwrap()),
+                4
+            );
+        }
     }
 
     #[test]

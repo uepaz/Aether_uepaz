@@ -7,8 +7,10 @@ mod responses;
 mod tests;
 
 pub(crate) use self::chat::{
-    build_cross_format_openai_chat_request_body, build_cross_format_openai_chat_upstream_url,
-    build_local_openai_chat_request_body, build_local_openai_chat_upstream_url,
+    build_cross_format_openai_chat_request_body,
+    build_cross_format_openai_chat_request_body_with_cache_rule_tracking,
+    build_cross_format_openai_chat_upstream_url, build_local_openai_chat_request_body,
+    build_local_openai_chat_upstream_url, maybe_add_claude_chat_cache_breakpoints,
 };
 pub(crate) use self::responses::{
     build_cross_format_openai_responses_request_body,

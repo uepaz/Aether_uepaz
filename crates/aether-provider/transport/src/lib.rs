@@ -148,7 +148,8 @@ pub use request_url::{
     transport_supports_api_operation, TransportRequestUrlParams,
 };
 pub use rules::{
-    apply_local_body_rules, apply_local_body_rules_with_request_headers, apply_local_header_rules,
+    apply_local_body_rules, apply_local_body_rules_with_request_headers,
+    apply_local_body_rules_with_request_headers_and_track_key, apply_local_header_rules,
     apply_local_header_rules_with_request_headers, body_rules_are_locally_supported,
     body_rules_handle_path, body_rules_have_enabled_rules, header_rules_are_locally_supported,
     header_rules_have_enabled_rules,
@@ -177,6 +178,7 @@ pub use snapshot::{
 pub use standard::{
     apply_standard_provider_request_body_rules,
     apply_standard_provider_request_body_rules_with_request_headers,
+    apply_standard_provider_request_body_rules_with_request_headers_and_track_key,
     build_standard_plan_fallback_headers, build_standard_plan_fallback_openai_chat_url,
     build_standard_plan_fallback_openai_responses_url, build_standard_provider_request_headers,
     StandardPlanFallbackAcceptPolicy, StandardPlanFallbackHeadersInput,

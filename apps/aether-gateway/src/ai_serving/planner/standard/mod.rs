@@ -27,14 +27,17 @@ pub(crate) use self::family::{
     build_local_sync_attempt_source, build_local_sync_plan_and_reports,
 };
 pub(crate) use self::normalize::{
-    build_cross_format_openai_chat_request_body, build_cross_format_openai_chat_upstream_url,
+    build_cross_format_openai_chat_request_body,
+    build_cross_format_openai_chat_request_body_with_cache_rule_tracking,
+    build_cross_format_openai_chat_upstream_url,
     build_cross_format_openai_responses_request_body,
     build_cross_format_openai_responses_request_body_with_codex_model_capabilities,
     build_cross_format_openai_responses_upstream_url, build_local_openai_chat_request_body,
     build_local_openai_chat_upstream_url, build_local_openai_responses_request_body,
     build_local_openai_responses_request_body_with_codex_model_capabilities,
     build_local_openai_responses_request_body_with_codex_model_capabilities_for_websocket_continuation,
-    build_local_openai_responses_upstream_url, validate_final_openai_provider_request,
+    build_local_openai_responses_upstream_url, maybe_add_claude_chat_cache_breakpoints,
+    validate_final_openai_provider_request,
 };
 pub(crate) use self::openai::{
     build_local_openai_chat_stream_attempt_source_for_kind,

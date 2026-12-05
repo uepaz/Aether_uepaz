@@ -345,7 +345,7 @@ pub fn apply_local_body_rules_with_request_headers_and_track_path(
     path: &str,
 ) -> Option<bool> {
     let target = parse_body_path(path)?;
-    let mut tracker = AppliedBodyRulePath {
+    let mut tracker = AppliedBodyRuleTracker::ExactPath {
         target,
         handled: false,
     };
@@ -356,18 +356,77 @@ pub fn apply_local_body_rules_with_request_headers_and_track_path(
         request_headers.map(ConditionHeaders::Request),
         Some(&mut tracker),
     )
-    .then_some(tracker.handled)
+    .then_some(tracker.is_handled())
 }
 
-struct AppliedBodyRulePath {
-    target: Vec<BodyPathSegment>,
-    handled: bool,
-}
-
-impl AppliedBodyRulePath {
-    fn observe(&mut self, path: &[BodyPathSegment]) {
-        self.handled |= path_matches(path, &self.target);
+/// Applies body rules and reports whether an enabled, condition-matching rule
+/// handled `key` at the root or any nested path (including `drop` rules
+/// targeting `key` even when the field is absent before rule execution).
+pub fn apply_local_body_rules_with_request_headers_and_track_key(
+    body: &mut Value,
+    rules: Option<&Value>,
+    original_body: Option<&Value>,
+    request_headers: Option<&http::HeaderMap>,
+    key: &str,
+) -> Option<bool> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
     }
+    let mut tracker = AppliedBodyRuleTracker::AnyKey {
+        key: key.to_string(),
+        handled: false,
+    };
+    apply_local_body_rules_inner(
+        body,
+        rules,
+        original_body,
+        request_headers.map(ConditionHeaders::Request),
+        Some(&mut tracker),
+    )
+    .then_some(tracker.is_handled())
+}
+
+enum AppliedBodyRuleTracker {
+    ExactPath {
+        target: Vec<BodyPathSegment>,
+        handled: bool,
+    },
+    AnyKey {
+        key: String,
+        handled: bool,
+    },
+}
+
+impl AppliedBodyRuleTracker {
+    fn is_handled(&self) -> bool {
+        match self {
+            Self::ExactPath { handled, .. } | Self::AnyKey { handled, .. } => *handled,
+        }
+    }
+
+    fn observe(&mut self, path: &[BodyPathSegment]) {
+        match self {
+            Self::ExactPath { target, handled } => {
+                *handled |= path_matches(path, target);
+            }
+            Self::AnyKey { key, handled } => {
+                *handled |= path_contains_key(path, key);
+            }
+        }
+    }
+
+    fn observe_drop_rule_path(&mut self, path: &[BodyPathSegment]) {
+        if let Self::AnyKey { key, handled } = self {
+            *handled |= path_contains_key(path, key);
+        }
+    }
+}
+
+fn path_contains_key(path: &[BodyPathSegment], expected_key: &str) -> bool {
+    path.iter().any(|segment| {
+        matches!(segment, BodyPathSegment::Key(segment_key) if segment_key == expected_key)
+    })
 }
 
 fn apply_local_body_rules_inner(
@@ -375,7 +434,7 @@ fn apply_local_body_rules_inner(
     rules: Option<&Value>,
     original_body: Option<&Value>,
     request_headers: Option<ConditionHeaders<'_>>,
-    mut tracker: Option<&mut AppliedBodyRulePath>,
+    mut tracker: Option<&mut AppliedBodyRuleTracker>,
 ) -> bool {
     let Some(rules) = rules else {
         return true;
@@ -455,6 +514,11 @@ fn apply_local_body_rules_inner(
                 else {
                     continue;
                 };
+                if !item_condition {
+                    if let Some(tracker) = tracker.as_deref_mut() {
+                        tracker.observe_drop_rule_path(&path);
+                    }
+                }
                 for target_path in iter_wildcard_targets(
                     body,
                     &path,
@@ -1462,6 +1526,7 @@ fn rename_nested_value(
 mod tests {
     use super::{
         apply_local_body_rules, apply_local_body_rules_with_request_headers,
+        apply_local_body_rules_with_request_headers_and_track_key,
         apply_local_body_rules_with_request_headers_and_track_path, apply_local_header_rules,
         apply_local_header_rules_with_request_headers, body_rules_are_locally_supported,
         body_rules_handle_path, body_rules_have_enabled_rules, header_rules_are_locally_supported,
@@ -1956,6 +2021,69 @@ mod tests {
             ),
             Some(true),
             "setting the existing value still counts as rule ownership"
+        );
+    }
+
+    #[test]
+    fn track_key_respects_root_nested_drop_and_unmatched_condition() {
+        let nested_drop = serde_json::json!([{
+            "action": "drop",
+            "path": "messages[*].content[*].cache_control"
+        }]);
+        let original = serde_json::json!({
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}]
+        });
+        let mut body = original.clone();
+        assert_eq!(
+            apply_local_body_rules_with_request_headers_and_track_key(
+                &mut body,
+                Some(&nested_drop),
+                Some(&original),
+                None,
+                "cache_control",
+            ),
+            Some(true)
+        );
+        assert!(body["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none());
+
+        // Drop rule targeting a nested cache_control still registers ownership even when pre-rule body had none.
+        let without_mark_original = serde_json::json!({
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+        });
+        let mut without_mark = without_mark_original.clone();
+        assert_eq!(
+            apply_local_body_rules_with_request_headers_and_track_key(
+                &mut without_mark,
+                Some(&nested_drop),
+                Some(&without_mark_original),
+                None,
+                "cache_control",
+            ),
+            Some(true)
+        );
+
+        // Unmatched conditional drop rule does NOT claim ownership.
+        let conditional_drop = serde_json::json!([{
+            "action": "drop",
+            "path": "cache_control",
+            "condition": {"path": "metadata.opt_out", "op": "eq", "value": true}
+        }]);
+        let cond_original = serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"opt_out": false}
+        });
+        let mut cond_body = cond_original.clone();
+        assert_eq!(
+            apply_local_body_rules_with_request_headers_and_track_key(
+                &mut cond_body,
+                Some(&conditional_drop),
+                Some(&cond_original),
+                None,
+                "cache_control",
+            ),
+            Some(false)
         );
     }
 }
