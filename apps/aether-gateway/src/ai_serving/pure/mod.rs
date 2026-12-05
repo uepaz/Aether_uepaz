@@ -64,7 +64,8 @@ pub(crate) use aether_ai_formats::api::{
     find_kiro_real_thinking_end_tag, find_kiro_real_thinking_end_tag_at_buffer_end,
     find_kiro_real_thinking_start_tag, forbid_upstream_streaming_for_provider,
     force_upstream_streaming_for_provider, gemini_request_is_image_generation,
-    hydrate_response_history, implicit_sync_finalize_report_kind, is_core_error_finalize_kind,
+    hydrate_response_history, implicit_sync_finalize_report_kind,
+    is_claude_messages_shaped_body_on_openai_chat_endpoint, is_core_error_finalize_kind,
     is_matching_stream_http_request, is_matching_stream_request, is_openai_image_stream_request,
     is_openai_responses_compact_format, is_openai_responses_family_format,
     is_openai_responses_format, kiro_crc32, map_claude_stop_reason,
@@ -176,6 +177,7 @@ pub(crate) use aether_ai_formats::api::{
     OPENAI_VIDEO_CREATE_SYNC_PLAN_KIND, OPENAI_VIDEO_DELETE_SYNC_PLAN_KIND,
     OPENAI_VIDEO_REMIX_SYNC_PLAN_KIND,
 };
+
 pub(crate) use aether_ai_formats::{
     api_format_defaults_to_client_error_failover, api_format_defaults_to_non_stream,
     api_format_permission_covers, codex_responses_lite_tool_is_client_executed,
