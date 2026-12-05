@@ -349,31 +349,6 @@ async fn live_overview_canonical_queries_and_dirty_rebuild() {
     let users = repo.query_usage_analytics(&query).await.unwrap();
     assert_eq!(users.users[0].user_id, zero_user);
     assert_eq!(users.users[0].metrics.request_count, 0);
-    let health = repo
-        .summarize_health_observations(&HealthObservationQuery {
-            from_unix_ms: query.from_unix_ms,
-            to_unix_ms: query.to_unix_ms,
-            object_kind: HealthObservationObjectKind::Model,
-            object_values: Some(vec![model.clone()]),
-            segments: 4,
-        })
-        .await
-        .unwrap();
-    assert_eq!(health.overall.service_succeeded_count, 1);
-    assert_eq!(health.overall.service_failed_count, 1);
-    assert_eq!(health.overall.excluded_count, 2);
-    assert_eq!(health.overall.request_count, 5);
-    let empty = repo
-        .summarize_health_observations(&HealthObservationQuery {
-            from_unix_ms: query.from_unix_ms,
-            to_unix_ms: query.to_unix_ms,
-            object_kind: HealthObservationObjectKind::Model,
-            object_values: Some(vec![]),
-            segments: 4,
-        })
-        .await
-        .unwrap();
-    assert_eq!(empty.overall.request_count, 0);
 
     assert!(repo.rebuild_overview_bucket("hour", start).await.unwrap());
     let projected = repo

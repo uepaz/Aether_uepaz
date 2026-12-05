@@ -43,9 +43,6 @@ use super::{
     VideoTaskStatusCount, WalletDailyUsageAggregationInput, WalletDailyUsageAggregationResult,
     WalletLookupKey, WalletMutationOutcome,
 };
-use aether_data_contracts::repository::billing::{
-    ProviderExpenseInput, ProviderExpensePage, ProviderExpenseQuery, ProviderExpenseRecord,
-};
 use aether_data_contracts::repository::usage::{
     PendingUsageCleanupSummary, ProviderApiKeyWindowUsageRequest,
     StoredProviderApiKeyWindowUsageSummary, StoredUsageDailySummary, UsageAuditListQuery,
@@ -1820,16 +1817,16 @@ impl GatewayDataState {
         }
     }
 
-    pub(crate) async fn summarize_health_observations(
+    pub(crate) async fn summarize_model_status_timeline(
         &self,
-        query: &aether_data_contracts::repository::usage::HealthObservationQuery,
-    ) -> Result<aether_data_contracts::repository::usage::HealthObservationSummary, DataLayerError>
-    {
+        query: &aether_data_contracts::repository::usage::ModelStatusTimelineQuery,
+    ) -> Result<
+        Vec<aether_data_contracts::repository::usage::StoredModelStatusSegmentRow>,
+        DataLayerError,
+    > {
         match &self.usage_reader {
-            Some(repository) => repository.summarize_health_observations(query).await,
-            None => Err(DataLayerError::InvalidInput(
-                "health observations repository is unavailable".into(),
-            )),
+            Some(repository) => repository.summarize_model_status_timeline(query).await,
+            None => Ok(Vec::new()),
         }
     }
 
@@ -2001,21 +1998,6 @@ impl GatewayDataState {
     > {
         match &self.usage_reader {
             Some(repository) => repository.summarize_usage_breakdown(query).await,
-            None => Ok(Vec::new()),
-        }
-    }
-
-    /// 健康监控时间线条：数据库侧全窗口分桶聚合。
-    /// 仓储不可用时返回空结果，调用方降级为"无请求"时间线而不是报错。
-    pub(crate) async fn aggregate_usage_health_timeline(
-        &self,
-        query: &aether_data_contracts::repository::usage::UsageHealthTimelineQuery,
-    ) -> Result<
-        Vec<aether_data_contracts::repository::usage::StoredUsageHealthTimelineRow>,
-        DataLayerError,
-    > {
-        match &self.usage_reader {
-            Some(repository) => repository.aggregate_usage_health_timeline(query).await,
             None => Ok(Vec::new()),
         }
     }

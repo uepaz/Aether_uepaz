@@ -14,8 +14,9 @@ use super::shared::{
 };
 use crate::handlers::admin::model::shared::{
     admin_global_model_assign_to_providers_id, admin_global_model_id_from_path,
-    is_admin_global_models_root, AdminBatchAssignToProvidersRequest, AdminBatchDeleteIdsRequest,
-    AdminGlobalModelCreateRequest, AdminGlobalModelUpdatePatch,
+    admin_global_model_reset_status_id, is_admin_global_models_root,
+    AdminBatchAssignToProvidersRequest, AdminBatchDeleteIdsRequest, AdminGlobalModelCreateRequest,
+    AdminGlobalModelUpdatePatch,
 };
 use crate::handlers::admin::request::{AdminAppState, AdminRequestContext};
 use crate::handlers::admin::shared::attach_admin_audit_response;
@@ -111,6 +112,25 @@ pub(super) async fn maybe_build_local_admin_global_models_write_response(
     {
         return Ok(Some(
             build_assign_to_providers_response(state, request_context, request_body).await?,
+        ));
+    }
+
+    if decision.route_family.as_deref() == Some("global_models_manage")
+        && decision.route_kind.as_deref() == Some("update_model_status_config")
+        && request_context.method() == http::Method::PUT
+        && request_context.path() == "/api/admin/models/global/status-config"
+    {
+        return Ok(Some(
+            build_update_model_status_config_response(state, request_body).await?,
+        ));
+    }
+
+    if decision.route_family.as_deref() == Some("global_models_manage")
+        && decision.route_kind.as_deref() == Some("reset_global_model_status")
+        && request_context.method() == http::Method::POST
+    {
+        return Ok(Some(
+            build_reset_global_model_status_response(state, request_context).await?,
         ));
     }
 
@@ -315,6 +335,103 @@ async fn build_assign_to_providers_response(
         "assign_global_model_to_providers",
         "global_model",
         &global_model_id,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct UpdateModelStatusConfigRequest {
+    lookback_hours: u32,
+    segments: u32,
+}
+
+async fn build_update_model_status_config_response(
+    state: &AdminAppState<'_>,
+    request_body: Option<&Bytes>,
+) -> Result<Response<Body>, GatewayError> {
+    let payload = match parse_required_json_body::<UpdateModelStatusConfigRequest>(request_body) {
+        Ok(payload) => payload,
+        Err(response) => return Ok(response),
+    };
+    let validated = match aether_admin::model_status::validate_model_status_bar_config(
+        payload.lookback_hours,
+        payload.segments,
+    ) {
+        Ok(config) => config,
+        Err(detail) => return Ok(bad_request_response(detail)),
+    };
+    let config_value = json!({
+        "lookback_hours": validated.lookback_hours,
+        "segments": validated.segments,
+    });
+    state
+        .upsert_system_config_json_value(
+            aether_admin::model_status::MODEL_STATUS_BAR_CONFIG_KEY,
+            &config_value,
+            Some("模型状态迷你条时间窗口与格数配置"),
+        )
+        .await?;
+    Ok(attach_admin_audit_response(
+        Json(config_value).into_response(),
+        "admin_model_status_config_updated",
+        "update_model_status_config",
+        "system_config",
+        aether_admin::model_status::MODEL_STATUS_BAR_CONFIG_KEY,
+    ))
+}
+
+async fn build_reset_global_model_status_response(
+    state: &AdminAppState<'_>,
+    request_context: &AdminRequestContext<'_>,
+) -> Result<Response<Body>, GatewayError> {
+    if !state.has_global_model_data_reader() {
+        return Ok(build_admin_global_models_data_unavailable_response());
+    }
+    let Some(global_model_id) = admin_global_model_reset_status_id(request_context.path()) else {
+        return Ok(global_model_missing_response());
+    };
+    let global_model = match resolve_admin_global_model_by_id_or_err(state, &global_model_id).await
+    {
+        Ok(model) => model,
+        Err(detail) => return Ok(not_found_detail_response(detail)),
+    };
+    let now_unix_ms = crate::handlers::shared::model_status::current_model_status_unix_ms();
+    let reset_key = aether_admin::model_status::model_status_reset_config_key(&global_model.id);
+    // 按模型 ID 独立写入重置时间戳：并发安全且绝不影响共享 Key 的熔断或健康状态。
+    state
+        .upsert_system_config_json_value(
+            &reset_key,
+            &json!(now_unix_ms),
+            Some("单模型状态重置基线时间戳"),
+        )
+        .await?;
+
+    let target = crate::handlers::shared::model_status::ModelStatusTarget {
+        id: &global_model.id,
+        name: &global_model.name,
+        is_active: global_model.is_active,
+        config: global_model.config.as_ref(),
+    };
+    let mut status_map = crate::handlers::shared::model_status::build_models_runtime_status_map(
+        state.app(),
+        std::slice::from_ref(&target),
+        true,
+    )
+    .await;
+    let model_status = status_map
+        .remove(&global_model.id)
+        .unwrap_or(serde_json::Value::Null);
+
+    Ok(attach_admin_audit_response(
+        Json(json!({
+            "id": global_model.id,
+            "reset_at_unix_ms": now_unix_ms,
+            "model_status": model_status,
+        }))
+        .into_response(),
+        "admin_global_model_status_reset",
+        "reset_global_model_status",
+        "global_model",
+        &global_model.id,
     ))
 }
 

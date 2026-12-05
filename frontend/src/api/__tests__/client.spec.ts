@@ -205,9 +205,9 @@ describe('apiClient auth state change event', () => {
 
     try {
       apiClient.setToken('health-access-token')
-      await apiClient.get('/api/users/me/health/v2/summary')
-      await apiClient.get('/api/admin/endpoints/health/v2/objects')
-      await apiClient.get('/api/public/health/v2/summary')
+      await apiClient.get('/api/users/me/usage')
+      await apiClient.get('/api/admin/providers')
+      await apiClient.get('/api/public/models')
       await apiClient.get('/_gateway/health')
 
       expect(requests.map(request => request.headers.Authorization)).toEqual([
@@ -232,12 +232,12 @@ describe('apiClient auth state change event', () => {
     }) as AxiosAdapter
     try {
       apiClient.setToken('publication-access-token')
-      await apiClient.get('/api/admin/endpoints/health/v2/publication')
-      await apiClient.put('/api/admin/endpoints/health/v2/publication', { enabled: false, objects: [] })
+      await apiClient.get('/api/admin/system/configs')
+      await apiClient.put('/api/admin/system/configs/site_name', { value: 'Aether' })
       await apiClient.get('/api/admin/usage/records?search=/public/health.json')
       await apiClient.get('/api/admin/reports.json')
       await apiClient.get('/api/publicity')
-      await apiClient.get('/api/public/health/v2/summary?window=1h')
+      await apiClient.get('/api/public/models?limit=10')
       expect(requests.map(request => request.headers.Authorization)).toEqual([
         'Bearer publication-access-token', 'Bearer publication-access-token',
         'Bearer publication-access-token', 'Bearer publication-access-token',

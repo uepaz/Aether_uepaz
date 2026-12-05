@@ -1,6 +1,6 @@
 use super::InMemoryUsageReadRepository;
 use aether_data_contracts::repository::candidates::{
-    RequestCandidateStatus, StoredRequestCandidate,
+    StoredRequestCandidate,
 };
 use aether_data_contracts::repository::usage::*;
 use aether_data_contracts::repository::users::StoredUserSummary;
@@ -910,156 +910,136 @@ impl InMemoryUsageReadRepository {
         })
     }
 
-    pub(super) fn health_observations(
+    pub(super) fn model_status_timeline(
         &self,
-        query: &HealthObservationQuery,
-    ) -> Result<HealthObservationSummary, DataLayerError> {
+        query: &ModelStatusTimelineQuery,
+    ) -> Result<Vec<StoredModelStatusSegmentRow>, DataLayerError> {
+        if query.models.is_empty() {
+            return Ok(Vec::new());
+        }
         if query.from_unix_ms >= query.to_unix_ms
             || query.to_unix_ms - query.from_unix_ms > 31 * 86_400_000
             || query.segments == 0
-            || query.segments > 96
+            || query.segments > 48
         {
             return Err(DataLayerError::InvalidInput(
-                "invalid health observation window".into(),
+                "invalid model status timeline window".into(),
             ));
         }
+
         let rows = self
             .by_request_id
             .read()
             .map_err(|_| DataLayerError::UnexpectedValue("usage lock poisoned".into()))?;
-        let candidates = self
-            .analytics_candidates
-            .read()
-            .map_err(|_| DataLayerError::UnexpectedValue("candidate lock poisoned".into()))?;
-        let width = (query.to_unix_ms - query.from_unix_ms).div_ceil(query.segments as u64);
-        let timeline = || {
-            (0..query.segments)
-                .filter_map(|i| {
-                    let from = query.from_unix_ms + i as u64 * width;
-                    (from < query.to_unix_ms).then(|| HealthObservationBucket {
-                        from_unix_ms: from,
-                        to_unix_ms: (from + width).min(query.to_unix_ms),
-                        metrics: Default::default(),
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut result = HealthObservationSummary {
-            timeline: timeline(),
-            ..Default::default()
-        };
-        let mut objects = BTreeMap::<String, HealthObservationObject>::new();
-        let mut observe =
-            |object: Option<String>, time: u64, update: &dyn Fn(&mut HealthObservationMetrics)| {
-                let Some(value) = object.filter(|value| {
-                    query
-                        .object_values
-                        .as_ref()
-                        .is_none_or(|allowed| allowed.contains(value))
-                }) else {
-                    return;
-                };
-                if time < query.from_unix_ms || time >= query.to_unix_ms {
-                    return;
-                }
-                let index = ((time - query.from_unix_ms) / width) as usize;
-                let object =
-                    objects
-                        .entry(value.clone())
-                        .or_insert_with(|| HealthObservationObject {
-                            object_value: value,
-                            metrics: Default::default(),
-                            timeline: timeline(),
-                        });
-                update(&mut result.overall);
-                update(&mut object.metrics);
-                update(&mut result.timeline[index].metrics);
-                update(&mut object.timeline[index].metrics);
-            };
+        let width_ms = (query.to_unix_ms - query.from_unix_ms)
+            .div_ceil(u64::from(query.segments))
+            .max(1);
+        let recent_from_ms = query
+            .recent_from_unix_ms
+            .clamp(query.from_unix_ms, query.to_unix_ms);
+
+        let reset_by_model = query
+            .models
+            .iter()
+            .map(|target| {
+                (
+                    target.model_name.as_str(),
+                    target.reset_after_unix_ms.unwrap_or(0),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        let mut eligible = Vec::new();
         for row in rows
             .values()
             .filter(|row| metadata(row, "analytics_attribution", "record_kind") != Some("session"))
         {
-            let object = match query.object_kind {
-                HealthObservationObjectKind::ApiFormat => row.api_format.clone(),
-                HealthObservationObjectKind::Model => Some(row.model.clone()),
-                HealthObservationObjectKind::Provider => row.provider_id.clone(),
+            let Some(&reset_after_ms) = reset_by_model.get(row.model.as_str()) else {
+                continue;
             };
-            observe(object, usage_started_ms(row), &|m| {
-                m.request_count += 1;
-                m.last_request_at_unix_ms = Some(
-                    m.last_request_at_unix_ms
-                        .unwrap_or(0)
-                        .max(usage_started_ms(row)),
-                );
-                if let Some(latency) = row.response_time_ms {
-                    m.latency_sample_count += 1;
-                    m.latency_sum_ms += latency as f64;
-                }
-                let origin = metadata(row, "analytics_failure", "origin");
-                let excluded = matches!(row.status.as_str(), "failed" | "cancelled")
-                    && ((row.status == "cancelled" && origin == Some("client"))
-                        || (origin == Some("client")
-                            && (matches!(
-                                metadata(row, "analytics_failure", "stage"),
-                                Some("authentication" | "admission")
-                            ) || matches!(
-                                metadata(row, "analytics_failure", "reason"),
-                                Some(
-                                    "invalid_input"
-                                        | "invalid_credentials"
-                                        | "quota_exceeded"
-                                        | "policy_rejection"
-                                )
-                            ))));
-                if excluded {
-                    m.excluded_count += 1;
-                }
-                match row.status.as_str() {
-                    "completed" => {
-                        m.succeeded_count += 1;
-                        m.service_succeeded_count += 1;
-                    }
-                    "cancelled" | "failed" => {
-                        if row.status == "cancelled" {
-                            m.cancelled_count += 1;
-                        } else {
-                            m.failed_count += 1;
-                        }
-                        if !excluded {
-                            if matches!(origin, Some("gateway" | "upstream" | "transport")) {
-                                m.service_failed_count += 1;
-                            } else {
-                                m.unknown_failure_count += 1;
-                            }
-                        }
-                    }
-                    _ => m.in_progress_count += 1,
-                }
-            });
+            let started_ms = usage_started_ms(row);
+            if started_ms < query.from_unix_ms
+                || started_ms >= query.to_unix_ms
+                || started_ms < reset_after_ms
+            {
+                continue;
+            }
+            let origin = metadata(row, "analytics_failure", "origin");
+            let is_candidate_list_empty =
+                row.routing_local_execution_runtime_miss_reason() == Some("candidate_list_empty")
+                    || metadata(row, "analytics_failure", "reason") == Some("candidate_list_empty");
+            let excluded = matches!(row.status.as_str(), "failed" | "cancelled")
+                && (is_candidate_list_empty
+                    || (row.status == "cancelled" && origin == Some("client"))
+                    || (origin == Some("client")
+                        && (matches!(
+                            metadata(row, "analytics_failure", "stage"),
+                            Some("authentication" | "admission")
+                        ) || matches!(
+                            metadata(row, "analytics_failure", "reason"),
+                            Some(
+                                "invalid_input"
+                                    | "invalid_credentials"
+                                    | "quota_exceeded"
+                                    | "policy_rejection"
+                            )
+                        ))));
+            let is_success = row.status == "completed";
+            let is_service_failure =
+                matches!(row.status.as_str(), "failed" | "cancelled") && !excluded;
+            if !is_success && !is_service_failure {
+                continue;
+            }
+            eligible.push((started_ms, row.request_id.as_str(), row, is_success, is_service_failure));
         }
-        for candidate in candidates
-            .iter()
-            .filter(|candidate| candidate.status.is_attempted(candidate.started_at_unix_ms))
-        {
-            let row = rows.get(&candidate.request_id);
-            let object = match query.object_kind {
-                HealthObservationObjectKind::ApiFormat => row.and_then(|r| r.api_format.clone()),
-                HealthObservationObjectKind::Model => row.map(|r| r.model.clone()),
-                HealthObservationObjectKind::Provider => candidate.provider_id.clone(),
-            };
-            observe(
-                object,
-                candidate.created_at_unix_ms,
-                &|m| match candidate.status {
-                    RequestCandidateStatus::Success => m.attempt_succeeded_count += 1,
-                    RequestCandidateStatus::Failed => m.attempt_failed_count += 1,
-                    RequestCandidateStatus::Cancelled => m.attempt_cancelled_count += 1,
-                    _ => m.attempt_in_progress_count += 1,
-                },
-            );
+        eligible.sort_by(|a, b| {
+            a.2.model
+                .cmp(&b.2.model)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(b.1))
+        });
+
+        let mut grouped = BTreeMap::<(String, u32), StoredModelStatusSegmentRow>::new();
+        let mut current_model: Option<&str> = None;
+        let mut running_failures = 0u64;
+        for (started_ms, _request_id, row, is_success, is_service_failure) in eligible {
+            if current_model != Some(row.model.as_str()) {
+                current_model = Some(row.model.as_str());
+                running_failures = 0;
+            }
+            let segment = (((started_ms - query.from_unix_ms) / width_ms) as u32)
+                .min(query.segments.saturating_sub(1));
+            let entry = grouped
+                .entry((row.model.clone(), segment))
+                .or_insert_with(|| StoredModelStatusSegmentRow {
+                    model_name: row.model.clone(),
+                    segment,
+                    ..Default::default()
+                });
+            let is_recent = started_ms >= recent_from_ms;
+            if is_success {
+                running_failures = 0;
+                entry.succeeded_count += 1;
+                entry.trailing_consecutive_failures = 0;
+                if is_recent {
+                    entry.recent_succeeded_count += 1;
+                }
+            } else if is_service_failure {
+                running_failures = running_failures.saturating_add(1);
+                entry.failed_count += 1;
+                entry.max_consecutive_failures =
+                    entry.max_consecutive_failures.max(running_failures);
+                entry.trailing_consecutive_failures = running_failures;
+                if is_recent {
+                    entry.recent_failed_count += 1;
+                }
+            }
+            if let Some(latency_ms) = row.response_time_ms {
+                entry.latency_sample_count += 1;
+                entry.latency_sum_ms += latency_ms as f64;
+            }
         }
-        result.objects = objects.into_values().collect();
-        Ok(result)
+
+        Ok(grouped.into_values().collect())
     }
 }

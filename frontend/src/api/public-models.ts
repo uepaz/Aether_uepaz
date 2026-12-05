@@ -3,7 +3,7 @@
  */
 
 import client from './client'
-import type { TieredPricingConfig } from './endpoints/types'
+import type { ModelRuntimeStatus, TieredPricingConfig } from './endpoints/types'
 
 export interface PublicGlobalModel {
   id: string
@@ -20,6 +20,8 @@ export interface PublicGlobalModel {
   config: Record<string, unknown> | null
   // 调用次数
   usage_count: number
+  // 模型运行状态
+  model_status?: ModelRuntimeStatus | null
 }
 
 export interface PublicGlobalModelListResponse {

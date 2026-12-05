@@ -68,10 +68,18 @@
           </div>
         </div>
 
+        <!-- 顶部厂商 Logo 模型筛选 -->
+        <ModelVendorFilterBar
+          v-if="vendorGroups.length > 0"
+          v-model="selectedVendorId"
+          :groups="vendorGroups"
+          :total-count="globalModels.length"
+        />
+
         <Table class="hidden xl:table">
           <TableHeader>
             <TableRow>
-              <TableHead class="w-[250px]">
+              <TableHead class="w-[240px]">
                 <div class="flex items-center gap-2">
                   <Checkbox
                     class="h-3.5 w-3.5 shrink-0"
@@ -85,6 +93,9 @@
                   <span>{{ t('ui.modelName') }}</span>
                 </div>
               </TableHead>
+              <TableHead class="w-[160px]">
+                {{ t('models.status.columnTitle') }}
+              </TableHead>
               <TableHead class="w-[160px] text-center">
                 {{ t('ui.priceM') }}
               </TableHead>
@@ -94,10 +105,10 @@
               <TableHead class="w-[80px] text-center">
                 {{ t('ui.callCount') }}
               </TableHead>
-              <TableHead class="w-[70px]">
-                {{ t('ui.status6320b4a') }}
+              <TableHead class="w-[84px]">
+                {{ t('models.status.enableColumnTitle') }}
               </TableHead>
-              <TableHead class="w-[140px] text-center">
+              <TableHead class="w-[172px] text-center">
                 {{ t('ui.actionsed31fbb') }}
               </TableHead>
             </TableRow>
@@ -105,7 +116,7 @@
           <TableBody>
             <TableRow v-if="loading">
               <TableCell
-                colspan="6"
+                colspan="7"
                 class="text-center py-8"
               >
                 <Loader2 class="w-6 h-6 animate-spin mx-auto" />
@@ -113,7 +124,7 @@
             </TableRow>
             <TableRow v-else-if="filteredGlobalModels.length === 0">
               <TableCell
-                colspan="6"
+                colspan="7"
                 class="text-center py-8 text-muted-foreground"
               >
                 {{ t('ui.noMatchingModelsFound') }}
@@ -155,22 +166,51 @@
                     </div>
                   </div>
                 </TableCell>
+                <TableCell>
+                  <ModelStatusMiniBar
+                    :status="model.model_status"
+                    :is-active="model.is_active"
+                    mode="admin"
+                    interactive
+                    show-reset
+                    :saving-config="savingStatusConfig"
+                    :resetting="resettingStatusModelIds.has(model.id)"
+                    :reset-test-id="`model-reset-status-desktop-${model.id}`"
+                    @save-config="handleSaveModelStatusConfig"
+                    @reset="handleResetModelStatus(model)"
+                  />
+                </TableCell>
                 <TableCell class="text-center">
-                  <div class="text-xs space-y-0.5">
-                    <!-- 按 Token 计费 -->
-                    <div v-if="getFirstTierPrice(model, 'input') || getFirstTierPrice(model, 'output')">
-                      <span class="text-muted-foreground">In:</span>
-                      <span class="font-mono ml-1">{{ getFirstTierPrice(model, 'input')?.toFixed(2) || '-' }}</span>
-                      <span class="text-muted-foreground mx-1">/</span>
-                      <span class="text-muted-foreground">Out:</span>
-                      <span class="font-mono ml-1">{{ getFirstTierPrice(model, 'output')?.toFixed(2) || '-' }}</span>
-                      <!-- 阶梯计费标记 -->
-                      <span
-                        v-if="hasTieredPricing(model)"
-                        class="ml-1 text-muted-foreground"
-                        :title="t('ui.tieredPricing')"
-                      >{{ t('ui.tiered') }}</span>
-                    </div>
+                  <div class="text-xs space-y-1">
+                    <!-- 按 Token 计费（双层：输入/输出 + 缓存创建/读取） -->
+                    <template v-if="hasTokenPricing(model)">
+                      <div class="whitespace-nowrap">
+                        <span class="text-muted-foreground">{{ t('models.pricing.inputShort') }}</span>
+                        <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'input')) }}</span>
+                        <span class="text-muted-foreground mx-1">/</span>
+                        <span class="text-muted-foreground">{{ t('models.pricing.outputShort') }}</span>
+                        <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'output')) }}</span>
+                        <!-- 阶梯计费标记 -->
+                        <span
+                          v-if="hasTieredPricing(model)"
+                          class="ml-1 text-muted-foreground"
+                          :title="t('ui.tieredPricing')"
+                        >{{ t('ui.tiered') }}</span>
+                      </div>
+                      <div class="whitespace-nowrap text-[11px] text-muted-foreground">
+                        <span>{{ t('models.pricing.cacheCreateShort') }}</span>
+                        <span
+                          class="font-mono ml-1"
+                          :class="getFirstTierPrice(model, 'cache_creation') ? 'text-foreground/85' : ''"
+                        >{{ formatModelPrice(getFirstTierPrice(model, 'cache_creation')) }}</span>
+                        <span class="mx-1">/</span>
+                        <span>{{ t('models.pricing.cacheReadShort') }}</span>
+                        <span
+                          class="font-mono ml-1"
+                          :class="getFirstTierPrice(model, 'cache_read') ? 'text-foreground/85' : ''"
+                        >{{ formatModelPrice(getFirstTierPrice(model, 'cache_read')) }}</span>
+                      </div>
+                    </template>
                     <!-- 按次计费 -->
                     <div v-if="model.default_price_per_request && model.default_price_per_request > 0">
                       <span class="text-muted-foreground">{{ t('ui.perRequest5b310fa') }}</span>
@@ -186,7 +226,7 @@
                     </div>
                     <!-- 无计费配置 -->
                     <div
-                      v-if="!getFirstTierPrice(model, 'input') && !getFirstTierPrice(model, 'output') && !model.default_price_per_request && !hasVideoPricing(model)"
+                      v-if="!hasTokenPricing(model) && !model.default_price_per_request && !hasVideoPricing(model)"
                       class="text-muted-foreground"
                     >
                       -
@@ -326,16 +366,41 @@
               </div>
             </div>
 
-            <!-- 第二行：统计信息 -->
+            <!-- 第二行：模型状态 + 统计信息 -->
             <div class="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+              <ModelStatusMiniBar
+                :status="model.model_status"
+                :is-active="model.is_active"
+                mode="admin"
+                interactive
+                show-reset
+                :saving-config="savingStatusConfig"
+                :resetting="resettingStatusModelIds.has(model.id)"
+                :reset-test-id="`model-reset-status-mobile-${model.id}`"
+                @save-config="handleSaveModelStatusConfig"
+                @reset="handleResetModelStatus(model)"
+              />
               <span>{{ t('nav.providers') }} {{ model.active_provider_count || 0 }}/{{ model.provider_count || 0 }}</span>
               <span>{{ t('ui.calls') }} {{ formatUsageCount(model.usage_count || 0) }}</span>
-              <span
-                v-if="getFirstTierPrice(model, 'input') || getFirstTierPrice(model, 'output')"
-                class="font-mono"
-              >
-                ${{ getFirstTierPrice(model, 'input')?.toFixed(2) || '-' }}/${{ getFirstTierPrice(model, 'output')?.toFixed(2) || '-' }}
-              </span>
+            </div>
+            <div
+              v-if="hasTokenPricing(model)"
+              class="text-xs space-y-0.5 pt-0.5"
+            >
+              <div class="whitespace-nowrap">
+                <span class="text-muted-foreground">{{ t('models.pricing.inputShort') }}</span>
+                <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'input')) }}</span>
+                <span class="text-muted-foreground mx-1">/</span>
+                <span class="text-muted-foreground">{{ t('models.pricing.outputShort') }}</span>
+                <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'output')) }}</span>
+              </div>
+              <div class="whitespace-nowrap text-[11px] text-muted-foreground">
+                <span>{{ t('models.pricing.cacheCreateShort') }}</span>
+                <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'cache_creation')) }}</span>
+                <span class="mx-1">/</span>
+                <span>{{ t('models.pricing.cacheReadShort') }}</span>
+                <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'cache_read')) }}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -431,12 +496,21 @@ import GlobalModelFormDialog from '@/features/models/components/GlobalModelFormD
 import ExternalModelsAccessControl from '@/features/models/components/ExternalModelsAccessControl.vue'
 import ModelBatchProvidersDialog from '@/features/models/components/ModelBatchProvidersDialog.vue'
 import ModelBatchManageDialog from '@/features/models/components/ModelBatchManageDialog.vue'
+import ModelStatusMiniBar from '@/features/models/components/ModelStatusMiniBar.vue'
+import ModelVendorFilterBar from '@/features/models/components/ModelVendorFilterBar.vue'
+import {
+  ALL_MODEL_VENDOR_ID,
+  buildModelVendorGroups,
+  resolveModelVendor,
+} from '@/features/models/utils/modelVendorFilter'
 import { useModelsDevPricingSourceMigration } from '@/features/models/composables/useModelsDevPricingSourceMigration'
 import {
+  formatModelPrice,
   getFirstTierPrice,
   getVideoPricingDisplay,
   getVideoPricingTooltip,
   hasTieredPricing,
+  hasTokenPricing,
   hasVideoPricing,
 } from '@/features/models/utils/globalModelPricing'
 import ProviderModelFormDialog from '@/features/providers/components/ProviderModelFormDialog.vue'
@@ -469,7 +543,11 @@ import {
   deleteGlobalModel,
   batchAssignToProviders,
   getGlobalModelProviders,
+  updateModelStatusConfig,
+  resetGlobalModelStatus,
+  invalidateGlobalModelsListCache,
   type GlobalModelResponse,
+  type ModelStatusBarConfig,
 } from '@/api/global-models'
 import { log } from '@/utils/logger'
 import { formatUsageCount } from '@/utils/format'
@@ -505,8 +583,11 @@ const { copyToClipboard } = useClipboard()
 
 // 状态
 const loading = ref(false)
+const savingStatusConfig = ref(false)
+const resettingStatusModelIds = ref<Set<string>>(new Set())
 const detailTab = ref('basic')
 const searchQuery = ref('')
+const selectedVendorId = ref(ALL_MODEL_VENDOR_ID)
 const selectedModel = ref<GlobalModelResponse | null>(null)
 const modelDetailDrawerRef = ref<InstanceType<typeof ModelDetailDrawer> | null>(null)
 const createModelDialogOpen = ref(false)
@@ -514,11 +595,11 @@ const editingModel = ref<GlobalModelResponse | null>(null)
 
 // 数据
 const globalModels = ref<GlobalModelResponse[]>([])
-const totalGlobalModels = ref(0)
 let globalModelsRequestId = 0
 let modelSelectionRequestId = 0
 let modelProvidersRequestId = 0
 const GLOBAL_MODELS_LIST_CACHE_TTL_MS = 10 * 1000
+const GLOBAL_MODELS_FETCH_LIMIT = 1000
 
 // 模型目录分页
 const catalogCurrentPage = ref(1)
@@ -584,9 +665,28 @@ const capabilityFilters = ref({
   extendedThinking: false,
 })
 
+// 按厂商分组统计（基于全量已加载模型）
+const vendorGroups = computed(() => buildModelVendorGroups(globalModels.value))
+
 // 筛选后的模型列表
 const filteredGlobalModels = computed(() => {
   let result = globalModels.value
+
+  // 厂商筛选
+  if (selectedVendorId.value !== ALL_MODEL_VENDOR_ID) {
+    result = result.filter(m => resolveModelVendor(m).id === selectedVendorId.value)
+  }
+
+  // 搜索筛选（支持空格分隔的多关键词 AND 搜索）
+  const trimmedSearch = searchQuery.value.trim().toLowerCase()
+  if (trimmedSearch) {
+    const keywords = trimmedSearch.split(/\s+/).filter(Boolean)
+    result = result.filter(m => {
+      const vendor = resolveModelVendor(m)
+      const searchableText = `${m.name} ${m.display_name || ''} ${vendor.name}`.toLowerCase()
+      return keywords.every(keyword => searchableText.includes(keyword))
+    })
+  }
 
   // 能力筛选
   if (capabilityFilters.value.streaming) {
@@ -609,7 +709,11 @@ const filteredGlobalModels = computed(() => {
 })
 
 // 模型目录分页计算
-const paginatedGlobalModels = computed(() => filteredGlobalModels.value)
+const totalGlobalModels = computed(() => filteredGlobalModels.value.length)
+const paginatedGlobalModels = computed(() => {
+  const start = Math.max(0, (catalogCurrentPage.value - 1) * catalogPageSize.value)
+  return filteredGlobalModels.value.slice(start, start + catalogPageSize.value)
+})
 const selectedOnCurrentModelPageCount = computed(() => (
   paginatedGlobalModels.value.filter(model => selectedBatchManageModelIds.value.has(model.id)).length
 ))
@@ -637,42 +741,42 @@ function toggleCurrentModelPageSelection(selected: boolean) {
   selectedBatchManageModelIds.value = nextSelection
 }
 
-watch(searchQuery, () => {
+watch([searchQuery, selectedVendorId, catalogPageSize], () => {
   catalogCurrentPage.value = 1
 })
 
-watch(catalogPageSize, () => {
-  catalogCurrentPage.value = 1
+watch(vendorGroups, (groups) => {
+  if (
+    selectedVendorId.value !== ALL_MODEL_VENDOR_ID
+    && !groups.some(group => group.id === selectedVendorId.value)
+  ) {
+    selectedVendorId.value = ALL_MODEL_VENDOR_ID
+  }
 })
 
-const globalModelsQueryParams = computed(() => ({
-  skip: Math.max(0, (catalogCurrentPage.value - 1) * catalogPageSize.value),
-  limit: catalogPageSize.value,
-  search: searchQuery.value.trim() || undefined,
-}))
-
-let modelSearchDebounceTimer: ReturnType<typeof setTimeout> | null = null
+watch(totalGlobalModels, (total) => {
+  const totalPages = Math.max(1, Math.ceil(total / Math.max(catalogPageSize.value, 1)))
+  if (catalogCurrentPage.value > totalPages) {
+    catalogCurrentPage.value = totalPages
+  }
+})
 
 async function loadGlobalModels(options: { cacheTtlMs?: number } = {}) {
   const requestId = ++globalModelsRequestId
   loading.value = true
   try {
-    const response = await listGlobalModels(globalModelsQueryParams.value, {
+    const response = await listGlobalModels({
+      skip: 0,
+      limit: GLOBAL_MODELS_FETCH_LIMIT,
+      include_model_status: true,
+    }, {
       cacheTtlMs: options.cacheTtlMs ?? 0,
     })
     if (requestId !== globalModelsRequestId) return
 
-    const pageModels = response.models || []
-    const total = typeof response.total === 'number' ? response.total : pageModels.length
-    const totalPages = Math.max(1, Math.ceil(total / Math.max(catalogPageSize.value, 1)))
-    if (total > 0 && catalogCurrentPage.value > totalPages) {
-      catalogCurrentPage.value = totalPages
-      return
-    }
-
-    globalModels.value = pageModels
-    totalGlobalModels.value = total
-    migrateLegacyModelsDevPricingSources(pageModels)
+    const loadedModels = response.models || []
+    globalModels.value = loadedModels
+    migrateLegacyModelsDevPricingSources(loadedModels)
   } catch (err: unknown) {
     if (requestId !== globalModelsRequestId) return
     log.error('加载模型失败:', err)
@@ -974,8 +1078,54 @@ async function toggleModelStatus(model: GlobalModelResponse) {
     await updateGlobalModel(model.id, { is_active: !model.is_active })
     model.is_active = !model.is_active
     success(model.is_active ? t('ui.modelEnabled') : t('ui.modelDisabledda3c032'))
+    invalidateGlobalModelsListCache?.()
+    await loadGlobalModels({ cacheTtlMs: 0 })
   } catch (err: unknown) {
     showError(parseApiError(err, t('ui.operationFailed')), t('ui.operationFailed'))
+  }
+}
+
+async function handleSaveModelStatusConfig(config: ModelStatusBarConfig) {
+  if (savingStatusConfig.value) return
+  savingStatusConfig.value = true
+  try {
+    await updateModelStatusConfig(config)
+    success(t('models.status.configSaved'))
+    invalidateGlobalModelsListCache?.()
+    await loadGlobalModels({ cacheTtlMs: 0 })
+  } catch (err: unknown) {
+    showError(parseApiError(err, t('models.status.configSaveFailed')), t('ui.error'))
+  } finally {
+    savingStatusConfig.value = false
+  }
+}
+
+async function handleResetModelStatus(model: GlobalModelResponse) {
+  if (!model.is_active || resettingStatusModelIds.value.has(model.id)) return
+  const modelId = model.id
+  const modelLabel = model.display_name || model.name
+  const nextPending = new Set(resettingStatusModelIds.value)
+  nextPending.add(modelId)
+  resettingStatusModelIds.value = nextPending
+  try {
+    const result = await resetGlobalModelStatus(modelId)
+    invalidateGlobalModelsListCache?.()
+    if (result.model_status) {
+      const currentRow = globalModels.value.find(item => item.id === modelId)
+      if (currentRow) {
+        currentRow.model_status = result.model_status
+      }
+    }
+    success(t('models.status.resetSuccess', { name: modelLabel }))
+    if (loading.value) {
+      await loadGlobalModels()
+    }
+  } catch (err: unknown) {
+    showError(parseApiError(err, t('models.status.resetFailed')), t('ui.error'))
+  } finally {
+    const cleaned = new Set(resettingStatusModelIds.value)
+    cleaned.delete(modelId)
+    resettingStatusModelIds.value = cleaned
   }
 }
 
@@ -983,22 +1133,9 @@ async function refreshData() {
   await loadGlobalModels()
 }
 
-watch(globalModelsQueryParams, (newParams, oldParams) => {
-  if (modelSearchDebounceTimer) clearTimeout(modelSearchDebounceTimer)
-  const isSearchOnly = newParams.search !== oldParams?.search
-    && newParams.skip === oldParams?.skip
-    && newParams.limit === oldParams?.limit
-  if (isSearchOnly) {
-    modelSearchDebounceTimer = setTimeout(() => {
-      void loadGlobalModels({ cacheTtlMs: GLOBAL_MODELS_LIST_CACHE_TTL_MS })
-    }, 300)
-  } else {
-    void loadGlobalModels({ cacheTtlMs: GLOBAL_MODELS_LIST_CACHE_TTL_MS })
-  }
-}, { immediate: true })
+void loadGlobalModels({ cacheTtlMs: GLOBAL_MODELS_LIST_CACHE_TTL_MS })
 
 onBeforeUnmount(() => {
-  if (modelSearchDebounceTimer) clearTimeout(modelSearchDebounceTimer)
   globalModelsRequestId += 1
   modelSelectionRequestId += 1
   modelProvidersRequestId += 1

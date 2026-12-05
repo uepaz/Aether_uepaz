@@ -536,30 +536,175 @@ async fn overview_memory_legacy_requests_use_existing_key_account_flags() {
 }
 
 #[tokio::test]
-async fn overview_memory_health_does_not_treat_upstream_cancellation_as_client() {
+async fn model_status_timeline_filters_client_errors_and_respects_reset_timestamp() {
     use aether_data_contracts::repository::usage::*;
-    let mut upstream = sample_usage("upstream-cancel", 1_700_000_000);
-    upstream.status = "cancelled".into();
-    upstream.request_metadata =
-        Some(json!({"analytics_failure":{"origin":"upstream","reason":"provider_cancelled"}}));
-    let mut client = upstream.clone();
-    client.request_id = "client-cancel".into();
-    client.request_metadata =
+
+    let base_secs: i64 = 1_700_000_000;
+    let base_ms: u64 = (base_secs as u64) * 1000;
+    let mut pre_reset_fail = sample_usage("pre-reset-fail", base_secs + 60);
+    pre_reset_fail.model = "gpt-4.1".into();
+    pre_reset_fail.status = "failed".into();
+    pre_reset_fail.request_metadata =
+        Some(json!({"analytics_failure":{"origin":"upstream","reason":"provider_error"}}));
+
+    let mut post_reset_ok = sample_usage("post-reset-ok", base_secs + 5 * 3600 + 60);
+    post_reset_ok.model = "gpt-4.1".into();
+    post_reset_ok.status = "completed".into();
+
+    let mut client_cancel = sample_usage("client-cancel", base_secs + 5 * 3600 + 120);
+    client_cancel.model = "gpt-4.1".into();
+    client_cancel.status = "cancelled".into();
+    client_cancel.request_metadata =
         Some(json!({"analytics_failure":{"origin":"client","reason":"downstream_disconnect"}}));
-    let repo = InMemoryUsageReadRepository::seed([upstream, client]);
-    let summary = repo
-        .summarize_health_observations(&HealthObservationQuery {
-            from_unix_ms: 1_700_000_000_000,
-            to_unix_ms: 1_700_000_060_000,
-            object_kind: HealthObservationObjectKind::Model,
-            object_values: None,
-            segments: 4,
+
+    let repo = InMemoryUsageReadRepository::seed([pre_reset_fail, post_reset_ok, client_cancel]);
+
+    let without_reset = repo
+        .summarize_model_status_timeline(&ModelStatusTimelineQuery {
+            from_unix_ms: base_ms,
+            to_unix_ms: base_ms + 6 * 3_600_000,
+            recent_from_unix_ms: base_ms + 5 * 3_600_000,
+            segments: 12,
+            models: vec![ModelStatusQueryTarget {
+                model_name: "gpt-4.1".into(),
+                reset_after_unix_ms: None,
+            }],
         })
         .await
         .unwrap();
-    assert_eq!(summary.overall.request_count, 2);
-    assert_eq!(summary.overall.service_failed_count, 1);
-    assert_eq!(summary.overall.excluded_count, 1);
+    let total_failed: u64 = without_reset.iter().map(|row| row.failed_count).sum();
+    let total_succeeded: u64 = without_reset.iter().map(|row| row.succeeded_count).sum();
+    let recent_succeeded: u64 = without_reset.iter().map(|row| row.recent_succeeded_count).sum();
+    assert_eq!(total_failed, 1);
+    assert_eq!(total_succeeded, 1);
+    assert_eq!(recent_succeeded, 1);
+
+    let after_reset = repo
+        .summarize_model_status_timeline(&ModelStatusTimelineQuery {
+            from_unix_ms: base_ms,
+            to_unix_ms: base_ms + 6 * 3_600_000,
+            recent_from_unix_ms: base_ms + 5 * 3_600_000,
+            segments: 12,
+            models: vec![ModelStatusQueryTarget {
+                model_name: "gpt-4.1".into(),
+                reset_after_unix_ms: Some(base_ms + 3_600_000),
+            }],
+        })
+        .await
+        .unwrap();
+    let reset_failed: u64 = after_reset.iter().map(|row| row.failed_count).sum();
+    let reset_succeeded: u64 = after_reset.iter().map(|row| row.succeeded_count).sum();
+    assert_eq!(reset_failed, 0);
+    assert_eq!(reset_succeeded, 1);
+}
+
+#[tokio::test]
+async fn model_status_timeline_tracks_consecutive_failures_across_segments_and_resets_on_success() {
+    use aether_data_contracts::repository::usage::*;
+
+    let base_secs: i64 = 1_700_000_000;
+    let base_ms: u64 = (base_secs as u64) * 1000;
+    let mut rows = Vec::new();
+
+    // Segment 0: 5 failures, 1 success, 4 failures => max consecutive = 5, trailing streak = 4
+    for i in 0..5 {
+        let mut fail = sample_usage(&format!("seg0-fail-a-{i}"), base_secs + 10 + i);
+        fail.model = "gpt-4.1".into();
+        fail.status = "failed".into();
+        rows.push(fail);
+    }
+    let mut ok = sample_usage("seg0-ok", base_secs + 100);
+    ok.model = "gpt-4.1".into();
+    ok.status = "completed".into();
+    rows.push(ok);
+    for i in 0..4 {
+        let mut fail = sample_usage(&format!("seg0-fail-b-{i}"), base_secs + 200 + i);
+        fail.model = "gpt-4.1".into();
+        fail.status = "failed".into();
+        rows.push(fail);
+    }
+
+    // Segment 1 (offset 1800s): 6 more consecutive failures => streak reaches 10!
+    for i in 0..6 {
+        let mut fail = sample_usage(&format!("seg1-fail-{i}"), base_secs + 1810 + i);
+        fail.model = "gpt-4.1".into();
+        fail.status = "failed".into();
+        rows.push(fail);
+    }
+
+    // Client error in the middle should not break or inflate the streak
+    let mut client_err = sample_usage("seg1-client-err", base_secs + 1812);
+    client_err.model = "gpt-4.1".into();
+    client_err.status = "cancelled".into();
+    client_err.request_metadata =
+        Some(json!({"analytics_failure":{"origin":"client","reason":"downstream_disconnect"}}));
+    rows.push(client_err);
+
+    // HTTP 503 candidate_list_empty (e.g. wrong protocol for model) should also be excluded
+    let mut candidate_empty_snapshot = sample_usage("seg1-candidate-empty-1", base_secs + 1813);
+    candidate_empty_snapshot.model = "gpt-4.1".into();
+    candidate_empty_snapshot.status = "failed".into();
+    candidate_empty_snapshot.status_code = Some(503);
+    candidate_empty_snapshot.local_execution_runtime_miss_reason =
+        Some("candidate_list_empty".into());
+    rows.push(candidate_empty_snapshot);
+
+    let mut candidate_empty_meta = sample_usage("seg1-candidate-empty-2", base_secs + 1814);
+    candidate_empty_meta.model = "gpt-4.1".into();
+    candidate_empty_meta.status = "failed".into();
+    candidate_empty_meta.status_code = Some(503);
+    candidate_empty_meta.request_metadata =
+        Some(json!({"local_execution_runtime_miss_reason":"candidate_list_empty"}));
+    rows.push(candidate_empty_meta);
+
+    let repo = InMemoryUsageReadRepository::seed(rows.clone());
+    let summary = repo
+        .summarize_model_status_timeline(&ModelStatusTimelineQuery {
+            from_unix_ms: base_ms,
+            to_unix_ms: base_ms + 6 * 3_600_000,
+            recent_from_unix_ms: base_ms + 5 * 3_600_000,
+            segments: 12,
+            models: vec![ModelStatusQueryTarget {
+                model_name: "gpt-4.1".into(),
+                reset_after_unix_ms: None,
+            }],
+        })
+        .await
+        .unwrap();
+
+    let seg0 = summary.iter().find(|r| r.segment == 0).unwrap();
+    let seg1 = summary.iter().find(|r| r.segment == 1).unwrap();
+    assert_eq!(seg0.failed_count, 9);
+    assert_eq!(seg0.succeeded_count, 1);
+    assert_eq!(seg0.max_consecutive_failures, 5);
+    assert_eq!(seg0.trailing_consecutive_failures, 4);
+    assert_eq!(seg1.failed_count, 6);
+    assert_eq!(seg1.succeeded_count, 0);
+    assert_eq!(seg1.max_consecutive_failures, 10);
+    assert_eq!(seg1.trailing_consecutive_failures, 10);
+
+    // Same segment recovers after reaching 10 consecutive failures: max stays 10, trailing resets to 0
+    let mut recovered_ok = sample_usage("seg1-recovered-ok", base_secs + 1900);
+    recovered_ok.model = "gpt-4.1".into();
+    recovered_ok.status = "completed".into();
+    rows.push(recovered_ok);
+    let recovered_repo = InMemoryUsageReadRepository::seed(rows);
+    let recovered_summary = recovered_repo
+        .summarize_model_status_timeline(&ModelStatusTimelineQuery {
+            from_unix_ms: base_ms,
+            to_unix_ms: base_ms + 6 * 3_600_000,
+            recent_from_unix_ms: base_ms + 5 * 3_600_000,
+            segments: 12,
+            models: vec![ModelStatusQueryTarget {
+                model_name: "gpt-4.1".into(),
+                reset_after_unix_ms: None,
+            }],
+        })
+        .await
+        .unwrap();
+    let recovered_seg1 = recovered_summary.iter().find(|r| r.segment == 1).unwrap();
+    assert_eq!(recovered_seg1.max_consecutive_failures, 10);
+    assert_eq!(recovered_seg1.trailing_consecutive_failures, 0);
 }
 
 fn sample_usage(request_id: &str, created_at_unix_ms: i64) -> StoredRequestUsageAudit {
@@ -3595,82 +3740,5 @@ async fn future_dashboard_summary_streak_uses_local_days_before_heatmap_truncati
     assert_eq!(
         summary.activity_days.last().unwrap().date,
         today.pred_opt().unwrap().to_string()
-    );
-}
-
-/// 回归测试：健康监控时间线条必须覆盖完整回溯窗口。
-///
-/// 历史缺陷：时间线条此前是用"最近 N 条事件样本"在内存里分桶，
-/// 于是 6 小时内请求数超过 N 的模型，早期时段会被判成"无请求"（灰条），
-/// 与卡片头部的全窗口请求数自相矛盾。这里验证聚合直接按全窗口分桶，不受样本条数影响。
-#[tokio::test]
-async fn usage_health_timeline_covers_full_window_regardless_of_sample_size() {
-    use aether_data_contracts::repository::usage::{
-        UsageHealthTimelineGroupBy, UsageHealthTimelineQuery,
-    };
-
-    let segments = 60u32;
-    let window_secs = 6 * 3600u64; // 6 小时回溯窗口
-    let now = 1_800_000_000u64;
-    let since = now - window_secs;
-    // 265 次请求均匀铺满整个窗口，远多于旧的默认样本上限（60/100 条）。
-    let rows = (0..265u64)
-        .map(|index| {
-            let at = since + index * window_secs / 265;
-            let mut usage = sample_usage(&format!("health-timeline-{index}"), at as i64);
-            usage.model = "deepseek-v4.1-flash".to_string();
-            usage.provider_name = "codebuddy2api".to_string();
-            usage
-        })
-        .collect::<Vec<_>>();
-    let repo = InMemoryUsageReadRepository::seed(rows);
-
-    let buckets = repo
-        .aggregate_usage_health_timeline(&UsageHealthTimelineQuery {
-            created_from_unix_secs: since,
-            created_until_unix_secs: now,
-            group_by: UsageHealthTimelineGroupBy::Model,
-            group_values: vec!["deepseek-v4.1-flash".to_string()],
-            provider_name: None,
-            model: None,
-            api_format: None,
-            segments,
-            exclude_status_codes: vec![499],
-        })
-        .await
-        .unwrap();
-
-    // 全窗口分桶：几乎每一段都应有样本，总请求数必须等于窗口内的全部请求。
-    assert!(
-        buckets.len() >= (segments as usize) - 1,
-        "时间线应覆盖整个窗口，实际只有 {} 段有数据",
-        buckets.len()
-    );
-    let total_requests: u64 = buckets.iter().map(|row| row.request_count).sum();
-    assert_eq!(total_requests, 265);
-    assert!(buckets.iter().all(|row| row.segment_idx < segments));
-    assert!(buckets
-        .iter()
-        .all(|row| row.success_count == row.request_count));
-
-    // 按提供商维度聚合时，同一批请求应落在同一个分组键下。
-    let provider_buckets = repo
-        .aggregate_usage_health_timeline(&UsageHealthTimelineQuery {
-            created_from_unix_secs: since,
-            created_until_unix_secs: now,
-            group_by: UsageHealthTimelineGroupBy::Provider,
-            group_values: vec!["codebuddy2api".to_string()],
-            provider_name: None,
-            model: None,
-            api_format: None,
-            segments,
-            exclude_status_codes: vec![499],
-        })
-        .await
-        .unwrap();
-    let provider_total: u64 = provider_buckets.iter().map(|row| row.request_count).sum();
-    assert_eq!(
-        provider_total, total_requests,
-        "唯一提供商下的模型与提供商自身必须看到同一批请求"
     );
 }

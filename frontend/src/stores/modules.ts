@@ -58,8 +58,7 @@ export const useModuleStore = defineStore('modules', () => {
         loaded.value = true
         return nextModules
       } catch (err: unknown) {
-        // 监控及远程控制许可无法确认时，不继续展示页面或保持远程连接。
-        delete modules.value.health_monitor
+        // 远程控制许可无法确认时，不继续展示页面或保持远程连接。
         delete modules.value.vscodex
         log.error('Failed to fetch modules status', err)
         error.value = parseApiError(err, '获取模块状态失败')
@@ -93,10 +92,6 @@ export const useModuleStore = defineStore('modules', () => {
   function isActive(moduleName: string): boolean {
     return modules.value[moduleName]?.active ?? false
   }
-
-  const adminHealthMonitorActive = computed(() =>
-    isActive('health_monitor') && modules.value.health_monitor?.visibility?.admin_enabled !== false
-  )
 
   /**
    * 设置模块启用状态
@@ -157,7 +152,6 @@ export const useModuleStore = defineStore('modules', () => {
     isAvailable,
     isEnabled,
     isActive,
-    adminHealthMonitorActive,
     setEnabled,
     availableAdminMenuItems,
     availableAdminMenuItemsByGroup,

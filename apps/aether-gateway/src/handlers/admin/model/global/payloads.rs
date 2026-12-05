@@ -34,6 +34,7 @@ pub(crate) async fn build_admin_global_models_payload(
     limit: usize,
     is_active: Option<bool>,
     search: Option<String>,
+    include_model_status: bool,
 ) -> Option<serde_json::Value> {
     if !state.has_global_model_data_reader() {
         return None;
@@ -54,9 +55,36 @@ pub(crate) async fn build_admin_global_models_payload(
             .cmp(&right.name)
             .then_with(|| left.id.cmp(&right.id))
     });
+    let mut status_by_id = if include_model_status {
+        let status_targets = models
+            .iter()
+            .map(|model| crate::handlers::shared::model_status::ModelStatusTarget {
+                id: &model.id,
+                name: &model.name,
+                is_active: model.is_active,
+                config: model.config.as_ref(),
+            })
+            .collect::<Vec<_>>();
+        crate::handlers::shared::model_status::build_models_runtime_status_map(
+            state.app(),
+            &status_targets,
+            true,
+        )
+        .await
+    } else {
+        std::collections::BTreeMap::new()
+    };
     let mut payload_models = Vec::with_capacity(models.len());
     for model in models {
-        payload_models.push(build_admin_global_model_response(&model, now_unix_secs));
+        let mut item = build_admin_global_model_response(&model, now_unix_secs);
+        if include_model_status {
+            if let (Some(object), Some(model_status)) =
+                (item.as_object_mut(), status_by_id.remove(&model.id))
+            {
+                object.insert("model_status".to_string(), model_status);
+            }
+        }
+        payload_models.push(item);
     }
     Some(json!({
         "models": payload_models,

@@ -1,5 +1,5 @@
 import client from '../client'
-import { buildCacheKey, cachedRequest, dedupedRequest } from '@/utils/cache'
+import cache, { buildCacheKey, cachedRequest, dedupedRequest } from '@/utils/cache'
 import type {
   GlobalModelCreate,
   GlobalModelUpdate,
@@ -8,6 +8,8 @@ import type {
   GlobalModelListResponse,
   ModelCatalogProviderDetail,
   ModelRoutingPreviewResponse,
+  ModelStatusBarConfig,
+  ModelStatusResetResponse,
 } from './types'
 
 // 重新导出路由相关类型供外部使用
@@ -27,11 +29,16 @@ interface GlobalModelListOptions {
   cacheTtlMs?: number
 }
 
+export function invalidateGlobalModelsListCache(): void {
+  cache.deleteByPrefix('global-models:list')
+}
+
 export async function getGlobalModels(params?: {
   skip?: number
   limit?: number
   is_active?: boolean
   search?: string
+  include_model_status?: boolean
 }, options: GlobalModelListOptions = {}): Promise<GlobalModelListResponse> {
   const cacheTtlMs = options.cacheTtlMs ?? 0
   const key = buildCacheKey('global-models:list', params as Record<string, unknown> | undefined)
@@ -60,6 +67,7 @@ export async function getGlobalModel(id: string): Promise<GlobalModelWithStats> 
  */
 export async function createGlobalModel(data: GlobalModelCreate): Promise<GlobalModelResponse> {
   const response = await client.post<GlobalModelResponse>('/api/admin/models/global', data)
+  invalidateGlobalModelsListCache()
   return response.data
 }
 
@@ -71,6 +79,7 @@ export async function updateGlobalModel(
   data: GlobalModelUpdate
 ): Promise<GlobalModelResponse> {
   const response = await client.patch<GlobalModelResponse>(`/api/admin/models/global/${id}`, data)
+  invalidateGlobalModelsListCache()
   return response.data
 }
 
@@ -82,6 +91,7 @@ export async function deleteGlobalModel(
   force: boolean = false
 ): Promise<void> {
   await client.delete(`/api/admin/models/global/${id}`, { params: { force } })
+  invalidateGlobalModelsListCache()
 }
 
 /**
@@ -91,6 +101,7 @@ export async function batchDeleteGlobalModels(
   ids: string[]
 ): Promise<{ success_count: number; failed: Array<{ id: string; error: string }> }> {
   const response = await client.post<{ success_count: number; failed: Array<{ id: string; error: string }> }>('/api/admin/models/global/batch-delete', { ids })
+  invalidateGlobalModelsListCache()
   return response.data
 }
 
@@ -155,5 +166,32 @@ export async function getGlobalModelRoutingPreview(
   const response = await client.get<ModelRoutingPreviewResponse>(
     `/api/admin/models/global/${globalModelId}/routing`
   )
+  return response.data
+}
+
+/**
+ * 更新全局模型状态迷你条配置（时间窗口与格数）
+ */
+export async function updateModelStatusConfig(
+  data: ModelStatusBarConfig
+): Promise<ModelStatusBarConfig> {
+  const response = await client.put<ModelStatusBarConfig>(
+    '/api/admin/models/global/status-config',
+    data
+  )
+  invalidateGlobalModelsListCache()
+  return response.data
+}
+
+/**
+ * 一键重置指定全局模型的运行状态为全绿
+ */
+export async function resetGlobalModelStatus(
+  globalModelId: string
+): Promise<ModelStatusResetResponse> {
+  const response = await client.post<ModelStatusResetResponse>(
+    `/api/admin/models/global/${globalModelId}/reset-status`
+  )
+  invalidateGlobalModelsListCache()
   return response.data
 }

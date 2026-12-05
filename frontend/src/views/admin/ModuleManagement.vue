@@ -148,14 +148,14 @@
             </div>
             <div class="flex-1 min-w-0 pt-1 pr-8">
               <h4 class="break-words font-semibold text-base">
-                {{ module.name === 'health_monitor' ? t('nav.healthMonitor') : module.display_name }}
+                {{ module.display_name }}
               </h4>
             </div>
           </div>
 
           <!-- 描述 -->
           <p class="text-sm text-muted-foreground leading-relaxed line-clamp-2 min-h-[2.5rem]">
-            {{ module.name === 'health_monitor' ? t('healthMonitor.module.description') : module.description }}
+            {{ module.description }}
           </p>
 
           <p
@@ -198,7 +198,7 @@
               </div>
             </div>
             <Button
-              v-if="module.admin_route || module.name === 'health_monitor'"
+              v-if="module.admin_route"
               variant="outline"
               size="sm"
               class="shrink-0 gap-1.5"
@@ -233,7 +233,6 @@
         </p>
       </div>
     </div>
-    <HealthMonitorConfigDialog v-model="healthConfigOpen" />
   </PageContainer>
 </template>
 
@@ -262,7 +261,6 @@ import { BUILTIN_TOOLS } from '@/config/builtin-tools'
 import { log } from '@/utils/logger'
 import { getErrorMessage } from '@/types/api-error'
 import { modulesApi, type ModuleStatus } from '@/api/modules'
-import HealthMonitorConfigDialog from './modules/HealthMonitorConfigDialog.vue'
 
 const router = useRouter()
 const { success, error } = useToast()
@@ -270,10 +268,8 @@ const { t } = useI18n()
 const moduleStore = useModuleStore()
 
 const loading = ref(false)
-const healthConfigOpen = ref(false)
 function configureModule(module: ModuleStatus) {
-  if (module.name === 'health_monitor') healthConfigOpen.value = true
-  else if (module.admin_route) void router.push(module.admin_route)
+  if (module.admin_route) void router.push(module.admin_route)
 }
 const toggling = ref<Record<string, boolean>>({})
 const searchQuery = ref('')

@@ -3,12 +3,6 @@ import { view } from './helpers'
 
 export const publicRoutes: RouteRecordRaw[] = [
   {
-    path: '/status',
-    name: 'PublicStatus',
-    component: view(() => import('@/views/public/Status.vue')),
-    meta: { requiresAuth: false, module: 'health_monitor' }
-  },
-  {
     path: '/',
     name: 'Home',
     component: view(() => import('@/views/public/Home.vue')),

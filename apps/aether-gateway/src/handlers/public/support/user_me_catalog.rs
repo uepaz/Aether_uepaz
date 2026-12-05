@@ -53,7 +53,9 @@ fn build_users_me_available_model_payload(
     })
 }
 
-fn parse_users_me_available_models_query(query: Option<&str>) -> (usize, usize, Option<String>) {
+fn parse_users_me_available_models_query(
+    query: Option<&str>,
+) -> (usize, usize, Option<String>, bool) {
     let skip = query_param_value(query, "skip")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
@@ -62,7 +64,9 @@ fn parse_users_me_available_models_query(query: Option<&str>) -> (usize, usize, 
         .filter(|value| (1..=1000).contains(value))
         .unwrap_or(100);
     let search = query_param_value(query, "search");
-    (skip, limit, search)
+    let include_model_status = query_param_value(query, "include_model_status")
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    (skip, limit, search, include_model_status)
 }
 
 fn users_me_allowed_provider_names(
@@ -161,7 +165,7 @@ pub(super) async fn handle_users_me_available_models(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let (skip, limit, search) =
+    let (skip, limit, search, include_model_status) =
         parse_users_me_available_models_query(request_context.request_query_string.as_deref());
 
     let effective_policies = if auth.user.role.eq_ignore_ascii_case("admin") {
@@ -286,11 +290,43 @@ pub(super) async fn handle_users_me_available_models(
         StoredPublicGlobalModelPage { items, total }
     };
 
+    let mut status_by_id = if include_model_status {
+        let status_targets = page
+            .items
+            .iter()
+            .map(|model| crate::handlers::shared::model_status::ModelStatusTarget {
+                id: &model.id,
+                name: &model.name,
+                is_active: model.is_active,
+                config: model.config.as_ref(),
+            })
+            .collect::<Vec<_>>();
+        crate::handlers::shared::model_status::build_models_runtime_status_map(
+            state,
+            &status_targets,
+            false,
+        )
+        .await
+    } else {
+        BTreeMap::new()
+    };
+
     Json(json!({
         "models": page
             .items
             .into_iter()
-            .map(|model| build_users_me_available_model_payload(model, hide_mapping_config))
+            .map(|model| {
+                let model_id = model.id.clone();
+                let mut payload = build_users_me_available_model_payload(model, hide_mapping_config);
+                if include_model_status {
+                    if let (Some(object), Some(model_status)) =
+                        (payload.as_object_mut(), status_by_id.remove(&model_id))
+                    {
+                        object.insert("model_status".to_string(), model_status);
+                    }
+                }
+                payload
+            })
             .collect::<Vec<_>>(),
         "total": page.total,
     }))

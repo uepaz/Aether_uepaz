@@ -32,6 +32,47 @@ import {
 // 当前登录用户的 token（用于判断角色）
 let currentUserToken: string | null = null
 
+let mockModelStatusConfig = { lookback_hours: 6, segments: 12 }
+
+function buildMockModelStatus(isActive: boolean, includeAdminDetails: boolean) {
+  const now = Date.now()
+  const { lookback_hours, segments } = mockModelStatusConfig
+  const windowMs = lookback_hours * 3_600_000
+  const fromMs = now - windowMs
+  const widthMs = Math.max(1, Math.ceil(windowMs / segments))
+  const status = isActive ? 'healthy' : 'disabled'
+  const buckets = Array.from({ length: segments }, (_, index) => {
+    const bucketFrom = fromMs + index * widthMs
+    const bucketTo = Math.min(now, bucketFrom + widthMs)
+    return {
+      status,
+      from_unix_ms: bucketFrom,
+      to_unix_ms: bucketTo,
+      has_traffic: false,
+      success_rate: null,
+      avg_latency_ms: null,
+      ...(includeAdminDetails ? { request_count: 0, failed_count: 0 } : {}),
+    }
+  })
+  return {
+    status,
+    lookback_hours,
+    segments,
+    has_traffic: false,
+    success_rate: null,
+    avg_latency_ms: null,
+    ...(includeAdminDetails
+      ? {
+          request_count: 0,
+          failed_count: 0,
+          unavailable_reason: null,
+          reset_at_unix_ms: null,
+        }
+      : {}),
+    buckets,
+  }
+}
+
 // 模拟网络延迟
 function delay(ms: number = 150): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms + Math.random() * 200))
@@ -99,543 +140,6 @@ const MOCK_ANNOUNCEMENTS = [
     is_read: true
   }
 ]
-
-// 生成模拟健康事件
-// status: success(绿), failed(红), skipped(黄)
-// 无事件的时间段会显示为灰色
-function generateHealthEvents(
-  count: number,
-  successRate: number,
-  failRate: number,
-  _skipRate: number,
-  baseLatency: number,
-  latencyVariance: number
-) {
-  const events = []
-  const now = Date.now()
-  // 6小时内随机分布事件，留一些空白时段（灰色）
-  const timeSpan = 6 * 60 * 60 * 1000
-  // skipRate 由 1 - successRate - failRate 隐含计算
-  for (let i = 0; i < count; i++) {
-    const rand = Math.random()
-    let status: string
-    let statusCode: number
-    if (rand < successRate) {
-      status = 'success'
-      statusCode = 200
-    } else if (rand < successRate + failRate) {
-      status = 'failed'
-      statusCode = [500, 502, 503, 429, 400][Math.floor(Math.random() * 5)]
-    } else {
-      status = 'skipped'
-      statusCode = 0
-    }
-    events.push({
-      timestamp: new Date(now - Math.random() * timeSpan).toISOString(),
-      status,
-      status_code: statusCode,
-      latency_ms: Math.round(baseLatency + Math.random() * latencyVariance),
-      error_type: status === 'failed' ? ['RateLimitError', 'TimeoutError', 'ServerError'][Math.floor(Math.random() * 3)] : undefined
-    })
-  }
-  // 按时间排序
-  return events.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
-}
-
-function generateHealthTimeline(
-  healthyRate: number,
-  warningRate: number,
-  segments = 60
-) {
-  return Array.from({ length: segments }, () => {
-    const rand = Math.random()
-    if (rand < healthyRate) return 'healthy'
-    if (rand < healthyRate + warningRate) return 'warning'
-    if (rand < 0.96) return 'unknown'
-    return 'unhealthy'
-  })
-}
-
-function generateHealthTimelineDetails(
-  timeline: string[],
-  avgLatencyMs: number | null,
-  avgFirstByteMs: number | null,
-  avgTps: number | null,
-  rangeStart = Date.now() - 6 * 60 * 60 * 1000,
-  rangeEnd = Date.now()
-) {
-  const safeRange = Math.max(rangeEnd - rangeStart, 1)
-  const interval = safeRange / Math.max(timeline.length, 1)
-  return timeline.map((status, index) => {
-    const totalAttempts = status === 'unknown' ? 0 : 3 + (index % 6)
-    const successRate = status === 'healthy'
-      ? 0.98
-      : status === 'warning'
-        ? 0.84
-        : status === 'unhealthy'
-          ? 0.42
-          : null
-    const successCount = successRate == null ? 0 : Math.round(totalAttempts * successRate)
-    const failedCount = successRate == null ? 0 : Math.max(totalAttempts - successCount, 0)
-    const latencyFactor = status === 'warning' ? 1.25 : status === 'unhealthy' ? 1.7 : 1
-    return {
-      segment_index: index,
-      status,
-      time_range_start: new Date(rangeStart + index * interval).toISOString(),
-      time_range_end: new Date(rangeStart + (index + 1) * interval).toISOString(),
-      total_attempts: totalAttempts,
-      success_count: successCount,
-      failed_count: failedCount,
-      success_rate: successRate,
-      avg_latency_ms: avgLatencyMs == null || totalAttempts === 0
-        ? null
-        : Math.round(avgLatencyMs * latencyFactor),
-      avg_first_byte_ms: avgFirstByteMs == null || totalAttempts === 0
-        ? null
-        : Math.round(avgFirstByteMs * latencyFactor),
-      avg_tps: avgTps == null || totalAttempts === 0
-        ? null
-        : Number((avgTps / latencyFactor).toFixed(1))
-    }
-  })
-}
-
-function withHealthTimelineDetails<T extends {
-  timeline?: string[]
-  time_range_start?: string
-  time_range_end?: string
-  avg_latency_ms?: number | null
-  avg_first_byte_ms?: number | null
-  avg_tps?: number | null
-}>(item: T) {
-  const rangeStart = item.time_range_start
-    ? new Date(item.time_range_start).getTime()
-    : Date.now() - 6 * 60 * 60 * 1000
-  const rangeEnd = item.time_range_end
-    ? new Date(item.time_range_end).getTime()
-    : Date.now()
-  return {
-    ...item,
-    timeline_details: generateHealthTimelineDetails(
-      item.timeline || [],
-      item.avg_latency_ms ?? null,
-      item.avg_first_byte_ms ?? null,
-      item.avg_tps ?? null,
-      rangeStart,
-      rangeEnd
-    )
-  }
-}
-
-// Mock 端点健康数据
-// 注意：success_rate 使用 0-1 之间的小数，前端会乘以 100 显示为百分比
-// 事件的成功/失败/跳过比例必须与 success_rate 保持一致
-// 覆盖所有 API 格式：claude, claude_cli, openai, openai_responses, gemini, gemini_cli
-const MOCK_ENDPOINT_STATUS = {
-  generated_at: new Date().toISOString(),
-  formats: [
-    {
-      api_format: 'claude:messages',
-      api_path: '/v1/messages',
-      total_attempts: 2580,
-      success_count: 2540,
-      failed_count: 30,
-      skipped_count: 10,
-      success_rate: 0.984,
-      avg_latency_ms: 920,
-      avg_first_byte_ms: 148,
-      avg_tps: 92.4,
-      provider_count: 2,
-      key_count: 4,
-      last_event_at: new Date().toISOString(),
-      // 98.4% 成功率：successRate=0.984, failRate=0.012, skipRate=0.004
-      events: generateHealthEvents(80, 0.984, 0.012, 0.004, 900, 500),
-      timeline: generateHealthTimeline(0.9, 0.06, 60),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    },
-    {
-      api_format: 'claude:messages',
-      api_path: '/v1/messages',
-      total_attempts: 1890,
-      success_count: 1780,
-      failed_count: 85,
-      skipped_count: 25,
-      success_rate: 0.942,
-      avg_latency_ms: 1280,
-      avg_first_byte_ms: 232,
-      avg_tps: 71.5,
-      provider_count: 5,
-      key_count: 9,
-      last_event_at: new Date().toISOString(),
-      // 94.2% 成功率：successRate=0.942, failRate=0.045, skipRate=0.013
-      events: generateHealthEvents(120, 0.942, 0.045, 0.013, 1200, 800),
-      timeline: generateHealthTimeline(0.78, 0.14, 60),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    },
-    {
-      api_format: 'gemini:generate_content',
-      api_path: '/v1beta/models',
-      total_attempts: 890,
-      success_count: 890,
-      failed_count: 0,
-      skipped_count: 0,
-      success_rate: 1.0,
-      avg_latency_ms: 410,
-      avg_first_byte_ms: 92,
-      avg_tps: 118.2,
-      provider_count: 3,
-      key_count: 3,
-      last_event_at: new Date().toISOString(),
-      // 100% 成功率：全部成功
-      events: generateHealthEvents(45, 1.0, 0, 0, 400, 200),
-      timeline: generateHealthTimeline(0.96, 0.02, 60),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    },
-    {
-      api_format: 'gemini:generate_content',
-      api_path: '/v1beta/models',
-      total_attempts: 456,
-      success_count: 450,
-      failed_count: 4,
-      skipped_count: 2,
-      success_rate: 0.987,
-      avg_latency_ms: 520,
-      avg_first_byte_ms: 110,
-      avg_tps: 102.7,
-      provider_count: 3,
-      key_count: 3,
-      last_event_at: new Date().toISOString(),
-      // 98.7% 成功率：successRate=0.987, failRate=0.009, skipRate=0.004
-      events: generateHealthEvents(25, 0.987, 0.009, 0.004, 500, 300),
-      timeline: generateHealthTimeline(0.9, 0.06, 60),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    },
-    {
-      api_format: 'openai:chat',
-      api_path: '/v1/chat/completions',
-      total_attempts: 1560,
-      success_count: 1520,
-      failed_count: 35,
-      skipped_count: 5,
-      success_rate: 0.974,
-      avg_latency_ms: 760,
-      avg_first_byte_ms: 138,
-      avg_tps: 88.9,
-      provider_count: 1,
-      key_count: 2,
-      last_event_at: new Date().toISOString(),
-      // 97.4% 成功率：successRate=0.974, failRate=0.022, skipRate=0.004
-      events: generateHealthEvents(60, 0.974, 0.022, 0.004, 700, 400),
-      timeline: generateHealthTimeline(0.86, 0.09, 60),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    },
-    {
-      api_format: 'openai:responses',
-      api_path: '/v1/responses',
-      total_attempts: 2340,
-      success_count: 2200,
-      failed_count: 100,
-      skipped_count: 40,
-      success_rate: 0.940,
-      avg_latency_ms: 980,
-      avg_first_byte_ms: 185,
-      avg_tps: 64.3,
-      provider_count: 4,
-      key_count: 5,
-      last_event_at: new Date().toISOString(),
-      // 94.0% 成功率：successRate=0.940, failRate=0.043, skipRate=0.017
-      events: generateHealthEvents(100, 0.940, 0.043, 0.017, 800, 600),
-      timeline: generateHealthTimeline(0.76, 0.14, 60),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    },
-    {
-      api_format: 'openai:embedding',
-      api_path: '/v1/embeddings',
-      total_attempts: 620,
-      success_count: 612,
-      failed_count: 6,
-      skipped_count: 2,
-      success_rate: 0.987,
-      avg_latency_ms: 330,
-      avg_first_byte_ms: 72,
-      avg_tps: 0,
-      provider_count: 1,
-      key_count: 1,
-      last_event_at: new Date().toISOString(),
-      events: generateHealthEvents(40, 0.987, 0.01, 0.003, 320, 140),
-      timeline: generateHealthTimeline(0.92, 0.05, 60),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    }
-  ]
-}
-
-const MOCK_MODEL_STATUS = {
-  generated_at: new Date().toISOString(),
-  models: [
-    {
-      model: 'gpt-5.5',
-      display_name: 'gpt-5.5',
-      total_attempts: 2021,
-      success_count: 2000,
-      failed_count: 21,
-      success_rate: 0.9896,
-      avg_latency_ms: 1736,
-      avg_first_byte_ms: 176,
-      avg_tps: 84.6,
-      provider_count: 3,
-      last_event_at: new Date().toISOString(),
-      events: generateHealthEvents(60, 0.989, 0.008, 0.003, 1600, 460),
-      timeline: generateHealthTimeline(0.9, 0.05),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    },
-    {
-      model: 'claude-sonnet-4-5-20250929',
-      display_name: 'Claude Sonnet 4.5',
-      total_attempts: 1684,
-      success_count: 1642,
-      failed_count: 42,
-      success_rate: 0.9751,
-      avg_latency_ms: 1280,
-      avg_first_byte_ms: 221,
-      avg_tps: 76.2,
-      provider_count: 2,
-      last_event_at: new Date().toISOString(),
-      events: generateHealthEvents(60, 0.975, 0.02, 0.005, 1200, 520),
-      timeline: generateHealthTimeline(0.84, 0.09),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    },
-    {
-      model: 'gemini-3-pro-preview',
-      display_name: 'Gemini 3 Pro Preview',
-      total_attempts: 932,
-      success_count: 887,
-      failed_count: 45,
-      success_rate: 0.9517,
-      avg_latency_ms: 940,
-      avg_first_byte_ms: 184,
-      avg_tps: 101.8,
-      provider_count: 2,
-      last_event_at: new Date().toISOString(),
-      events: generateHealthEvents(55, 0.952, 0.04, 0.008, 860, 300),
-      timeline: generateHealthTimeline(0.78, 0.14),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    },
-    {
-      model: 'gpt-5.1-codex-mini',
-      display_name: 'gpt-5.1-codex-mini',
-      total_attempts: 418,
-      success_count: 349,
-      failed_count: 69,
-      success_rate: 0.835,
-      avg_latency_ms: 2310,
-      avg_first_byte_ms: 420,
-      avg_tps: 38.4,
-      provider_count: 1,
-      last_event_at: new Date().toISOString(),
-      events: generateHealthEvents(45, 0.835, 0.145, 0.02, 2200, 780),
-      timeline: generateHealthTimeline(0.58, 0.24),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString()
-    }
-  ]
-}
-
-const MOCK_PROVIDER_HEALTH_STATUS = {
-  generated_at: new Date().toISOString(),
-  providers: [
-    {
-      provider_id: 'provider-001',
-      provider_name: 'OpenAI Official',
-      provider_type: 'codex',
-      is_active: true,
-      total_attempts: 2021,
-      success_count: 2000,
-      failed_count: 21,
-      success_rate: 0.9896,
-      avg_latency_ms: 1736,
-      avg_first_byte_ms: 176,
-      avg_tps: 84.6,
-      model_count: 2,
-      last_event_at: new Date().toISOString(),
-      timeline: generateHealthTimeline(0.9, 0.05),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString(),
-      models: [MOCK_MODEL_STATUS.models[0], MOCK_MODEL_STATUS.models[3]]
-    },
-    {
-      provider_id: 'provider-002',
-      provider_name: 'Anthropic Official',
-      provider_type: 'claude_code',
-      is_active: true,
-      total_attempts: 1684,
-      success_count: 1642,
-      failed_count: 42,
-      success_rate: 0.9751,
-      avg_latency_ms: 1280,
-      avg_first_byte_ms: 221,
-      avg_tps: 76.2,
-      model_count: 1,
-      last_event_at: new Date().toISOString(),
-      timeline: generateHealthTimeline(0.84, 0.09),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString(),
-      models: [MOCK_MODEL_STATUS.models[1]]
-    },
-    {
-      provider_id: 'provider-003',
-      provider_name: 'Google AI',
-      provider_type: 'gemini_cli',
-      is_active: true,
-      total_attempts: 932,
-      success_count: 887,
-      failed_count: 45,
-      success_rate: 0.9517,
-      avg_latency_ms: 940,
-      avg_first_byte_ms: 184,
-      avg_tps: 101.8,
-      model_count: 1,
-      last_event_at: new Date().toISOString(),
-      timeline: generateHealthTimeline(0.78, 0.14),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString(),
-      models: [MOCK_MODEL_STATUS.models[2]]
-    },
-    {
-      provider_id: 'provider-004',
-      provider_name: 'AWS Bedrock',
-      provider_type: 'custom',
-      is_active: true,
-      total_attempts: 0,
-      success_count: 0,
-      failed_count: 0,
-      success_rate: 1,
-      avg_latency_ms: null,
-      avg_first_byte_ms: null,
-      avg_tps: null,
-      model_count: 0,
-      last_event_at: null,
-      timeline: Array.from({ length: 60 }, () => 'unknown'),
-      time_range_start: new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString(),
-      time_range_end: new Date().toISOString(),
-      models: []
-    }
-  ]
-}
-
-function mockApiFormatDisplayName(apiFormat: string) {
-  const labels: Record<string, string> = {
-    'claude:messages': 'Claude Messages',
-    'gemini:generate_content': 'Gemini Generate Content',
-    'gemini:interactions': 'Gemini Interactions',
-    'openai:chat': 'OpenAI Chat',
-    'openai:embedding': 'OpenAI Embedding'
-  }
-  return labels[apiFormat] || apiFormat
-}
-
-function relatedEndpointMonitor(format: typeof MOCK_ENDPOINT_STATUS.formats[number]) {
-  const detailed = withHealthTimelineDetails(format)
-  return {
-    kind: 'endpoint',
-    key: format.api_format,
-    display_name: mockApiFormatDisplayName(format.api_format),
-    meta_text: format.api_path,
-    total_attempts: format.total_attempts,
-    success_count: format.success_count,
-    failed_count: format.failed_count,
-    success_rate: format.success_rate,
-    avg_latency_ms: format.avg_latency_ms,
-    avg_first_byte_ms: format.avg_first_byte_ms,
-    avg_tps: format.avg_tps,
-    last_event_at: format.last_event_at,
-    timeline: format.timeline,
-    timeline_details: detailed.timeline_details,
-    time_range_start: format.time_range_start,
-    time_range_end: format.time_range_end
-  }
-}
-
-function relatedModelMonitor(model: typeof MOCK_MODEL_STATUS.models[number]) {
-  const detailed = withHealthTimelineDetails(model)
-  return {
-    kind: 'model',
-    key: model.model,
-    display_name: model.display_name || model.model,
-    meta_text: model.provider_count ? `${model.provider_count} 个提供商` : null,
-    total_attempts: model.total_attempts,
-    success_count: model.success_count,
-    failed_count: model.failed_count,
-    success_rate: model.success_rate,
-    avg_latency_ms: model.avg_latency_ms,
-    avg_first_byte_ms: model.avg_first_byte_ms,
-    avg_tps: model.avg_tps,
-    last_event_at: model.last_event_at,
-    timeline: model.timeline,
-    timeline_details: detailed.timeline_details,
-    time_range_start: model.time_range_start,
-    time_range_end: model.time_range_end
-  }
-}
-
-function relatedProviderMonitor(provider: typeof MOCK_PROVIDER_HEALTH_STATUS.providers[number]) {
-  const detailed = withHealthTimelineDetails(provider)
-  return {
-    kind: 'provider',
-    key: provider.provider_name,
-    display_name: provider.provider_name,
-    meta_text: provider.provider_type || 'custom',
-    total_attempts: provider.total_attempts,
-    success_count: provider.success_count,
-    failed_count: provider.failed_count,
-    success_rate: provider.success_rate,
-    avg_latency_ms: provider.avg_latency_ms,
-    avg_first_byte_ms: provider.avg_first_byte_ms,
-    avg_tps: provider.avg_tps,
-    last_event_at: provider.last_event_at,
-    timeline: provider.timeline,
-    timeline_details: detailed.timeline_details,
-    time_range_start: provider.time_range_start,
-    time_range_end: provider.time_range_end
-  }
-}
-
-function uniqueMockEndpointFormats() {
-  const seen = new Set<string>()
-  return MOCK_ENDPOINT_STATUS.formats.filter(format => {
-    if (seen.has(format.api_format)) return false
-    seen.add(format.api_format)
-    return true
-  })
-}
-
-function buildMockRelatedHealthResponse(config: AxiosRequestConfig, includeProviders: boolean) {
-  const dimension = String(config.params?.dimension || 'endpoint')
-  const value = String(config.params?.value || '')
-  const endpoints = uniqueMockEndpointFormats().slice(0, 3).map(relatedEndpointMonitor)
-  const models = MOCK_MODEL_STATUS.models.slice(0, 3).map(relatedModelMonitor)
-  const providers = includeProviders
-    ? MOCK_PROVIDER_HEALTH_STATUS.providers.slice(0, 3).map(relatedProviderMonitor)
-    : []
-
-  return {
-    generated_at: new Date().toISOString(),
-    dimension,
-    value,
-    related_endpoints: dimension === 'endpoint' ? [] : endpoints,
-    related_models: dimension === 'model' ? [] : models,
-    related_providers: dimension === 'provider' ? [] : providers
-  }
-}
 
 // 生成活跃热力图数据（最近365天）
 function generateActivityHeatmap() {
@@ -1611,8 +1115,9 @@ const mockHandlers: Record<string, (config: AxiosRequestConfig) => Promise<Axios
     })))
   },
 
-  'GET /api/users/me/available-models': async () => {
+  'GET /api/users/me/available-models': async (config) => {
     await delay()
+    const includeStatus = config.params?.include_model_status === true || config.params?.include_model_status === 'true'
     const models = MOCK_GLOBAL_MODELS.filter(model => model.is_active).map(model => ({
       id: model.id,
       name: model.name,
@@ -1624,6 +1129,7 @@ const mockHandlers: Record<string, (config: AxiosRequestConfig) => Promise<Axios
       supports_embedding: model.supports_embedding ?? null,
       config: model.config ?? null,
       usage_count: model.usage_count ?? 0,
+      ...(includeStatus ? { model_status: buildMockModelStatus(model.is_active, false) } : {}),
     }))
     return createMockResponse({ models, total: models.length })
   },
@@ -1851,42 +1357,6 @@ const mockHandlers: Record<string, (config: AxiosRequestConfig) => Promise<Axios
     })
   },
 
-  'GET /api/admin/endpoints/health/api-formats': async () => {
-    await delay()
-    requireAdmin()
-    return createMockResponse({
-      ...MOCK_ENDPOINT_STATUS,
-      formats: MOCK_ENDPOINT_STATUS.formats.map(withHealthTimelineDetails)
-    })
-  },
-
-  'GET /api/admin/endpoints/health/models': async () => {
-    await delay()
-    requireAdmin()
-    return createMockResponse({
-      ...MOCK_MODEL_STATUS,
-      models: MOCK_MODEL_STATUS.models.map(withHealthTimelineDetails)
-    })
-  },
-
-  'GET /api/admin/endpoints/health/providers': async () => {
-    await delay()
-    requireAdmin()
-    return createMockResponse({
-      ...MOCK_PROVIDER_HEALTH_STATUS,
-      providers: MOCK_PROVIDER_HEALTH_STATUS.providers.map(provider => ({
-        ...withHealthTimelineDetails(provider),
-        models: provider.models.map(withHealthTimelineDetails)
-      }))
-    })
-  },
-
-  'GET /api/admin/endpoints/health/related': async (config) => {
-    await delay()
-    requireAdmin()
-    return createMockResponse(buildMockRelatedHealthResponse(config, true))
-  },
-
   'GET /api/admin/endpoints/keys': async () => {
     await delay()
     requireAdmin()
@@ -1894,10 +1364,28 @@ const mockHandlers: Record<string, (config: AxiosRequestConfig) => Promise<Axios
   },
 
   // ========== Admin: Global Models ==========
-  'GET /api/admin/models/global': async () => {
+  'GET /api/admin/models/global': async (config) => {
     await delay()
     requireAdmin()
-    return createMockResponse({ models: MOCK_GLOBAL_MODELS, total: MOCK_GLOBAL_MODELS.length })
+    const includeStatus = config.params?.include_model_status === true || config.params?.include_model_status === 'true'
+    return createMockResponse({
+      models: MOCK_GLOBAL_MODELS.map(model => ({
+        ...model,
+        ...(includeStatus ? { model_status: buildMockModelStatus(model.is_active, true) } : {}),
+      })),
+      total: MOCK_GLOBAL_MODELS.length,
+    })
+  },
+
+  'PUT /api/admin/models/global/status-config': async (config) => {
+    await delay()
+    requireAdmin()
+    const body = JSON.parse(config.data || '{}')
+    mockModelStatusConfig = {
+      lookback_hours: Number(body.lookback_hours) || 6,
+      segments: Number(body.segments) || 12,
+    }
+    return createMockResponse({ ...mockModelStatusConfig })
   },
 
   'POST /api/admin/models/global': async (config) => {
@@ -2156,9 +1644,9 @@ const mockHandlers: Record<string, (config: AxiosRequestConfig) => Promise<Axios
   'GET /api/modules/user-status': async () => {
     await delay()
     refreshMockReferralModuleStatus()
-    return createMockResponse(Object.fromEntries(['referral', 'management_tokens', 'health_monitor', 'vscodex'].map(name => {
+    return createMockResponse(Object.fromEntries(['referral', 'management_tokens', 'vscodex'].map(name => {
       const { available, enabled, active } = MOCK_MODULE_STATUSES[name]
-      return [name, { name, available, enabled: available && enabled, active: active && (name !== 'health_monitor' || MOCK_MODULE_STATUSES[name].visibility?.user_enabled !== false) }]
+      return [name, { name, available, enabled: available && enabled, active }]
     })))
   },
   'GET /api/admin/modules/status': async () => {
@@ -2240,60 +1728,6 @@ const mockHandlers: Record<string, (config: AxiosRequestConfig) => Promise<Axios
   'GET /api/public/health': async () => {
     await delay(50)
     return createMockResponse({ status: 'healthy', demo_mode: true })
-  },
-
-  'GET /api/public/health/api-formats': async () => {
-    await delay()
-    return createMockResponse({
-      generated_at: new Date().toISOString(),
-      formats: MOCK_ENDPOINT_STATUS.formats.map(f => ({
-        api_format: f.api_format,
-        api_path: f.api_path,
-        total_attempts: f.total_attempts,
-        success_count: f.success_count,
-        failed_count: f.failed_count,
-        skipped_count: f.skipped_count,
-        success_rate: f.success_rate,
-        avg_latency_ms: f.avg_latency_ms,
-        avg_first_byte_ms: f.avg_first_byte_ms,
-        avg_tps: f.avg_tps,
-        last_event_at: f.last_event_at,
-        events: f.events.slice(0, 10),
-        timeline: f.timeline,
-        timeline_details: withHealthTimelineDetails(f).timeline_details,
-        time_range_start: f.time_range_start,
-        time_range_end: f.time_range_end
-      }))
-    })
-  },
-
-  'GET /api/public/health/models': async () => {
-    await delay()
-    return createMockResponse({
-      generated_at: new Date().toISOString(),
-      models: MOCK_MODEL_STATUS.models.map(model => ({
-        model: model.model,
-        display_name: model.display_name,
-        total_attempts: model.total_attempts,
-        success_count: model.success_count,
-        failed_count: model.failed_count,
-        success_rate: model.success_rate,
-        avg_latency_ms: model.avg_latency_ms,
-        avg_first_byte_ms: model.avg_first_byte_ms,
-        avg_tps: model.avg_tps,
-        last_event_at: model.last_event_at,
-        events: model.events.slice(0, 10),
-        timeline: model.timeline,
-        timeline_details: withHealthTimelineDetails(model).timeline_details,
-        time_range_start: model.time_range_start,
-        time_range_end: model.time_range_end
-      }))
-    })
-  },
-
-  'GET /api/public/health/related': async (config) => {
-    await delay()
-    return createMockResponse(buildMockRelatedHealthResponse(config, false))
   }
 }
 
@@ -2405,21 +1839,9 @@ export async function handleMockRequest(config: AxiosRequestConfig): Promise<Axi
   const method = config.method?.toUpperCase() || 'GET'
   const url = config.url || ''
 
-  // 演示模式与真实接口一致：仅限制监控展示，保留提供商健康操作和发布配置。
   const path = url.split('?')[0]
   if (/^\/api\/(users\/me\/vscodex|vscodex)(\/|$)/.test(path) && !MOCK_MODULE_STATUSES.vscodex.active) {
     throw { response: createMockResponse({ detail: '远程控制模块未启用' }, 403) }
-  }
-  const adminMonitor = /^\/api\/admin\/endpoints\/health\/(api-formats|models|providers|related)(\/|$)/.test(path)
-    || (path.startsWith('/api/admin/endpoints/health/v2/') && path !== '/api/admin/endpoints/health/v2/publication')
-  const userMonitor = /^\/api\/(public|users\/me)\/health\//.test(path)
-  if (adminMonitor || userMonitor) {
-    if (adminMonitor) requireAdmin()
-    const module = MOCK_MODULE_STATUSES.health_monitor
-    const visible = adminMonitor ? module.visibility?.admin_enabled : module.visibility?.user_enabled
-    if (!module.active || visible === false) {
-      throw { response: createMockResponse({ detail: '健康监控已关闭', code: 'health_monitor_disabled' }, 403) }
-    }
   }
 
   // 尝试匹配 handler
@@ -2902,12 +2324,6 @@ registerDynamicRoute('PUT', '/api/admin/system/configs/:configKey', async (confi
   requireAdmin()
   const key = decodeURIComponent(params.configKey)
   const body = JSON.parse(config.data || '{}') as { value?: unknown; description?: string }
-  if (key === 'module.health_monitor.visibility') {
-    const visibility = body.value as { user_enabled?: unknown; admin_enabled?: unknown } | null
-    if (!visibility || typeof visibility.user_enabled !== 'boolean' || typeof visibility.admin_enabled !== 'boolean' || Object.keys(visibility).length !== 2) {
-      throw { response: createMockResponse({ detail: '健康监控配置需要两个布尔值' }, 400) }
-    }
-  }
   if (key.startsWith('referral_') || key === 'require_email_verification') validateMockReferralSettings({ [key]: body.value })
   const index = MOCK_SYSTEM_CONFIGS.findIndex(item => item.key === key)
   const entry = {
@@ -2931,9 +2347,6 @@ registerDynamicRoute('PUT', '/api/admin/system/configs/:configKey', async (confi
   }
   if (key === 'referral_enabled') {
     refreshMockReferralModuleStatus()
-  }
-  if (key === 'module.health_monitor.visibility') {
-    MOCK_MODULE_STATUSES.health_monitor.visibility = body.value as { user_enabled: boolean; admin_enabled: boolean }
   }
   return createMockResponse(entry)
 })
@@ -3669,7 +3082,8 @@ registerDynamicRoute('PATCH', '/api/admin/models/global/:modelId', async (config
     throw { response: createMockResponse({ detail: '模型不存在' }, 404) }
   }
   const body = JSON.parse(config.data || '{}')
-  return createMockResponse({ ...model, ...body, updated_at: new Date().toISOString() })
+  const updated = Object.assign(model, body, { updated_at: new Date().toISOString() })
+  return createMockResponse({ ...updated })
 })
 
 // GlobalModel 删除
@@ -3681,6 +3095,20 @@ registerDynamicRoute('DELETE', '/api/admin/models/global/:modelId', async (_conf
     throw { response: createMockResponse({ detail: '模型不存在' }, 404) }
   }
   return createMockResponse({ message: '删除成功（演示模式）' })
+})
+
+registerDynamicRoute('POST', '/api/admin/models/global/:modelId/reset-status', async (_config, params) => {
+  await delay()
+  requireAdmin()
+  const model = MOCK_GLOBAL_MODELS.find(m => m.id === params.modelId)
+  if (!model) {
+    throw { response: createMockResponse({ detail: '模型不存在' }, 404) }
+  }
+  return createMockResponse({
+    id: model.id,
+    reset_at_unix_ms: Date.now(),
+    model_status: buildMockModelStatus(model.is_active, true),
+  })
 })
 
 // GlobalModel 批量分配到 Providers

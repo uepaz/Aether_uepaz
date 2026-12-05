@@ -14,6 +14,9 @@ const apiMocks = vi.hoisted(() => ({
   batchDeleteGlobalModels: vi.fn(),
   batchAssignToProviders: vi.fn(),
   getGlobalModelProviders: vi.fn(),
+  updateModelStatusConfig: vi.fn(),
+  resetGlobalModelStatus: vi.fn(),
+  invalidateGlobalModelsListCache: vi.fn(),
   getModelsDevList: vi.fn(),
   getProvidersSummary: vi.fn(),
 }))
@@ -33,10 +36,14 @@ vi.mock('@/api/global-models', () => ({
   batchDeleteGlobalModels: apiMocks.batchDeleteGlobalModels,
   batchAssignToProviders: apiMocks.batchAssignToProviders,
   getGlobalModelProviders: apiMocks.getGlobalModelProviders,
+  updateModelStatusConfig: apiMocks.updateModelStatusConfig,
+  resetGlobalModelStatus: apiMocks.resetGlobalModelStatus,
+  invalidateGlobalModelsListCache: apiMocks.invalidateGlobalModelsListCache,
 }))
 
 vi.mock('@/api/models-dev', () => ({
   getModelsDevList: apiMocks.getModelsDevList,
+  getProviderLogoUrl: (providerId: string) => `https://models.dev/logos/${providerId}.svg`,
 }))
 
 vi.mock('@/api/endpoints/providers', () => ({

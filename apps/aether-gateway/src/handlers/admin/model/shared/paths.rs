@@ -11,9 +11,11 @@ pub(crate) fn admin_global_model_id_from_path(request_path: &str) -> Option<Stri
     if normalized.is_empty()
         || normalized.contains('/')
         || normalized == "batch-delete"
+        || normalized == "status-config"
         || normalized.ends_with("/providers")
         || normalized.ends_with("/assign-to-providers")
         || normalized.ends_with("/routing")
+        || normalized.ends_with("/reset-status")
     {
         None
     } else {
@@ -41,6 +43,14 @@ pub(crate) fn admin_global_model_providers_id(request_path: &str) -> Option<Stri
     request_path
         .strip_prefix("/api/admin/models/global/")?
         .strip_suffix("/providers")
+        .map(|value| value.trim().trim_matches('/').to_string())
+        .filter(|value| !value.is_empty() && !value.contains('/'))
+}
+
+pub(crate) fn admin_global_model_reset_status_id(request_path: &str) -> Option<String> {
+    request_path
+        .strip_prefix("/api/admin/models/global/")?
+        .strip_suffix("/reset-status")
         .map(|value| value.trim().trim_matches('/').to_string())
         .filter(|value| !value.is_empty() && !value.contains('/'))
 }

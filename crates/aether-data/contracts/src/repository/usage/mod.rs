@@ -6,8 +6,8 @@ mod billing_multiplier;
 mod capture_memory;
 mod compression;
 mod dashboard_summary;
-mod health;
 mod metadata_policy;
+mod model_status;
 mod policy;
 mod reported_usage;
 mod types;
@@ -22,8 +22,8 @@ pub use capture_memory::{
 };
 pub use compression::{read_decompressed_usage_json, MAX_DECOMPRESSED_USAGE_JSON_BYTES};
 pub use dashboard_summary::*;
-pub use health::*;
 pub use metadata_policy::*;
+pub use model_status::*;
 pub use policy::*;
 pub use reported_usage::*;
 pub use types::{
@@ -41,8 +41,8 @@ pub use types::{
     StoredUsageCacheAffinityIntervalRow, StoredUsageCacheHitSummary, StoredUsageCostSavingsSummary,
     StoredUsageDailySummary, StoredUsageDashboardDailyBreakdownRow,
     StoredUsageDashboardProviderCount, StoredUsageDashboardStatsSummary,
-    StoredUsageDashboardSummary, StoredUsageErrorDistributionRow, StoredUsageHealthTimelineRow,
-    StoredUsageLeaderboardSummary, StoredUsagePerformancePercentilesRow,
+    StoredUsageDashboardSummary, StoredUsageErrorDistributionRow, StoredUsageLeaderboardSummary,
+    StoredUsagePerformancePercentilesRow,
     StoredUsageProviderPerformance, StoredUsageProviderPerformanceProviderRow,
     StoredUsageProviderPerformanceSummary, StoredUsageProviderPerformanceTimelineRow,
     StoredUsageSettledCostSummary, StoredUsageTimeSeriesBucket, StoredUsageUserTotals,
@@ -55,8 +55,8 @@ pub use types::{
     UsageCleanupWindow, UsageCostSavingsSummaryQuery, UsageCounterFlushSummary,
     UsageCounterHealthSnapshot, UsageCounterPendingHealthSnapshot, UsageDailyHeatmapQuery,
     UsageDashboardDailyBreakdownQuery, UsageDashboardProviderCountsQuery,
-    UsageDashboardSummaryQuery, UsageErrorDistributionQuery, UsageHealthTimelineGroupBy,
-    UsageHealthTimelineQuery, UsageLeaderboardGroupBy, UsageLeaderboardQuery,
+    UsageDashboardSummaryQuery, UsageErrorDistributionQuery, UsageLeaderboardGroupBy,
+    UsageLeaderboardQuery,
     UsageMonitoringErrorCountQuery, UsageMonitoringErrorListQuery,
     UsagePerformancePercentilesQuery, UsageProviderPerformanceQuery, UsageReadRepository,
     UsageRepository, UsageSettledCostSummaryQuery, UsageTimeSeriesGranularity,

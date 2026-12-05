@@ -1,7 +1,6 @@
 import type { RouteLocationNormalizedLoaded } from 'vue-router'
 import type { LucideIcon } from 'lucide-vue-next'
 import {
-  Activity,
   BarChart3,
   Box,
   Cog,
@@ -82,7 +81,6 @@ export function buildNavigation(options: {
         title: t('nav.group.overview'),
         items: [
           { name: t('nav.dashboard'), href: '/dashboard', icon: Home },
-          ...(isModuleActive('health_monitor') ? [{ name: t('nav.healthMonitor'), href: '/dashboard/endpoint-status', icon: Activity }] : []),
         ]
       },
       {
@@ -119,8 +117,6 @@ export function buildNavigation(options: {
       items: [
         { name: t('nav.dashboard'), href: '/admin/dashboard', icon: Home },
         { name: t('nav.userStats'), href: '/admin/user-stats', icon: Users },
-        ...(isModuleActive('health_monitor') && modules.health_monitor?.visibility?.admin_enabled !== false
-          ? [{ name: t('nav.healthMonitor'), href: '/admin/health-monitor', icon: Activity }] : []),
         ...activeModuleItems(modules, 'overview'),
       ]
     },
@@ -163,7 +159,7 @@ export function buildBreadcrumbs(options: {
     ]
   }
 
-  if (route.meta?.module && route.meta.module !== 'health_monitor') {
+  if (route.meta?.module) {
     const moduleName = route.meta.module as string
     const moduleStatus = modules[moduleName]
     const displayName = moduleStatus?.display_name || moduleName

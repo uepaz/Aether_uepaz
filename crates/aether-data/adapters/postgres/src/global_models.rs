@@ -530,6 +530,53 @@ ORDER BY m.created_at DESC, m.id ASC
         .await
     }
 
+    pub async fn list_admin_provider_models_by_global_model_ids(
+        &self,
+        global_model_ids: &[String],
+    ) -> Result<Vec<StoredAdminProviderModel>, DataLayerError> {
+        if global_model_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        collect_query_rows(
+            sqlx::query(
+                r#"
+SELECT
+  m.id,
+  m.provider_id,
+  m.global_model_id,
+  m.provider_model_name,
+  m.provider_model_mappings,
+  CAST(m.price_per_request AS DOUBLE PRECISION) AS price_per_request,
+  m.tiered_pricing,
+  m.supports_vision,
+  m.supports_function_calling,
+  m.supports_streaming,
+  m.supports_extended_thinking,
+  m.supports_image_generation,
+  m.is_active,
+  COALESCE(m.is_available, TRUE) AS is_available,
+  m.config,
+  EXTRACT(EPOCH FROM m.created_at)::bigint AS created_at_unix_ms,
+  EXTRACT(EPOCH FROM m.updated_at)::bigint AS updated_at_unix_secs,
+  gm.name AS global_model_name,
+  gm.display_name AS global_model_display_name,
+  CAST(gm.default_price_per_request AS DOUBLE PRECISION) AS global_model_default_price_per_request,
+  gm.default_tiered_pricing AS global_model_default_tiered_pricing,
+  gm.supported_capabilities AS global_model_supported_capabilities,
+  gm.config AS global_model_config
+FROM models m
+LEFT JOIN global_models gm ON gm.id = m.global_model_id
+WHERE m.global_model_id = ANY($1::text[])
+ORDER BY m.created_at DESC, m.id ASC
+            "#,
+            )
+            .bind(global_model_ids)
+            .fetch(&self.pool),
+            map_admin_provider_model_row,
+        )
+        .await
+    }
+
     pub async fn create_admin_provider_model(
         &self,
         record: &UpsertAdminProviderModelRecord,
@@ -901,6 +948,13 @@ LIMIT 1
         global_model_id: &str,
     ) -> Result<Vec<StoredAdminProviderModel>, DataLayerError> {
         Self::list_admin_provider_models_by_global_model_id(self, global_model_id).await
+    }
+
+    async fn list_admin_provider_models_by_global_model_ids(
+        &self,
+        global_model_ids: &[String],
+    ) -> Result<Vec<StoredAdminProviderModel>, DataLayerError> {
+        Self::list_admin_provider_models_by_global_model_ids(self, global_model_ids).await
     }
 
     async fn list_provider_model_stats(

@@ -100,8 +100,18 @@ async fn build_list_global_models_response(
         .unwrap_or(100);
     let is_active = query_param_optional_bool(request_context.query_string(), "is_active");
     let search = query_param_value(request_context.query_string(), "search");
-    let Some(payload): Option<serde_json::Value> =
-        build_admin_global_models_payload(state, skip, limit, is_active, search).await
+    let include_model_status =
+        query_param_optional_bool(request_context.query_string(), "include_model_status")
+            .unwrap_or(false);
+    let Some(payload): Option<serde_json::Value> = build_admin_global_models_payload(
+        state,
+        skip,
+        limit,
+        is_active,
+        search,
+        include_model_status,
+    )
+    .await
     else {
         return Ok(build_admin_global_models_data_unavailable_response());
     };

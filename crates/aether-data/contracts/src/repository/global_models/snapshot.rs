@@ -278,6 +278,24 @@ impl GlobalModelSnapshot {
         filtered
     }
 
+    pub fn list_admin_provider_models_by_global_model_ids(
+        &self,
+        global_model_ids: &[String],
+    ) -> Vec<StoredAdminProviderModel> {
+        if global_model_ids.is_empty() {
+            return Vec::new();
+        }
+        let ids = global_model_ids.iter().collect::<BTreeSet<_>>();
+        let mut filtered = self
+            .admin_provider_models
+            .iter()
+            .filter(|item| ids.contains(&item.global_model_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        sort_admin_provider_models(&mut filtered);
+        filtered
+    }
+
     pub fn list_provider_model_stats(
         &self,
         provider_ids: &[String],

@@ -499,6 +499,7 @@ export const meApi = {
     skip?: number
     limit?: number
     search?: string
+    include_model_status?: boolean
   }): Promise<{
     models: Array<{
       id: string
@@ -511,6 +512,7 @@ export const meApi = {
       supports_embedding?: boolean | null
       config: Record<string, unknown> | null
       usage_count: number
+      model_status?: import('./endpoints/types').ModelRuntimeStatus | null
     }>
     total: number
   }> {
@@ -526,15 +528,10 @@ export const meApi = {
       supports_embedding?: boolean | null
       config: Record<string, unknown> | null
       usage_count: number
+      model_status?: import('./endpoints/types').ModelRuntimeStatus | null
     }>
     total: number
   }>('/api/users/me/available-models', { params })
-    return response.data
-  },
-
-  // 获取端点状态（不包含敏感信息）
-  async getEndpointStatus(): Promise<Array<Record<string, unknown>>> {
-    const response = await apiClient.get<Array<Record<string, unknown>>>('/api/users/me/endpoint-status')
     return response.data
   },
 

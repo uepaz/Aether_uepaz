@@ -156,36 +156,6 @@ pub(super) fn classify_public_support_route(
             false,
         ))
     } else if method == http::Method::GET
-        && (matches!(
-            normalized_path,
-            "/api/users/me/health/v2/summary" | "/api/users/me/health/v2/objects"
-        ) || normalized_path
-            .strip_prefix("/api/users/me/health/v2/objects/")
-            .is_some_and(|id| !id.is_empty() && !id.contains('/')))
-    {
-        Some(classified(
-            "public_support",
-            "health_user",
-            "health_v2",
-            "user:health",
-            false,
-        ))
-    } else if method == http::Method::GET
-        && (matches!(
-            normalized_path,
-            "/api/public/health/v2/summary" | "/api/public/health/v2/objects"
-        ) || normalized_path
-            .strip_prefix("/api/public/health/v2/objects/")
-            .is_some_and(|id| !id.is_empty() && !id.contains('/')))
-    {
-        Some(classified(
-            "public_support",
-            "public_catalog",
-            "health_v2",
-            "public:catalog",
-            false,
-        ))
-    } else if method == http::Method::GET
         && matches!(
             normalized_path,
             "/api/public/site-info"
@@ -194,9 +164,6 @@ pub(super) fn classify_public_support_route(
                 | "/api/public/search/models"
                 | "/api/public/stats"
                 | "/api/public/global-models"
-                | "/api/public/health/api-formats"
-                | "/api/public/health/models"
-                | "/api/public/health/related"
         )
     {
         let route_kind = match normalized_path {
@@ -206,9 +173,6 @@ pub(super) fn classify_public_support_route(
             "/api/public/search/models" => "search_models",
             "/api/public/stats" => "stats",
             "/api/public/global-models" => "global_models",
-            "/api/public/health/api-formats" => "health_api_formats",
-            "/api/public/health/models" => "health_models",
-            "/api/public/health/related" => "health_related",
             _ => "site_info",
         };
         Some(classified(

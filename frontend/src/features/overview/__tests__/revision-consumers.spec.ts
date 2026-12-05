@@ -1,8 +1,6 @@
 import { createApp, h, nextTick, ref, type App, type VNode } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createPinia } from 'pinia'
-import { useModuleStore } from '@/stores/modules'
-import { healthMonitorModule } from '@/features/health-monitor/__tests__/fixtures'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ConsumptionTable from '../users/ConsumptionTable.vue'
 
@@ -21,14 +19,12 @@ async function mount(render: () => VNode) {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/admin/user-stats/:userId', component: { render: () => null } },
     { path: '/admin/usage', component: { render: () => null } },
-    { path: '/admin/health-monitor', component: { render: () => null } },
   ] })
   await router.push({ path: '/admin/user-stats/member-a', query: range })
   const root = document.createElement('div')
   const app = createApp({ render }).use(router)
   const pinia = createPinia()
   app.use(pinia)
-  useModuleStore(pinia).modules = { health_monitor: healthMonitorModule() }
   app.mount(root)
   mounted.push(app)
   await settle()

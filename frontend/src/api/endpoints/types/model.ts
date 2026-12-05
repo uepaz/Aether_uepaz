@@ -280,6 +280,54 @@ export interface GlobalModelUpdate {
   config?: ModelConfig | null
 }
 
+export type ModelRuntimeStatusValue =
+  | 'healthy'
+  | 'degraded'
+  | 'unhealthy'
+  | 'unavailable'
+  | 'disabled'
+  | 'unknown'
+
+export type ModelUnavailableReason =
+  | 'no_available_channel'
+  | 'all_keys_circuit_open'
+
+export interface ModelStatusBucket {
+  status: ModelRuntimeStatusValue
+  from_unix_ms: number
+  to_unix_ms: number
+  has_traffic: boolean
+  success_rate: number | null
+  avg_latency_ms: number | null
+  request_count?: number
+  failed_count?: number
+}
+
+export interface ModelRuntimeStatus {
+  status: ModelRuntimeStatusValue
+  lookback_hours: number
+  segments: number
+  has_traffic: boolean
+  success_rate: number | null
+  avg_latency_ms: number | null
+  request_count?: number
+  failed_count?: number
+  unavailable_reason?: ModelUnavailableReason | null
+  reset_at_unix_ms?: number | null
+  buckets: ModelStatusBucket[]
+}
+
+export interface ModelStatusBarConfig {
+  lookback_hours: number
+  segments: number
+}
+
+export interface ModelStatusResetResponse {
+  id: string
+  reset_at_unix_ms: number
+  model_status: ModelRuntimeStatus
+}
+
 export interface GlobalModelResponse {
   id: string
   name: string
@@ -298,6 +346,7 @@ export interface GlobalModelResponse {
   provider_count?: number
   active_provider_count?: number
   usage_count?: number
+  model_status?: ModelRuntimeStatus | null
   created_at: string
   updated_at?: string
 }

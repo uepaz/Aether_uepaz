@@ -6,25 +6,6 @@ use crate::handlers::shared::local_proxy_route_requires_buffered_body;
 use super::{classify_control_route, headers};
 
 #[test]
-fn classifies_admin_endpoint_health_api_formats_as_admin_proxy_route() {
-    let headers = headers(&[]);
-    let uri: Uri = "/api/admin/endpoints/health/api-formats?lookback_hours=12"
-        .parse()
-        .expect("uri should parse");
-    let decision =
-        classify_control_route(&http::Method::GET, &uri, &headers).expect("route should classify");
-
-    assert_eq!(decision.route_class.as_deref(), Some("admin_proxy"));
-    assert_eq!(decision.route_family.as_deref(), Some("endpoints_health"));
-    assert_eq!(decision.route_kind.as_deref(), Some("health_api_formats"));
-    assert_eq!(
-        decision.auth_endpoint_signature.as_deref(),
-        Some("admin:endpoints_health")
-    );
-    assert!(!decision.is_execution_runtime_candidate());
-}
-
-#[test]
 fn classifies_admin_modules_status_list_as_admin_proxy_route() {
     let headers = headers(&[]);
     let uri: Uri = "/api/admin/modules/status"

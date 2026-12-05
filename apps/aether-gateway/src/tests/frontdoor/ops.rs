@@ -112,10 +112,10 @@ async fn gateway_exposes_frontdoor_manifest_without_proxying_upstream() {
     assert!(owned_routes
         .iter()
         .any(|value| value == "/api/capabilities"));
-    assert!(owned_routes
+    assert!(!owned_routes
         .iter()
         .any(|value| value == "/api/public/health/api-formats"));
-    assert!(owned_routes
+    assert!(!owned_routes
         .iter()
         .any(|value| value == "/api/public/health/models"));
     assert!(owned_routes

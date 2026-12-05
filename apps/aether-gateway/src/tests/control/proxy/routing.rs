@@ -21,7 +21,7 @@ async fn gateway_rejects_spoofed_admin_principal_headers_without_gateway_marker_
     let upstream_hits = Arc::new(Mutex::new(0usize));
     let upstream_hits_clone = Arc::clone(&upstream_hits);
     let upstream = Router::new().route(
-        "/api/admin/endpoints/health/api-formats",
+        "/api/admin/endpoints/health/summary",
         any(move |_request: Request| {
             let upstream_hits_inner = Arc::clone(&upstream_hits_clone);
             async move {
@@ -36,9 +36,7 @@ async fn gateway_rejects_spoofed_admin_principal_headers_without_gateway_marker_
     let (gateway_url, gateway_handle) = start_server(gateway).await;
 
     let response = reqwest::Client::new()
-        .get(format!(
-            "{gateway_url}/api/admin/endpoints/health/api-formats"
-        ))
+        .get(format!("{gateway_url}/api/admin/endpoints/health/summary"))
         .header(TRUSTED_ADMIN_USER_ID_HEADER, "admin-user-123")
         .header(TRUSTED_ADMIN_USER_ROLE_HEADER, "admin")
         .header(TRUSTED_ADMIN_SESSION_ID_HEADER, "session-123")

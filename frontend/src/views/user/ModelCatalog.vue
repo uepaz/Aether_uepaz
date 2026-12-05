@@ -37,17 +37,17 @@
         <Table class="hidden xl:table table-fixed w-full">
           <TableHeader>
             <TableRow class="border-b border-border/60 hover:bg-transparent">
-              <TableHead class="w-[140px] h-12 font-semibold">
+              <TableHead class="w-[180px] h-12 font-semibold">
                 {{ t('ui.modelName') }}
+              </TableHead>
+              <TableHead class="w-[155px] h-12 font-semibold">
+                {{ t('models.status.columnTitle') }}
               </TableHead>
               <TableHead class="w-[140px] h-12 font-semibold text-center">
                 {{ t('ui.priceM') }}
               </TableHead>
               <TableHead class="w-[80px] h-12 font-semibold text-center">
                 {{ t('ui.callCount') }}
-              </TableHead>
-              <TableHead class="w-[70px] h-12 font-semibold text-center">
-                {{ t('ui.status6320b4a') }}
               </TableHead>
             </TableRow>
           </TableHeader>
@@ -101,21 +101,43 @@
                     </div>
                   </div>
                 </TableCell>
+                <TableCell class="py-4">
+                  <ModelStatusMiniBar
+                    :status="model.model_status"
+                    :is-active="model.is_active"
+                    mode="user"
+                  />
+                </TableCell>
                 <TableCell class="py-4 text-center">
-                  <div class="text-xs space-y-0.5">
-                    <!-- 按 Token 计费 -->
-                    <div v-if="getFirstTierPrice(model, 'input') || getFirstTierPrice(model, 'output')">
-                      <span class="text-muted-foreground">In:</span>
-                      <span class="font-mono ml-1">{{ getFirstTierPrice(model, 'input')?.toFixed(2) || '-' }}</span>
-                      <span class="text-muted-foreground mx-1">/</span>
-                      <span class="text-muted-foreground">Out:</span>
-                      <span class="font-mono ml-1">{{ getFirstTierPrice(model, 'output')?.toFixed(2) || '-' }}</span>
-                      <span
-                        v-if="hasTieredPricing(model)"
-                        class="ml-1 text-muted-foreground"
-                        :title="t('ui.tieredPricing')"
-                      >{{ t('ui.tiered') }}</span>
-                    </div>
+                  <div class="text-xs space-y-1">
+                    <!-- 按 Token 计费（双层：输入/输出 + 缓存创建/读取） -->
+                    <template v-if="hasTokenPricing(model)">
+                      <div class="whitespace-nowrap">
+                        <span class="text-muted-foreground">{{ t('models.pricing.inputShort') }}</span>
+                        <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'input')) }}</span>
+                        <span class="text-muted-foreground mx-1">/</span>
+                        <span class="text-muted-foreground">{{ t('models.pricing.outputShort') }}</span>
+                        <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'output')) }}</span>
+                        <span
+                          v-if="hasTieredPricing(model)"
+                          class="ml-1 text-muted-foreground"
+                          :title="t('ui.tieredPricing')"
+                        >{{ t('ui.tiered') }}</span>
+                      </div>
+                      <div class="whitespace-nowrap text-[11px] text-muted-foreground">
+                        <span>{{ t('models.pricing.cacheCreateShort') }}</span>
+                        <span
+                          class="font-mono ml-1"
+                          :class="getFirstTierPrice(model, 'cache_creation') ? 'text-foreground/85' : ''"
+                        >{{ formatModelPrice(getFirstTierPrice(model, 'cache_creation')) }}</span>
+                        <span class="mx-1">/</span>
+                        <span>{{ t('models.pricing.cacheReadShort') }}</span>
+                        <span
+                          class="font-mono ml-1"
+                          :class="getFirstTierPrice(model, 'cache_read') ? 'text-foreground/85' : ''"
+                        >{{ formatModelPrice(getFirstTierPrice(model, 'cache_read')) }}</span>
+                      </div>
+                    </template>
                     <!-- 按次计费 -->
                     <div v-if="model.default_price_per_request && model.default_price_per_request > 0">
                       <span class="text-muted-foreground">{{ t('ui.perRequest5b310fa') }}</span>
@@ -123,7 +145,7 @@
                     </div>
                     <!-- 无计费配置 -->
                     <div
-                      v-if="!getFirstTierPrice(model, 'input') && !getFirstTierPrice(model, 'output') && !model.default_price_per_request"
+                      v-if="!hasTokenPricing(model) && !model.default_price_per_request"
                       class="text-muted-foreground"
                     >
                       -
@@ -132,11 +154,6 @@
                 </TableCell>
                 <TableCell class="py-4 text-center">
                   <span class="text-sm font-mono">{{ formatUsageCount(model.usage_count || 0) }}</span>
-                </TableCell>
-                <TableCell class="py-4 text-center">
-                  <Badge :variant="model.is_active ? 'success' : 'secondary'">
-                    {{ model.is_active ? t('ui.available4d99c97') : t('ui.disable4e6fd0e') }}
-                  </Badge>
                 </TableCell>
               </TableRow>
             </template>
@@ -178,20 +195,36 @@
                   </button>
                 </div>
               </div>
-              <Badge :variant="model.is_active ? 'success' : 'secondary'">
-                {{ model.is_active ? t('ui.available4d99c97') : t('ui.disable4e6fd0e') }}
-              </Badge>
+              <ModelStatusMiniBar
+                :status="model.model_status"
+                :is-active="model.is_active"
+                mode="user"
+                class="shrink-0 w-[124px]"
+              />
             </div>
 
             <!-- 第二行：价格 + 调用次数 -->
-            <div class="flex items-center gap-3 text-xs text-muted-foreground">
-              <span
-                v-if="getFirstTierPrice(model, 'input') || getFirstTierPrice(model, 'output')"
-                class="font-mono"
+            <div class="flex items-start justify-between gap-3 text-xs text-muted-foreground">
+              <div
+                v-if="hasTokenPricing(model)"
+                class="space-y-0.5"
               >
-                In: ${{ getFirstTierPrice(model, 'input')?.toFixed(2) || '-' }} / Out: ${{ getFirstTierPrice(model, 'output')?.toFixed(2) || '-' }}
-              </span>
-              <span class="font-mono">{{ formatUsageCount(model.usage_count || 0) }} {{ t('ui.times') }}</span>
+                <div class="text-foreground">
+                  <span class="text-muted-foreground">{{ t('models.pricing.inputShort') }}</span>
+                  <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'input')) }}</span>
+                  <span class="text-muted-foreground mx-1">/</span>
+                  <span class="text-muted-foreground">{{ t('models.pricing.outputShort') }}</span>
+                  <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'output')) }}</span>
+                </div>
+                <div class="text-[11px] text-muted-foreground">
+                  <span>{{ t('models.pricing.cacheCreateShort') }}</span>
+                  <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'cache_creation')) }}</span>
+                  <span class="mx-1">/</span>
+                  <span>{{ t('models.pricing.cacheReadShort') }}</span>
+                  <span class="font-mono ml-1">{{ formatModelPrice(getFirstTierPrice(model, 'cache_read')) }}</span>
+                </div>
+              </div>
+              <span class="font-mono shrink-0">{{ formatUsageCount(model.usage_count || 0) }} {{ t('ui.times') }}</span>
             </div>
           </div>
         </div>
@@ -247,10 +280,17 @@ import { type PublicGlobalModel } from '@/api/public-models'
 import { formatUsageCount } from '@/utils/format'
 import { meApi } from '@/api/me'
 import UserModelDetailDrawer from '@/features/models/components/UserModelDetailDrawer.vue'
+import ModelStatusMiniBar from '@/features/models/components/ModelStatusMiniBar.vue'
 import { useRowClick } from '@/composables/useRowClick'
 import { log } from '@/utils/logger'
 import { parseApiError } from '@/utils/errorParser'
 import { getModelCapabilityLabels } from '@/features/models/utils/model-catalog-helpers'
+import {
+  formatModelPrice,
+  getFirstTierPrice,
+  hasTieredPricing,
+  hasTokenPricing,
+} from '@/features/models/utils/globalModelPricing'
 
 const { error: showError } = useToast()
 const { copyToClipboard } = useClipboard()
@@ -299,7 +339,7 @@ async function loadModels() {
   loading.value = true
   try {
     // 使用用户认证端点，只获取用户有权限使用的模型
-    const response = await meApi.getAvailableModels({ limit: 1000 })
+    const response = await meApi.getAvailableModels({ limit: 1000, include_model_status: true })
     models.value = (response.models || []) as PublicGlobalModel[]
   } catch (err: unknown) {
     log.error('加载模型失败:', err)
@@ -311,23 +351,6 @@ async function loadModels() {
 
 async function refreshData() {
   await loadModels()
-}
-
-// 从 PublicGlobalModel 的 default_tiered_pricing 获取第一阶梯价格
-function getFirstTierPrice(model: PublicGlobalModel, type: 'input' | 'output'): number | null {
-  const tiered = model.default_tiered_pricing
-  if (!tiered?.tiers?.length) return null
-  const firstTier = tiered.tiers[0]
-  if (type === 'input') {
-    return firstTier.input_price_per_1m || null
-  }
-  return firstTier.output_price_per_1m || null
-}
-
-// 检测是否有阶梯计费（多于一个阶梯）
-function hasTieredPricing(model: PublicGlobalModel): boolean {
-  const tiered = model.default_tiered_pricing
-  return (tiered?.tiers?.length || 0) > 1
 }
 
 onMounted(() => {

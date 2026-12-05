@@ -1246,6 +1246,20 @@ pub trait GlobalModelReadRepository: Send + Sync {
         global_model_id: &str,
     ) -> Result<Vec<StoredAdminProviderModel>, crate::DataLayerError>;
 
+    async fn list_admin_provider_models_by_global_model_ids(
+        &self,
+        global_model_ids: &[String],
+    ) -> Result<Vec<StoredAdminProviderModel>, crate::DataLayerError> {
+        let mut results = Vec::new();
+        for global_model_id in global_model_ids {
+            results.extend(
+                self.list_admin_provider_models_by_global_model_id(global_model_id)
+                    .await?,
+            );
+        }
+        Ok(results)
+    }
+
     async fn list_provider_model_stats(
         &self,
         provider_ids: &[String],

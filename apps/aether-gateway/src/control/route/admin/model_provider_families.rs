@@ -284,6 +284,16 @@ pub(super) fn classify_admin_model_provider_family_route(
             "admin:models",
             false,
         ))
+    } else if method == http::Method::PUT
+        && normalized_path == "/api/admin/models/global/status-config"
+    {
+        Some(classified(
+            "admin_proxy",
+            "global_models_manage",
+            "update_model_status_config",
+            "admin:models",
+            false,
+        ))
     } else if method == http::Method::GET && normalized_path == "/api/admin/models/global" {
         Some(classified(
             "admin_proxy",
@@ -297,6 +307,17 @@ pub(super) fn classify_admin_model_provider_family_route(
             "admin_proxy",
             "global_models_manage",
             "create_global_model",
+            "admin:models",
+            false,
+        ))
+    } else if method == http::Method::POST
+        && normalized_path.starts_with("/api/admin/models/global/")
+        && normalized_path.ends_with("/reset-status")
+    {
+        Some(classified(
+            "admin_proxy",
+            "global_models_manage",
+            "reset_global_model_status",
             "admin:models",
             false,
         ))

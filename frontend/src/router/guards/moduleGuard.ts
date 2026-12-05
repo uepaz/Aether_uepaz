@@ -18,21 +18,21 @@ export async function checkModuleAccess(
     return null
   }
 
-  // 进入监控或远程控制时刷新，避免沿用管理员关闭模块之前的缓存。
-  if (!moduleStore.userLoaded || moduleName === 'health_monitor' || moduleName === 'vscodex') {
+  // 进入远程控制时刷新，避免沿用管理员关闭模块之前的缓存。
+  if (!moduleStore.userLoaded || moduleName === 'vscodex') {
     try {
       await moduleStore.fetchUserModules()
     } catch (error) {
       // fail-close: 获取模块状态失败时拒绝访问
       log.warn('Failed to fetch modules status, denying access', { error })
-      return to.path === '/status' ? '/' : '/dashboard'
+      return '/dashboard'
     }
   }
 
   // 用户侧需要检查模块是否激活（active），而不仅仅是可用（available）
   if (!moduleStore.isUserActive(moduleName)) {
     log.warn(`Module ${moduleName} is not active, redirecting to user dashboard`)
-    return to.path === '/status' ? '/' : '/dashboard'
+    return '/dashboard'
   }
 
   return null

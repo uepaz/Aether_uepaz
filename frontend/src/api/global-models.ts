@@ -10,6 +10,12 @@ export type {
   GlobalModelResponse,
   GlobalModelWithStats,
   GlobalModelListResponse,
+  ModelRuntimeStatus,
+  ModelRuntimeStatusValue,
+  ModelStatusBarConfig,
+  ModelStatusBucket,
+  ModelStatusResetResponse,
+  ModelUnavailableReason,
 } from './endpoints/types'
 
 // 重新导出为更简洁的函数名
@@ -22,4 +28,7 @@ export {
   batchAssignToProviders,
   getGlobalModelProviders,
   getGlobalModelRoutingPreview,
+  updateModelStatusConfig,
+  resetGlobalModelStatus,
+  invalidateGlobalModelsListCache,
 } from './endpoints/global-models'
