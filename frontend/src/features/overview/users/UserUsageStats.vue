@@ -13,7 +13,10 @@
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <Select v-model="scope">
+        <Select
+          v-if="!lockedScope"
+          v-model="scope"
+        >
           <SelectTrigger class="h-8 w-32 text-xs">
             <SelectValue :placeholder="t('userStats.scope.placeholder')" />
           </SelectTrigger>
@@ -221,7 +224,8 @@ interface TimeSeriesItem {
   total_cost: number
 }
 
-const props = defineProps<{ range: OverviewRange; revision: number }>()
+const props = defineProps<{ range: OverviewRange; revision: number; lockedScope?: StatsScope }>()
+const emit = defineEmits<{ 'select-user': [user: SelectedUser] }>()
 defineSlots<{
   'user-leaderboard'(props: { selectUser: (user: SelectedUser) => void }): unknown
 }>()
@@ -231,7 +235,7 @@ const PAGE_SIZE = 10
 const granularity = ref<'hour' | 'day' | 'week' | 'month'>('day')
 const canUseHourly = computed(() => Date.parse(props.range.to) - Date.parse(props.range.from) <= 48 * 3_600_000)
 const metric = ref<'requests' | 'tokens' | 'cost'>('requests')
-const scope = ref<StatsScope>('user')
+const scope = ref<StatsScope>(props.lockedScope || 'user')
 
 const users = ref<User[]>([])
 const selectedUserNames = ref(new Map<string, string>())
@@ -328,6 +332,13 @@ function ensureSelectedEntity() {
 async function loadEntities() {
   entitiesError.value = null
   try {
+    if (props.lockedScope === 'user_group') {
+      const groupsResponse = await usersApi.listUserGroups()
+      if (disposed) return
+      userGroups.value = groupsResponse.items
+      ensureSelectedEntity()
+      return
+    }
     const [loadedUsers, groupsResponse] = await Promise.all([
       usersApi.getAllUsers(),
       usersApi.listUserGroups()
@@ -425,6 +436,10 @@ function selectLeaderboardItem(item: LeaderboardItem) {
 }
 
 function selectMember(item: LeaderboardItem) {
+  if (props.lockedScope === 'user_group') {
+    emit('select-user', { user_id: item.id, username: item.name })
+    return
+  }
   selectUser({ user_id: item.id, username: item.name })
 }
 

@@ -2,10 +2,11 @@
   <main class="space-y-5 px-4 pb-8 sm:px-6 lg:px-0">
     <RouterLink
       :to="link('/admin/user-stats')"
-      class="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-primary"
+      class="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-primary"
     >
-      <ArrowLeft class="h-3.5 w-3.5" />{{ t('用户分析', 'User analysis') }}
+      <ArrowLeft class="h-3.5 w-3.5" />{{ t('返回用户分析', 'Back to user analysis') }}
     </RouterLink>
+
     <OverviewToolbar
       :title="data?.data.user.username || t('用户账目', 'User account')"
       :range="range"
@@ -18,26 +19,46 @@
       @refresh="toggleAutoRefresh"
     >
       <template #subtitle>
-        <p
+        <div
           v-if="data"
-          class="mt-1 break-words text-xs text-muted-foreground"
+          class="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
         >
-          {{ data.data.user.email }} · {{ data.data.user.is_active ? t('已启用', 'Enabled') : t('已停用', 'Disabled') }}
-        </p>
+          <span
+            class="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium"
+            :class="data.data.user.is_active
+              ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+              : 'bg-muted text-muted-foreground'"
+          >
+            {{ data.data.user.is_active ? t('已启用', 'Enabled') : t('已停用', 'Disabled') }}
+          </span>
+          <span
+            v-if="data.data.user.email"
+            class="break-words"
+          >
+            {{ data.data.user.email }}
+          </span>
+          <span>·</span>
+          <span>{{ t('消费与到账按所选时间统计，余额为当前值', 'Consumption and credits follow the selected period; balances are current') }}</span>
+        </div>
       </template>
     </OverviewToolbar>
+
     <OverviewStatus
       :error="error"
       @retry="refreshAll"
     />
+
     <UserFinanceSummary
       :summary="data?.data.summary"
       :finance="data?.data.finance"
       detail
     />
-    <p class="text-xs text-muted-foreground">
-      {{ t('消费与到账按所选时间统计，余额为当前值', 'Consumption and credits follow the selected period; balances are current') }}
-    </p>
+
+    <UserReports
+      :user-id="userId"
+      :revision="revision"
+    />
+
     <UserPayments
       :payments="data?.data.payments"
       :timezone="range.timezone"
@@ -47,11 +68,8 @@
       @page="value => paymentOffset = value"
       @size="resizePayments"
     />
+
     <ConsumptionTable
-      :user-id="userId"
-      :revision="revision"
-    />
-    <UserReports
       :user-id="userId"
       :revision="revision"
     />
@@ -73,6 +91,7 @@ import { useUserAnalysisRefresh } from '@/features/overview/users/useUserAnalysi
 import { useOverviewQuery } from '@/features/overview/query'
 import { useOverviewRequest } from '@/features/overview/useOverviewRequest'
 import { useOverviewI18n } from '@/features/overview/i18n'
+
 const { t } = useOverviewI18n()
 const { route, range, relativePreset, refreshRange, setRange, link } = useOverviewQuery('today', { rolling: true })
 const userId = computed(() => String(route.params.userId))
@@ -83,6 +102,7 @@ const scope = computed(() => JSON.stringify({ user: userId.value, ...(relativePr
 watch(scope, () => { paymentOffset.value = 0 }, { flush: 'sync' })
 const requestQuery = computed(() => ({ ...range.value, user_id: userId.value, payment_limit: paymentLimit.value, payment_offset: paymentOffset.value }))
 const { data, loading, error } = useOverviewRequest(() => JSON.stringify([requestQuery.value, revision.value]), signal => overviewApi.user(userId.value, requestQuery.value, signal), { scopeKey: scope })
+
 function selectRange(value: OverviewRange, preset?: string) { paymentOffset.value = 0; void setRange(value, preset) }
 function resizePayments(value: number) { paymentLimit.value = value; paymentOffset.value = 0 }
 </script>
