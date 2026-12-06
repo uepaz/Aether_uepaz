@@ -4,8 +4,9 @@ use super::{
 use crate::handlers::admin::request::{AdminAppState, AdminRequestContext};
 use crate::handlers::shared::{
     normalize_payment_callback_base_url, normalize_payment_currency, normalize_payment_https_url,
-    payment_gateway_allow_user_refund, payment_gateway_channels_config_json,
-    payment_gateway_channels_json, payment_gateway_config_json, payment_gateway_refund_enabled,
+    normalize_payment_shop_url, payment_gateway_allow_user_refund,
+    payment_gateway_channels_config_json, payment_gateway_channels_json,
+    payment_gateway_config_json, payment_gateway_refund_enabled,
     payment_gateway_secret_is_legacy_unbound, payment_gateway_secret_keys_json,
     PaymentGatewaySecretBinding,
 };
@@ -111,7 +112,7 @@ fn normalize_optional_text(
 }
 
 fn supported_payment_gateway_provider(provider: &str) -> bool {
-    matches!(provider, "epay" | "alipay" | "wxpay" | "stripe")
+    matches!(provider, "epay" | "alipay" | "wxpay" | "stripe" | "card_shop")
 }
 
 fn admin_payment_gateway_provider_from_path(path: &str) -> Option<String> {
@@ -487,6 +488,91 @@ pub(super) async fn maybe_build_local_admin_payment_gateways_response(
                     )))
                 }
             };
+            if provider == "card_shop" {
+                let shop_url = match normalize_optional_text(Some(payload.endpoint_url.clone()), 512)
+                {
+                    Ok(Some(value)) => match normalize_payment_shop_url(&value, "endpoint_url") {
+                        Ok(value) => value,
+                        Err(detail) => {
+                            return Ok(Some(build_admin_payments_bad_request_response(detail)))
+                        }
+                    },
+                    Ok(None) if payload.enabled => {
+                        return Ok(Some(build_admin_payments_bad_request_response(
+                            "endpoint_url must not be empty when card_shop is enabled",
+                        )));
+                    }
+                    Ok(None) => String::new(),
+                    Err(detail) => {
+                        return Ok(Some(build_admin_payments_bad_request_response(detail)))
+                    }
+                };
+                let channels_json = payment_gateway_channels_config_json(
+                    json!([]),
+                    json!({}),
+                    json!([]),
+                    false,
+                    false,
+                );
+                let mut existing_record = state.app().find_payment_gateway_config(&provider).await?;
+                let expected_existing = existing_record.is_some();
+                for _ in 0..PAYMENT_GATEWAY_CONFIG_CAS_MAX_ATTEMPTS {
+                    if expected_existing && existing_record.is_none() {
+                        return Ok(Some(build_payment_gateway_conflict_response(
+                            "payment gateway config was removed concurrently",
+                        )));
+                    }
+                    let mutation = PaymentGatewayConfigCasWriteInput {
+                        input: PaymentGatewayConfigWriteInput {
+                            provider: provider.clone(),
+                            enabled: payload.enabled,
+                            endpoint_url: shop_url.clone(),
+                            callback_base_url: None,
+                            merchant_id: String::new(),
+                            preserve_existing_secret: false,
+                            merchant_key_encrypted: None,
+                            pay_currency: "CNY".to_string(),
+                            usd_exchange_rate: 1.0,
+                            min_recharge_usd: 1.0,
+                            channels_json: channels_json.clone(),
+                        },
+                        expected_existing,
+                        expected_merchant_key_encrypted: existing_record
+                            .as_ref()
+                            .and_then(|record| record.merchant_key_encrypted.clone()),
+                    };
+                    match state
+                        .app()
+                        .compare_and_swap_payment_gateway_config(&mutation)
+                        .await?
+                    {
+                        LocalMutationOutcome::Applied(record) => {
+                            return Ok(Some(Json(gateway_config_payload(record)).into_response()));
+                        }
+                        LocalMutationOutcome::NotFound if !expected_existing => {
+                            return Ok(Some(build_payment_gateway_conflict_response(
+                                "payment gateway config was created concurrently",
+                            )));
+                        }
+                        LocalMutationOutcome::NotFound => {
+                            existing_record =
+                                state.app().find_payment_gateway_config(&provider).await?;
+                        }
+                        LocalMutationOutcome::Invalid(detail) => {
+                            return Ok(Some(build_admin_payments_bad_request_response(detail)));
+                        }
+                        LocalMutationOutcome::Unavailable => {
+                            return Ok(Some(build_admin_payments_backend_unavailable_response(
+                                "payment gateway config backend unavailable",
+                            )));
+                        }
+                    }
+                }
+                return Ok(Some(build_payment_gateway_conflict_response(
+                    "payment gateway config changed too frequently; retry the request",
+                )));
+            }
+
             if !payload.usd_exchange_rate.is_finite() || payload.usd_exchange_rate <= 0.0 {
                 return Ok(Some(build_admin_payments_bad_request_response(
                     "usd_exchange_rate must be positive",
@@ -660,9 +746,16 @@ pub(super) async fn maybe_build_local_admin_payment_gateways_response(
                 )));
             };
             let status = state.app().find_payment_gateway_config(&provider).await?;
-            let ok = status
-                .as_ref()
-                .is_some_and(|record| record.enabled && record.merchant_key_encrypted.is_some());
+            let ok = if provider == "card_shop" {
+                status.as_ref().is_some_and(|record| {
+                    record.enabled
+                        && normalize_payment_shop_url(&record.endpoint_url, "endpoint_url").is_ok()
+                })
+            } else {
+                status
+                    .as_ref()
+                    .is_some_and(|record| record.enabled && record.merchant_key_encrypted.is_some())
+            };
             Ok(Some(
                 (
                     if ok {
@@ -829,6 +922,14 @@ mod tests {
             "get_payment_gateway",
         )
         .is_none());
+        assert_eq!(
+            resolve_admin_payment_gateway_provider(
+                "/api/admin/payments/gateways/card_shop",
+                "update_payment_gateway",
+            )
+            .as_deref(),
+            Some("card_shop")
+        );
         assert_eq!(
             resolve_admin_payment_gateway_provider(
                 "/api/admin/payments/epay",

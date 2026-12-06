@@ -30,6 +30,33 @@ pub(crate) fn normalize_payment_https_url(value: &str, field: &str) -> Result<St
     Ok(trimmed.to_string())
 }
 
+pub(crate) fn normalize_payment_shop_url(value: &str, field: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    // A URL parser can repair missing slashes or backslashes; the wallet
+    // requires the original value to use an explicit HTTP(S) prefix.
+    let has_http_prefix = trimmed.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    if !has_http_prefix || trimmed.contains('\\') {
+        return Err(format!(
+            "{field} must start with http:// or https:// and must not contain backslashes"
+        ));
+    }
+
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("{field} must be an absolute HTTP or HTTPS URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(format!(
+            "{field} must be an absolute HTTP or HTTPS URL without credentials"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub(crate) fn normalize_payment_callback_base_url(value: &str) -> Result<String, String> {
     let normalized = normalize_payment_https_url(value, "callback_base_url")?;
     let parsed = url::Url::parse(&normalized)
@@ -123,7 +150,35 @@ pub(crate) fn payment_gateway_provider_for_payment_method(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_payment_callback_base_url, normalize_payment_https_url};
+    use super::{
+        normalize_payment_callback_base_url, normalize_payment_https_url,
+        normalize_payment_shop_url,
+    };
+
+    #[test]
+    fn shop_urls_require_explicit_http_prefix_and_reject_backslashes() {
+        for value in [
+            "https:shop.example/cards",
+            "http:/shop.example/cards",
+            r"https://shop.example\cards",
+            r"https://shop.example/cards?category=a\b",
+        ] {
+            assert!(
+                normalize_payment_shop_url(value, "endpoint_url").is_err(),
+                "the wallet would hide this shop URL: {value}"
+            );
+        }
+
+        for value in [
+            "http://shop.example/cards",
+            " HTTPS://shop.example/cards?category=gift#list ",
+        ] {
+            assert_eq!(
+                normalize_payment_shop_url(value, "endpoint_url"),
+                Ok(value.trim().to_owned())
+            );
+        }
+    }
 
     #[test]
     fn payment_urls_require_absolute_https_without_embedded_credentials() {

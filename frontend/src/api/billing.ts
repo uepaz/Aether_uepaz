@@ -30,7 +30,7 @@ export interface EpayGatewayConfig {
   updated_at?: number | null
 }
 
-export type PaymentGatewayProvider = 'epay' | 'alipay' | 'wxpay' | 'stripe'
+export type PaymentGatewayProvider = 'epay' | 'alipay' | 'wxpay' | 'stripe' | 'card_shop'
 
 export interface UpdateEpayGatewayConfigRequest {
   enabled: boolean

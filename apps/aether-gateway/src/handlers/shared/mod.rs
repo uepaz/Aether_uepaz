@@ -86,7 +86,7 @@ pub(crate) use self::payment_direct::{
     DirectPaymentCheckoutError, DirectPaymentCheckoutInput,
 };
 pub(crate) use self::payment_gateway_config::{
-    normalize_payment_callback_base_url, normalize_payment_https_url,
+    normalize_payment_callback_base_url, normalize_payment_https_url, normalize_payment_shop_url,
     payment_gateway_allow_user_refund, payment_gateway_channels_config_json,
     payment_gateway_channels_json, payment_gateway_config_json,
     payment_gateway_provider_for_payment_method, payment_gateway_refund_enabled,

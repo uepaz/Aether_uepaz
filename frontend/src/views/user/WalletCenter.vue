@@ -99,58 +99,109 @@
         </Card>
       </div>
 
-      <Card class="p-5 space-y-4">
-        <div class="flex items-center justify-between">
-          <div>
-            <h3 class="text-base font-semibold">
-              {{ t('ui.redeemCodeTopUp') }}
-            </h3>
-            <p class="text-xs text-muted-foreground mt-1">
-              {{ t('ui.enterARedeemCodeToTopUpDirectlyIntoWallet') }}
-            </p>
+      <div
+        class="grid grid-cols-1 gap-4"
+        :class="cardShopUrl ? 'lg:grid-cols-2' : ''"
+      >
+        <Card class="p-5 flex flex-col justify-between gap-4">
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0">
+              <h3 class="text-base font-semibold">
+                {{ t('ui.redeemCodeTopUp') }}
+              </h3>
+              <p class="text-xs text-muted-foreground mt-1">
+                {{ t('ui.enterARedeemCodeToTopUpDirectlyIntoWallet') }}
+              </p>
+            </div>
+            <RefreshButton
+              :loading="refreshingWallet || loadingOrders || loadingTransactions"
+              data-testid="wallet-redeem-refresh"
+              @click="refreshWallet"
+            />
           </div>
-          <RefreshButton
-            :loading="loadingOrders || loadingTransactions"
-            @click="refreshWallet"
-          />
-        </div>
 
-        <div class="grid grid-cols-1 lg:grid-cols-[1fr_auto] gap-3">
-          <Input
-            v-model="redeemForm.code"
-            :placeholder="t('ui.enterARedemptionCodeEGAbcdEfghIjklMnop')"
-            autocomplete="off"
-          />
-          <Button
-            :disabled="submittingRedeem"
-            @click="submitRedeem"
+          <div
+            class="space-y-3"
+            :class="cardShopUrl ? '' : 'max-w-2xl'"
           >
-            {{ submittingRedeem ? t('ui.redeeming') : t('ui.redeem1f52a1f') }}
-          </Button>
-        </div>
+            <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <Input
+                v-model="redeemForm.code"
+                class="flex-1 font-mono"
+                :placeholder="t('ui.enterARedemptionCodeEGAbcdEfghIjklMnop')"
+                autocomplete="off"
+                @keydown.enter="submitRedeem"
+              />
+              <Button
+                class="shrink-0 sm:px-5"
+                :disabled="submittingRedeem"
+                @click="submitRedeem"
+              >
+                {{ submittingRedeem ? t('ui.redeeming') : t('ui.redeem1f52a1f') }}
+              </Button>
+            </div>
+
+            <div
+              v-if="latestRedeem"
+              class="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground"
+            >
+              <div>
+                {{ t('ui.redeemedBatch') }} <span class="font-medium text-foreground">{{ latestRedeem.batch_name }}</span>
+              </div>
+              <div>
+                {{ t('ui.topUpAmount') }} <span class="font-medium text-foreground">{{ formatCurrency(latestRedeem.amount_usd) }}</span>
+              </div>
+              <div>
+                {{ t('ui.linkedOrder') }} <span class="font-mono text-foreground">{{ latestRedeem.order.order_no }}</span>
+              </div>
+            </div>
+          </div>
+        </Card>
 
         <div
-          v-if="latestRedeem"
-          class="rounded-xl border border-border/60 bg-muted/20 p-3 text-xs text-muted-foreground space-y-1.5"
+          v-if="cardShopUrl"
+          class="wallet-card-shop-banner flex flex-col justify-between gap-4 rounded-xl border p-5"
+          data-testid="wallet-card-shop-banner"
         >
-          <div>
-            {{ t('ui.redeemedBatch') }} <span class="font-medium text-foreground">{{ latestRedeem.batch_name }}</span>
+          <div class="flex min-w-0 items-start gap-3">
+            <div class="wallet-card-shop-icon mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg">
+              <Store class="h-4 w-4" />
+            </div>
+            <div class="min-w-0 space-y-1">
+              <div class="text-sm font-semibold text-foreground">
+                {{ t('payments.cardShop.walletPromptTitle') }}
+              </div>
+              <p class="text-xs text-muted-foreground leading-relaxed">
+                {{ t('payments.cardShop.walletPromptDesc') }}
+              </p>
+            </div>
           </div>
-          <div>
-            {{ t('ui.topUpAmount') }} <span class="font-medium text-foreground">{{ formatCurrency(latestRedeem.amount_usd) }}</span>
-          </div>
-          <div>
-            {{ t('ui.linkedOrder') }} <span class="font-mono text-foreground">{{ latestRedeem.order.order_no }}</span>
+
+          <div class="flex flex-wrap items-center pl-12">
+            <a
+              :href="cardShopUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="wallet-card-shop-link"
+              class="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-primary bg-background px-4 text-xs font-medium text-primary transition-colors hover:bg-primary hover:text-primary-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <span>{{ t('payments.cardShop.walletAction') }}</span>
+              <ExternalLink class="h-3.5 w-3.5" />
+            </a>
           </div>
         </div>
-      </Card>
+      </div>
 
-      <!-- TODO(wallet): 充值/退款用户主动操作入口暂未启用，待支付链路联调完成后再开放 -->
       <div
-        v-if="ENABLE_WALLET_ACTION_FORMS"
-        class="grid grid-cols-1 xl:grid-cols-2 gap-4"
+        v-if="showRechargeCard || showRefundCard"
+        class="grid grid-cols-1 gap-4"
+        :class="showRechargeCard && showRefundCard ? 'xl:grid-cols-2' : ''"
       >
-        <Card class="p-5 space-y-4">
+        <Card
+          v-if="showRechargeCard"
+          class="p-5 space-y-4"
+          data-testid="wallet-recharge-card"
+        >
           <div class="flex items-center justify-between">
             <h3 class="text-base font-semibold">
               {{ t('ui.startTopUp') }}
@@ -269,7 +320,11 @@
           </div>
         </Card>
 
-        <Card class="p-5 space-y-4">
+        <Card
+          v-if="showRefundCard"
+          class="p-5 space-y-4"
+          data-testid="wallet-refund-card"
+        >
           <div class="flex items-center justify-between">
             <h3 class="text-base font-semibold">
               {{ t('ui.requestRefund') }}
@@ -526,6 +581,7 @@
                 </div>
                 <RefreshButton
                   :loading="loadingOrders"
+                  data-testid="wallet-orders-refresh"
                   @click="loadOrders"
                 />
               </div>
@@ -681,6 +737,7 @@ const { t } = useI18n()
 
 import { getI18nLocale } from '@/i18n'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { ExternalLink, Store } from 'lucide-vue-next'
 import {
   Badge,
   Button,
@@ -715,13 +772,14 @@ import {
   type PaymentOrder,
   type RefundRequest,
   type WalletBalanceResponse,
+  type WalletCardShopConfig,
   type WalletRedeemResponse,
   type WalletRechargeOption,
 } from '@/api/wallet'
 import { useToast } from '@/composables/useToast'
 import { parseApiError } from '@/utils/errorParser'
 import { log } from '@/utils/logger'
-import { safePaymentTargetUrl } from '@/features/wallet/utils/paymentUrl'
+import { safeCardShopUrl, safePaymentTargetUrl } from '@/features/wallet/utils/paymentUrl'
 import {
   getPaymentInstructionString,
   getStripePaymentInstructions,
@@ -757,9 +815,11 @@ const submittingRecharge = ref(false)
 const submittingRefund = ref(false)
 
 const walletBalance = ref<WalletBalanceResponse | null>(null)
+const refreshingWallet = ref(false)
 const latestRecharge = ref<{ order: PaymentOrder; payment_instructions: Record<string, unknown> } | null>(null)
 const latestRedeem = ref<WalletRedeemResponse | null>(null)
 const rechargeOptions = ref<WalletRechargeOption[]>([])
+const cardShopConfig = ref<WalletCardShopConfig | null>(null)
 const stripeDialogOpen = ref(false)
 const stripePaymentInstructions = ref<PaymentInstructionMap | null>(null)
 
@@ -787,6 +847,9 @@ let refundEligibilityLoaded = false
 let todayCostPollTimer: ReturnType<typeof setInterval> | null = null
 let orderPollTimer: ReturnType<typeof setTimeout> | null = null
 let orderLoadVersion = 0
+let rechargeOptionsLoadVersion = 0
+let balanceLoadVersion = 0
+let refundEligibilityLoadVersion = 0
 let unmounted = false
 const pendingOrders = new Map<string, PaymentOrder>()
 
@@ -826,6 +889,14 @@ const rechargeOptionsWithKey = computed(() =>
     ].join(':'),
   }))
 )
+
+const cardShopUrl = computed(() => {
+  if (!cardShopConfig.value?.enabled || !cardShopConfig.value.shop_url) return null
+  return safeCardShopUrl(cardShopConfig.value.shop_url)
+})
+
+const showRechargeCard = computed(() => ENABLE_WALLET_ACTION_FORMS && rechargeOptionsWithKey.value.length > 0)
+const showRefundCard = computed(() => ENABLE_WALLET_ACTION_FORMS && refundEligiblePaymentMethods.value.size > 0)
 
 const selectedRechargeOption = computed(() => {
   if (rechargeOptionsWithKey.value.length === 0) return null
@@ -918,6 +989,7 @@ const dailyQuotaRemainingPercent = computed(() => {
 
 onMounted(async () => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
+  void loadRefundEligibility()
   try {
     await Promise.all([
       loadBalance(),
@@ -935,6 +1007,9 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unmounted = true
   orderLoadVersion += 1
+  rechargeOptionsLoadVersion += 1
+  balanceLoadVersion += 1
+  refundEligibilityLoadVersion += 1
   stopTodayCostPolling()
   stopOrderPolling()
   document.removeEventListener('visibilitychange', handleVisibilityChange)
@@ -950,24 +1025,45 @@ watch(refundableOrders, () => {
 })
 
 async function refreshWallet() {
-  await loadOrders()
-  await Promise.all([loadBalance(), loadTransactions()])
+  if (refreshingWallet.value) return
+  refreshingWallet.value = true
+  try {
+    await Promise.allSettled([
+      loadRechargeOptions(),
+      loadRefundEligibility(),
+      loadOrders().then(() => Promise.allSettled([loadBalance(), loadTransactions()])),
+    ])
+  } finally {
+    refreshingWallet.value = false
+  }
 }
 
 async function loadBalance() {
-  walletBalance.value = await walletApi.getBalance()
+  const version = ++balanceLoadVersion
+  try {
+    const balance = await walletApi.getBalance()
+    if (unmounted || version !== balanceLoadVersion) return
+    walletBalance.value = balance
+  } catch (error) {
+    if (unmounted || version !== balanceLoadVersion) return
+    log.error('加载钱包余额失败:', error)
+  }
 }
 
 async function loadRechargeOptions() {
+  const version = ++rechargeOptionsLoadVersion
   try {
     const response = await walletApi.listRechargeOptions()
-    rechargeOptions.value = response.items
-    if (!rechargeForm.payment_option_key && rechargeOptionsWithKey.value.length > 0) {
+    if (unmounted || version !== rechargeOptionsLoadVersion) return
+    rechargeOptions.value = response.items || []
+    cardShopConfig.value = response.card_shop ?? null
+    if (!rechargeOptionsWithKey.value.some(option => option.key === rechargeForm.payment_option_key)) {
       const preferred = rechargeOptionsWithKey.value.find(option => option.payment_provider === 'epay')
         || rechargeOptionsWithKey.value[0]
-      rechargeForm.payment_option_key = preferred.key
+      rechargeForm.payment_option_key = preferred?.key ?? ''
     }
   } catch (error) {
+    if (unmounted || version !== rechargeOptionsLoadVersion) return
     log.error('加载充值方式失败:', error)
     showError(parseApiError(error, t('ui.failedToLoadTopUpMethods')))
   }
@@ -1115,9 +1211,11 @@ async function reloadOrders(silent: boolean) {
 }
 
 async function loadRefundEligibility() {
+  const version = ++refundEligibilityLoadVersion
   loadingRefundEligibility.value = true
   try {
     const resp = await walletApi.listRefundEligibleProviders()
+    if (unmounted || version !== refundEligibilityLoadVersion) return
     refundEligiblePaymentMethods.value = new Set(
       (resp.payment_methods || [])
         .map(item => item.trim().toLowerCase())
@@ -1126,10 +1224,13 @@ async function loadRefundEligibility() {
     refundEligibilityLoaded = true
     syncRefundOrderSelection()
   } catch (error) {
+    if (unmounted || version !== refundEligibilityLoadVersion) return
     refundEligiblePaymentMethods.value = new Set()
     log.error('加载退款资格失败:', error)
   } finally {
-    loadingRefundEligibility.value = false
+    if (!unmounted && version === refundEligibilityLoadVersion) {
+      loadingRefundEligibility.value = false
+    }
   }
 }
 
@@ -1179,6 +1280,7 @@ async function refreshRefundPanel() {
 }
 
 async function submitRedeem() {
+  if (submittingRedeem.value) return
   if (!redeemForm.code.trim()) {
     showError(t('ui.enterARedemptionCode'))
     return
@@ -1427,3 +1529,15 @@ function formatDateTime(value: string | null | undefined): string {
 }
 
 </script>
+
+<style scoped>
+.wallet-card-shop-banner {
+  border-color: color-mix(in oklch, var(--primary) 26%, transparent);
+  background-color: color-mix(in oklch, var(--primary) 6%, transparent);
+}
+
+.wallet-card-shop-icon {
+  background-color: color-mix(in oklch, var(--primary) 13%, transparent);
+  color: var(--primary);
+}
+</style>

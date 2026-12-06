@@ -9,7 +9,8 @@
           <Button
             variant="outline"
             size="sm"
-            :disabled="testing || loading"
+            data-testid="payment-gateway-test-button"
+            :disabled="testing || loading || !canMutateActiveProvider"
             @click="testGateway"
           >
             <PlugZap class="mr-2 h-4 w-4" />
@@ -17,7 +18,8 @@
           </Button>
           <Button
             size="sm"
-            :disabled="saving || loading"
+            data-testid="payment-gateway-save-button"
+            :disabled="saving || loading || !canMutateActiveProvider"
             @click="saveConfig"
           >
             <Save class="mr-2 h-4 w-4" />
@@ -29,12 +31,14 @@
 
     <div class="mt-6 space-y-6">
       <Card class="p-4">
-        <div class="grid grid-cols-2 gap-2 md:grid-cols-4">
+        <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-5">
           <Button
             v-for="provider in providers"
             :key="provider.key"
             :variant="activeProvider === provider.key ? 'default' : 'outline'"
+            :disabled="saving"
             size="sm"
+            :data-testid="`payment-provider-tab-${provider.key}`"
             @click="selectProvider(provider.key)"
           >
             {{ provider.label }}
@@ -48,6 +52,89 @@
       >
         <LoadingState :message="t('ui.loadingPaymentConfiguration')" />
       </div>
+
+      <Card
+        v-else-if="loadError"
+        class="p-6"
+        data-testid="payment-gateway-load-error"
+      >
+        <div class="flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-center">
+          <div class="space-y-1">
+            <p class="text-sm font-medium text-destructive">
+              {{ loadError }}
+            </p>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            @click="loadConfig()"
+          >
+            {{ t('vscodex.connection.retry') }}
+          </Button>
+        </div>
+      </Card>
+
+      <template v-else-if="isCardShopProvider">
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <Card class="p-5">
+            <div class="text-xs uppercase tracking-wider text-muted-foreground">
+              {{ t('ui.gatewayStatus') }}
+            </div>
+            <div class="mt-3 flex items-center gap-3">
+              <Badge :variant="form.enabled ? 'success' : 'secondary'">
+                {{ form.enabled ? t('ui.enableddfb8022') : t('ui.disabled') }}
+              </Badge>
+              <Switch v-model="form.enabled" />
+            </div>
+          </Card>
+          <Card class="p-5">
+            <div class="text-xs uppercase tracking-wider text-muted-foreground">
+              {{ t('payments.cardShop.shopUrlStatus') }}
+            </div>
+            <div class="mt-3 flex items-center justify-between gap-3">
+              <Badge :variant="validCardShopUrl ? 'success' : 'warning'">
+                {{ validCardShopUrl ? t('payments.cardShop.configured') : t('payments.cardShop.unconfigured') }}
+              </Badge>
+              <a
+                v-if="validCardShopUrl"
+                :href="validCardShopUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+              >
+                <span>{{ t('payments.cardShop.previewLink') }}</span>
+                <ExternalLink class="h-3.5 w-3.5" />
+              </a>
+            </div>
+          </Card>
+        </div>
+
+        <CardSection
+          :title="t('payments.cardShop.title')"
+          :description="t('payments.cardShop.description')"
+        >
+          <div class="space-y-2 max-w-2xl">
+            <Label for="card-shop-url">{{ t('payments.cardShop.shopUrlLabel') }}</Label>
+            <Input
+              id="card-shop-url"
+              v-model="form.endpoint_url"
+              type="url"
+              :placeholder="t('payments.cardShop.shopUrlPlaceholder')"
+              autocomplete="off"
+            />
+            <p class="text-xs text-muted-foreground">
+              {{ t('payments.cardShop.shopUrlHint') }}
+            </p>
+          </div>
+        </CardSection>
+
+        <p
+          v-if="updatedAtText"
+          class="text-xs text-muted-foreground"
+        >
+          {{ t('ui.lastUpdated') }}{{ updatedAtText }}
+        </p>
+      </template>
 
       <template v-else>
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-5">
@@ -409,8 +496,9 @@ const { t } = useI18n()
 
 import { getI18nLocale } from '@/i18n'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { CircleHelp, PlugZap, Plus, Save, Trash2 } from 'lucide-vue-next'
+import { CircleHelp, ExternalLink, PlugZap, Plus, Save, Trash2 } from 'lucide-vue-next'
 import { epayGatewayApi, type EpayChannelConfig, type PaymentGatewayProvider } from '@/api/billing'
+import { safeCardShopUrl } from '@/features/wallet/utils/paymentUrl'
 import {
   Badge,
   Button,
@@ -500,9 +588,20 @@ const providers: Array<{
       { channel: 'link', display_name: 'Link', fee_rate: 0 },
     ],
   },
+  {
+    key: 'card_shop',
+    get label() { return t('payments.cardShop.label') },
+    get description() { return t('payments.cardShop.description') },
+    fields: [],
+    defaultChannels: [],
+  },
 ]
 
 const activeProvider = ref<PaymentGatewayProvider>('epay')
+const loadedProvider = ref<PaymentGatewayProvider | null>(null)
+const loadError = ref<string | null>(null)
+let loadRequestId = 0
+let unmounted = false
 const loading = ref(true)
 const saving = ref(false)
 const testing = ref(false)
@@ -529,6 +628,10 @@ const activeProviderMeta = computed(() =>
   providers.find(provider => provider.key === activeProvider.value) || providers[0]
 )
 
+const isCardShopProvider = computed(() => activeProvider.value === 'card_shop')
+const validCardShopUrl = computed(() => safeCardShopUrl(form.endpoint_url || ''))
+const canMutateActiveProvider = computed(() => loadedProvider.value === activeProvider.value && !loadError.value)
+
 const visibleFields = computed(() => activeProviderMeta.value.fields)
 
 const updatedAtText = computed(() => {
@@ -547,14 +650,38 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  loadRequestId += 1
   document.removeEventListener('pointerdown', handlePaymentHelpOutsidePointerDown, true)
 })
 
+function resetFormForProvider(provider: PaymentGatewayProvider) {
+  const meta = providers.find(item => item.key === provider) || providers[0]
+  form.enabled = false
+  form.endpoint_url = ''
+  form.callback_base_url = ''
+  form.pay_currency = 'CNY'
+  form.usd_exchange_rate = 7.2
+  form.min_recharge_usd = 1
+  form.refund_enabled = false
+  form.allow_user_refund = false
+  form.channels = meta.defaultChannels.map((item) => ({ ...item }))
+  hasSecret.value = false
+  hasSecretKeys.value = []
+  updatedAt.value = null
+  for (const key of Object.keys(fieldValues)) {
+    delete fieldValues[key]
+  }
+  for (const field of meta.fields) {
+    fieldValues[field.key] = ''
+  }
+}
+
 async function selectProvider(provider: PaymentGatewayProvider) {
-  if (activeProvider.value === provider) return
+  if (saving.value || activeProvider.value === provider) return
   closePaymentHelp()
   activeProvider.value = provider
-  await loadConfig()
+  await loadConfig(provider)
 }
 
 function togglePaymentHelp(provider: PaymentGatewayProvider) {
@@ -572,10 +699,16 @@ function handlePaymentHelpOutsidePointerDown(event: PointerEvent) {
   closePaymentHelp()
 }
 
-async function loadConfig() {
+async function loadConfig(provider: PaymentGatewayProvider = activeProvider.value) {
+  const requestId = ++loadRequestId
+  loadedProvider.value = null
+  loadError.value = null
+  resetFormForProvider(provider)
   loading.value = true
   try {
-    const config = await epayGatewayApi.get(activeProvider.value)
+    const config = await epayGatewayApi.get(provider)
+    if (unmounted || requestId !== loadRequestId || provider !== activeProvider.value) return
+    const meta = providers.find(item => item.key === provider) || providers[0]
     form.enabled = config.enabled
     form.endpoint_url = config.endpoint_url || ''
     form.callback_base_url = config.callback_base_url || ''
@@ -589,14 +722,14 @@ async function loadConfig() {
         const feeRate = Number(item.fee_rate ?? 0)
         return { ...item, fee_rate: Number.isFinite(feeRate) && feeRate >= 0 ? feeRate : 0 }
       })
-      : activeProviderMeta.value.defaultChannels.map((item) => ({ ...item }))
+      : meta.defaultChannels.map((item) => ({ ...item }))
     hasSecret.value = config.has_secret
     hasSecretKeys.value = config.has_secret_keys || []
     updatedAt.value = config.updated_at ?? null
 
     resetFieldValues()
     const savedConfig = config.config || {}
-    for (const field of visibleFields.value) {
+    for (const field of meta.fields) {
       if (field.key === 'merchant_id') {
         fieldValues[field.key] = config.merchant_id || ''
       } else {
@@ -604,11 +737,17 @@ async function loadConfig() {
         fieldValues[field.key] = typeof value === 'string' ? value : ''
       }
     }
+    loadedProvider.value = provider
   } catch (err) {
+    if (unmounted || requestId !== loadRequestId || provider !== activeProvider.value) return
+    const message = parseApiError(err, '加载支付配置失败')
+    loadError.value = message
     log.error('加载支付配置失败:', err)
-    showError(parseApiError(err, '加载支付配置失败'))
+    showError(message)
   } finally {
-    loading.value = false
+    if (!unmounted && requestId === loadRequestId && provider === activeProvider.value) {
+      loading.value = false
+    }
   }
 }
 
@@ -649,6 +788,16 @@ function normalizeChannels(): EpayChannelConfig[] {
 }
 
 function validateForm(): string | null {
+  if (isCardShopProvider.value) {
+    const trimmedUrl = form.endpoint_url.trim()
+    if (form.enabled && !trimmedUrl) {
+      return t('payments.cardShop.shopUrlRequired')
+    }
+    if (trimmedUrl && !safeCardShopUrl(trimmedUrl)) {
+      return t('payments.cardShop.shopUrlInvalid')
+    }
+    return null
+  }
   if (activeProvider.value === 'epay' && !form.endpoint_url.trim()) return t('ui.enterTheEpayApiUrl')
   if (!form.pay_currency.trim()) return t('ui.enterThePaymentCurrency')
   if (!Number.isFinite(Number(form.usd_exchange_rate)) || Number(form.usd_exchange_rate) <= 0) {
@@ -675,6 +824,11 @@ function validateForm(): string | null {
 }
 
 async function saveConfig() {
+  const targetProvider = activeProvider.value
+  const requestId = loadRequestId
+  if (loading.value || saving.value || loadedProvider.value !== targetProvider || loadError.value) {
+    return
+  }
   const validationError = validateForm()
   if (validationError) {
     showError(validationError)
@@ -693,24 +847,40 @@ async function saveConfig() {
         configFields[field.key] = value
       }
     }
-    const payload = {
-      enabled: form.enabled,
-      endpoint_url: form.endpoint_url.trim(),
-      callback_base_url: form.callback_base_url.trim() || null,
-      merchant_id: fieldValues.merchant_id?.trim() || '',
-      pay_currency: form.pay_currency.trim().toUpperCase(),
-      usd_exchange_rate: Number(form.usd_exchange_rate),
-      min_recharge_usd: Number(form.min_recharge_usd),
-      channels: normalizeChannels(),
-      refund_enabled: form.refund_enabled,
-      allow_user_refund: form.refund_enabled && form.allow_user_refund,
-      config: configFields,
-      secrets,
-      ...(activeProvider.value === 'epay' && fieldValues.merchant_key?.trim()
-        ? { merchant_key: fieldValues.merchant_key.trim() }
-        : {}),
-    }
-    const config = await epayGatewayApi.update(payload, activeProvider.value)
+    const payload = targetProvider === 'card_shop'
+      ? {
+          enabled: form.enabled,
+          endpoint_url: form.endpoint_url.trim(),
+          callback_base_url: null,
+          merchant_id: '',
+          pay_currency: 'CNY',
+          usd_exchange_rate: 1,
+          min_recharge_usd: 1,
+          channels: [],
+          refund_enabled: false,
+          allow_user_refund: false,
+          config: {},
+          secrets: {},
+        }
+      : {
+          enabled: form.enabled,
+          endpoint_url: form.endpoint_url.trim(),
+          callback_base_url: form.callback_base_url.trim() || null,
+          merchant_id: fieldValues.merchant_id?.trim() || '',
+          pay_currency: form.pay_currency.trim().toUpperCase(),
+          usd_exchange_rate: Number(form.usd_exchange_rate),
+          min_recharge_usd: Number(form.min_recharge_usd),
+          channels: normalizeChannels(),
+          refund_enabled: form.refund_enabled,
+          allow_user_refund: form.refund_enabled && form.allow_user_refund,
+          config: configFields,
+          secrets,
+          ...(targetProvider === 'epay' && fieldValues.merchant_key?.trim()
+            ? { merchant_key: fieldValues.merchant_key.trim() }
+            : {}),
+        }
+    const config = await epayGatewayApi.update(payload, targetProvider)
+    if (unmounted || requestId !== loadRequestId || activeProvider.value !== targetProvider) return
     hasSecret.value = config.has_secret
     hasSecretKeys.value = config.has_secret_keys || []
     updatedAt.value = config.updated_at ?? null
@@ -722,21 +892,32 @@ async function saveConfig() {
     }
     success(t('ui.paymentConfigurationSaved'))
   } catch (err) {
-    log.error('保存支付配置失败:', err)
-    showError(parseApiError(err, '保存支付配置失败'))
+    if (!unmounted && requestId === loadRequestId && activeProvider.value === targetProvider) {
+      log.error('保存支付配置失败:', err)
+      showError(parseApiError(err, '保存支付配置失败'))
+    }
   } finally {
     saving.value = false
   }
 }
 
 async function testGateway() {
+  const targetProvider = activeProvider.value
+  const requestId = loadRequestId
+  if (loading.value || testing.value || loadedProvider.value !== targetProvider || loadError.value) {
+    return
+  }
   testing.value = true
   try {
-    await epayGatewayApi.test(activeProvider.value)
-    success(t('ui.paymentConfigurationIsValid'))
+    await epayGatewayApi.test(targetProvider)
+    if (!unmounted && requestId === loadRequestId && activeProvider.value === targetProvider) {
+      success(t('ui.paymentConfigurationIsValid'))
+    }
   } catch (err) {
-    log.error('测试支付配置失败:', err)
-    showError(parseApiError(err, '测试支付配置失败'))
+    if (!unmounted && requestId === loadRequestId && activeProvider.value === targetProvider) {
+      log.error('测试支付配置失败:', err)
+      showError(parseApiError(err, '测试支付配置失败'))
+    }
   } finally {
     testing.value = false
   }

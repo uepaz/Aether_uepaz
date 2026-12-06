@@ -11,6 +11,8 @@ const walletApiMock = vi.hoisted(() => ({
   listRechargeOrders: vi.fn(),
   getRechargeOrder: vi.fn(),
   createRechargeOrder: vi.fn(),
+  listRefundEligibleProviders: vi.fn(),
+  redeemCode: vi.fn(),
 }))
 const toastMock = vi.hoisted(() => ({ success: vi.fn(), info: vi.fn(), error: vi.fn() }))
 
@@ -19,16 +21,29 @@ vi.mock('@/composables/useToast', () => ({ useToast: () => toastMock }))
 vi.mock('@/utils/logger', () => ({ log: { error: vi.fn() } }))
 vi.mock('@/components/ui', async () => {
   const { defineComponent, h } = await import('vue')
-  const passthrough = defineComponent({ setup: (_, { slots }) => () => h('div', slots.default?.()) })
+  const { default: Input } = await import('@/components/ui/input.vue')
+  const passthrough = defineComponent({
+    inheritAttrs: false,
+    setup: (_, { attrs, slots }) => () => h('div', attrs, slots.default?.()),
+  })
   const button = defineComponent({ setup: (_, { slots }) => () => h('button', slots.default?.()) })
   return {
     ...Object.fromEntries([
-      'Badge', 'Card', 'Input', 'Label', 'Select', 'SelectContent', 'SelectItem',
+      'Badge', 'Card', 'Label', 'Select', 'SelectContent', 'SelectItem',
       'SelectTrigger', 'SelectValue', 'Table', 'TableBody', 'TableCell', 'TableHead',
       'TableHeader', 'TableRow', 'Tabs', 'TabsContent', 'TabsList', 'TabsTrigger', 'Textarea',
     ].map(name => [name, passthrough])),
+    Input,
     Button: button,
-    RefreshButton: defineComponent({ setup: () => () => h('button', { 'data-refresh': true }, '刷新') }),
+    RefreshButton: defineComponent({
+      inheritAttrs: false,
+      props: { loading: Boolean },
+      setup: (props, { attrs }) => () => h('button', {
+        ...attrs,
+        'data-refresh': true,
+        'data-loading': props.loading ? 'true' : 'false',
+      }, '刷新'),
+    }),
     Pagination: defineComponent({
       props: { current: Number },
       emits: ['update:current'],
@@ -118,8 +133,9 @@ beforeEach(() => {
   walletApiMock.getBalance.mockResolvedValue(walletBalance(2))
   walletApiMock.getFlow.mockResolvedValue({ items: [], total: 0, today_entry: null })
   walletApiMock.getTodayCost.mockResolvedValue(null)
-  walletApiMock.listRechargeOptions.mockResolvedValue({ items: [] })
+  walletApiMock.listRechargeOptions.mockResolvedValue({ items: [], card_shop: null })
   walletApiMock.listRechargeOrders.mockResolvedValue(orderResponse([paymentOrder()]))
+  walletApiMock.listRefundEligibleProviders.mockResolvedValue({ payment_methods: [] })
 })
 
 afterEach(() => {
@@ -132,6 +148,32 @@ afterEach(() => {
 })
 
 describe('WalletCenter recharge synchronization', () => {
+  it('submits only once on repeated Enter while redemption is pending and allows retry after failure', async () => {
+    let rejectRedemption!: (reason: Error) => void
+    walletApiMock.redeemCode.mockReturnValueOnce(new Promise<never>((_, reject) => {
+      rejectRedemption = reject
+    }))
+    walletApiMock.redeemCode.mockRejectedValueOnce(new Error('retry failed'))
+
+    const { root } = await mountWallet()
+    const input = root.querySelector<HTMLInputElement>('input.font-mono')!
+    input.value = 'ABCD-EFGH'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+
+    const pressEnter = () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    pressEnter()
+    pressEnter()
+    expect(walletApiMock.redeemCode).toHaveBeenCalledOnce()
+    expect(walletApiMock.redeemCode).toHaveBeenCalledWith({ code: 'ABCD-EFGH' })
+
+    rejectRedemption(new Error('temporary error'))
+    await flushPromises()
+    pressEnter()
+    await flushPromises()
+    expect(walletApiMock.redeemCode).toHaveBeenCalledTimes(2)
+  })
+
   it('waits for server credit after Stripe submission and refreshes the credited balance and flow', async () => {
     const { root } = await mountWallet()
     root.querySelector<HTMLButtonElement>('[data-stripe-success]')!.click()
@@ -162,7 +204,7 @@ describe('WalletCenter recharge synchronization', () => {
     const { root } = await mountWallet()
     walletApiMock.listRechargeOrders.mockResolvedValue(orderResponse([paymentOrder('credited')], 12))
 
-    root.querySelectorAll<HTMLButtonElement>('[data-refresh]')[4]!.click()
+    root.querySelector<HTMLButtonElement>('[data-testid="wallet-orders-refresh"]')!.click()
     await flushPromises()
 
     expect(root.textContent).toContain('$12.00')
@@ -223,5 +265,136 @@ describe('WalletCenter recharge synchronization', () => {
     resolve(orderResponse([paymentOrder()]))
     await flushPromises()
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('hides recharge and refund cards when no payment method or refund capability is enabled', async () => {
+    const { root } = await mountWallet()
+    expect(root.querySelector('[data-testid="wallet-recharge-card"]')).toBeNull()
+    expect(root.querySelector('[data-testid="wallet-refund-card"]')).toBeNull()
+    expect(root.querySelector('[data-testid="wallet-card-shop-banner"]')).toBeNull()
+  })
+
+  it('shows the wallet while refund eligibility is still loading', async () => {
+    let resolveEligibility!: (value: { payment_methods: string[] }) => void
+    walletApiMock.listRefundEligibleProviders.mockReturnValueOnce(
+      new Promise<{ payment_methods: string[] }>(resolve => { resolveEligibility = resolve }),
+    )
+    walletApiMock.getBalance.mockResolvedValue(walletBalance(42))
+    walletApiMock.listRechargeOrders.mockResolvedValue(orderResponse([], 42))
+    walletApiMock.listRechargeOptions.mockResolvedValue({
+      items: [],
+      card_shop: { enabled: true, shop_url: 'https://shop.example/cards' },
+    })
+
+    const { root } = await mountWallet()
+    expect(root.textContent).toContain('$42.00')
+    expect(root.querySelector('[data-testid="wallet-redeem-refresh"]')).not.toBeNull()
+    expect(root.querySelector('[data-testid="wallet-card-shop-link"]')?.getAttribute('href'))
+      .toBe('https://shop.example/cards')
+    expect(root.querySelector('[data-testid="wallet-refund-card"]')).toBeNull()
+
+    resolveEligibility({ payment_methods: ['epay'] })
+    await flushPromises()
+    expect(root.querySelector('[data-testid="wallet-refund-card"]')).not.toBeNull()
+  })
+
+  it('refreshes the purchase link and removes it when the shop is disabled without remounting the wallet', async () => {
+    const { root } = await mountWallet()
+    const refresh = root.querySelector<HTMLButtonElement>('[data-testid="wallet-redeem-refresh"]')!
+    const shopLink = () => root.querySelector<HTMLAnchorElement>('[data-testid="wallet-card-shop-link"]')
+    expect(shopLink()).toBeNull()
+
+    for (const shopUrl of ['https://first.example/cards', 'https://second.example/codes']) {
+      walletApiMock.listRechargeOptions.mockResolvedValue({
+        items: [],
+        card_shop: { enabled: true, shop_url: shopUrl },
+      })
+      refresh.click()
+      await flushPromises()
+      expect(shopLink()?.getAttribute('href')).toBe(shopUrl)
+    }
+
+    walletApiMock.listRechargeOptions.mockResolvedValue({ items: [], card_shop: null })
+    refresh.click()
+    await flushPromises()
+    expect(shopLink()).toBeNull()
+  })
+
+  it('shows card shop banner beside redeem code and renders recharge/refund cards only when enabled', async () => {
+    walletApiMock.listRechargeOptions.mockResolvedValue({
+      items: [{
+        payment_method: 'epay',
+        payment_provider: 'epay',
+        payment_channel: 'alipay',
+        display_name: '支付宝',
+        pay_currency: 'CNY',
+        usd_exchange_rate: 7.2,
+      }],
+      card_shop: {
+        enabled: true,
+        shop_url: 'https://shop.example.com/cards',
+      },
+    })
+    walletApiMock.listRefundEligibleProviders.mockResolvedValue({
+      payment_methods: ['epay'],
+    })
+
+    const { root } = await mountWallet()
+    expect(root.querySelector('[data-testid="wallet-recharge-card"]')).not.toBeNull()
+    expect(root.querySelector('[data-testid="wallet-refund-card"]')).not.toBeNull()
+    const shopLink = root.querySelector<HTMLAnchorElement>('[data-testid="wallet-card-shop-link"]')
+    expect(shopLink).not.toBeNull()
+    expect(shopLink?.getAttribute('href')).toBe('https://shop.example.com/cards')
+    expect(root.textContent).not.toContain('shop.example.com')
+  })
+
+  it('keeps refresh locked when balance query fails while recharge options are still pending and prevents stale overwrite', async () => {
+    walletApiMock.listRechargeOptions.mockResolvedValueOnce({
+      items: [],
+      card_shop: { enabled: true, shop_url: 'https://initial.example/cards' },
+    })
+
+    const { root } = await mountWallet()
+    const refresh = root.querySelector<HTMLButtonElement>('[data-testid="wallet-redeem-refresh"]')!
+    const shopLink = () => root.querySelector<HTMLAnchorElement>('[data-testid="wallet-card-shop-link"]')
+    expect(shopLink()?.getAttribute('href')).toBe('https://initial.example/cards')
+
+    let resolveSlowOptions!: (value: { items: []; card_shop: { enabled: boolean; shop_url: string } }) => void
+    const slowOptions = new Promise<{ items: []; card_shop: { enabled: boolean; shop_url: string } }>((resolve) => {
+      resolveSlowOptions = resolve
+    })
+    walletApiMock.getBalance.mockRejectedValueOnce(new Error('balance unavailable'))
+    walletApiMock.listRechargeOptions.mockReturnValueOnce(slowOptions)
+
+    refresh.click()
+    await flushPromises()
+
+    // Even though getBalance rejected, refresh must wait for listRechargeOptions to finish
+    expect(refresh.getAttribute('data-loading')).toBe('true')
+    expect(walletApiMock.listRechargeOptions).toHaveBeenCalledTimes(2)
+
+    // Clicking refresh again while the slow recharge-options request is still in flight is ignored
+    refresh.click()
+    await flushPromises()
+    expect(walletApiMock.listRechargeOptions).toHaveBeenCalledTimes(2)
+
+    // Once the slow request settles, refresh unlocks and applies the result
+    resolveSlowOptions({
+      items: [],
+      card_shop: { enabled: true, shop_url: 'https://old.example/cards' },
+    })
+    await flushPromises()
+    expect(refresh.getAttribute('data-loading')).toBe('false')
+    expect(shopLink()?.getAttribute('href')).toBe('https://old.example/cards')
+
+    // Subsequent refresh updates cleanly to the newest shop URL
+    walletApiMock.getBalance.mockResolvedValueOnce(walletBalance(2))
+    walletApiMock.listRechargeOptions.mockResolvedValueOnce({
+      items: [],
+      card_shop: { enabled: true, shop_url: 'https://new.example/cards' },
+    })
+    refresh.click()
+    await flushPromises()
+    expect(shopLink()?.getAttribute('href')).toBe('https://new.example/cards')
   })
 })

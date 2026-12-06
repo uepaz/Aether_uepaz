@@ -183,6 +183,16 @@ export interface WalletRechargeOption {
   fee_rate?: number
 }
 
+export interface WalletCardShopConfig {
+  enabled: boolean
+  shop_url: string
+}
+
+export interface WalletRechargeOptionsResponse {
+  items: WalletRechargeOption[]
+  card_shop?: WalletCardShopConfig | null
+}
+
 export interface WalletRefundCreateRequest {
   amount_usd: number
   payment_order_id?: string
@@ -237,8 +247,8 @@ export const walletApi = {
     return response.data
   },
 
-  async listRechargeOptions(): Promise<{ items: WalletRechargeOption[] }> {
-    const response = await apiClient.get<{ items: WalletRechargeOption[] }>('/api/wallet/recharge/options')
+  async listRechargeOptions(): Promise<WalletRechargeOptionsResponse> {
+    const response = await apiClient.get<WalletRechargeOptionsResponse>('/api/wallet/recharge/options')
     return response.data
   },
 
