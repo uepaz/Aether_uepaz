@@ -82,8 +82,8 @@ pub(crate) async fn capture_paid_referral_obligations(
         // Legacy rows may not have tracked payments while the feature was off.
         // Use actual historical credit facts only to rule out a new first-paid
         // award; never infer an old rate or create historical money obligations.
-        sqlx::query_scalar::<_,String>("SELECT id FROM payment_orders WHERE user_id=$1 AND id<>$2 AND (status IN ('credited','refunded') OR credited_at IS NOT NULL) AND order_kind IN ('wallet_recharge','plan_purchase') AND amount_usd>0 AND LOWER(BTRIM(payment_method)) NOT IN ('manual','admin_manual','redeem_code','gift','card_code','gift_code','card_recharge') ORDER BY COALESCE(credited_at,paid_at,created_at),id LIMIT 1")
-            .bind(&invitee).bind(order_id).fetch_optional(&mut **tx).await.map_err(DataLayerError::postgres)?
+        sqlx::query_scalar::<_,String>("SELECT id FROM payment_orders WHERE user_id=$1 AND id<>$2 AND (status IN ('credited','refunded') OR credited_at IS NOT NULL) AND order_kind IN ('wallet_recharge','plan_purchase') AND amount_usd>0 AND (LOWER(BTRIM(payment_method)) NOT IN ('manual','admin_manual','redeem_code','gift','card_code','gift_code','card_recharge') OR (LOWER(BTRIM(payment_method))='card_code' AND COALESCE(gateway_response->$3->>'eligible','false')='true')) ORDER BY COALESCE(credited_at,paid_at,created_at),id LIMIT 1")
+            .bind(&invitee).bind(order_id).bind(REFERRAL_SNAPSHOT_KEY).fetch_optional(&mut **tx).await.map_err(DataLayerError::postgres)?
     } else {
         None
     };

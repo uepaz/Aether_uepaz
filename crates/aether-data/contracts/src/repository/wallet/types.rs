@@ -666,6 +666,28 @@ pub struct DeleteAdminRedeemCodeBatchInput {
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UpdateAdminRedeemCodeBatchBalanceBucketInput {
+    pub batch_id: String,
+    pub balance_bucket: String,
+    pub operator_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AppendAdminRedeemCodesInput {
+    pub batch_id: String,
+    pub count: usize,
+    pub operator_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UpdateAdminRedeemCodeBatchInput {
+    pub batch_id: String,
+    pub name: Option<String>,
+    pub amount_usd: Option<f64>,
+    pub operator_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DisableAdminRedeemCodeInput {
     pub code_id: String,
     pub operator_id: Option<String>,
@@ -1893,15 +1915,17 @@ pub fn validate_redeem_wallet_credit(
         return Err("wallet amount is invalid".to_string());
     }
 
-    let after_recharge = if balance_bucket == "recharge" {
-        before_recharge + amount_usd
+    let (after_recharge, after_gift) = if balance_bucket == "recharge" {
+        (before_recharge + amount_usd, before_gift)
+    } else if before_recharge < 0.0 {
+        let overdraft_debt = -before_recharge;
+        if amount_usd >= overdraft_debt {
+            (0.0, before_gift + (amount_usd - overdraft_debt))
+        } else {
+            (before_recharge + amount_usd, before_gift)
+        }
     } else {
-        before_recharge
-    };
-    let after_gift = if balance_bucket == "recharge" {
-        before_gift
-    } else {
-        before_gift + amount_usd
+        (before_recharge, before_gift + amount_usd)
     };
     let after_total_recharged = before_total_recharged + amount_usd;
     if !after_recharge.is_finite()
@@ -3068,6 +3092,21 @@ pub trait WalletWriteRepository: Send + Sync {
         input: DeleteAdminRedeemCodeBatchInput,
     ) -> Result<WalletMutationOutcome<StoredAdminRedeemCodeBatch>, crate::DataLayerError>;
 
+    async fn update_admin_redeem_code_batch_balance_bucket(
+        &self,
+        input: UpdateAdminRedeemCodeBatchBalanceBucketInput,
+    ) -> Result<WalletMutationOutcome<StoredAdminRedeemCodeBatch>, crate::DataLayerError>;
+
+    async fn append_admin_redeem_codes(
+        &self,
+        input: AppendAdminRedeemCodesInput,
+    ) -> Result<WalletMutationOutcome<CreateAdminRedeemCodeBatchResult>, crate::DataLayerError>;
+
+    async fn update_admin_redeem_code_batch(
+        &self,
+        input: UpdateAdminRedeemCodeBatchInput,
+    ) -> Result<WalletMutationOutcome<StoredAdminRedeemCodeBatch>, crate::DataLayerError>;
+
     async fn disable_admin_redeem_code(
         &self,
         input: DisableAdminRedeemCodeInput,
@@ -4111,5 +4150,28 @@ mod tests {
             "status": "success",
             "gateway_refund": { "status": "processing" }
         })));
+    }
+
+    #[test]
+    fn redeem_wallet_credit_gift_bucket_offsets_negative_recharge_overdraft_first() {
+        // User had -$0.01 overdraft in recharge_balance and redeems a $20 gift code:
+        // recharge_balance is restored to 0.0 (never positive/refundable) and $19.99 goes to gift_balance.
+        let (after_recharge, after_gift, after_total) =
+            super::validate_redeem_wallet_credit("gift", 20.0, -0.01, 0.0, 92.40).unwrap();
+        assert_eq!(after_recharge, 0.0);
+        assert!((after_gift - 19.99).abs() < 1e-9);
+        assert!((after_total - 112.40).abs() < 1e-9);
+
+        // Partial overdraft repayment: -$5.00 + $2.00 gift code -> recharge -$3.00, gift $0.00.
+        let (after_recharge, after_gift, _) =
+            super::validate_redeem_wallet_credit("gift", 2.0, -5.0, 0.0, 10.0).unwrap();
+        assert!((after_recharge - (-3.0)).abs() < 1e-9);
+        assert_eq!(after_gift, 0.0);
+
+        // Recharge bucket credits recharge_balance directly.
+        let (after_recharge, after_gift, _) =
+            super::validate_redeem_wallet_credit("recharge", 20.0, -0.01, 1.0, 92.40).unwrap();
+        assert!((after_recharge - 19.99).abs() < 1e-9);
+        assert_eq!(after_gift, 1.0);
     }
 }

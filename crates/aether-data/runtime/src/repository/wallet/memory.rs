@@ -37,7 +37,9 @@ use super::{
     StoredAdminWalletListPage, StoredAdminWalletRefund, StoredAdminWalletRefundPage,
     StoredAdminWalletRefundRequestPage, StoredAdminWalletTransaction,
     StoredAdminWalletTransactionPage, StoredWalletDailyUsageLedger,
-    StoredWalletDailyUsageLedgerPage, StoredWalletSnapshot, UpdateAdminWalletRefundGatewayInput,
+    StoredWalletDailyUsageLedgerPage, StoredWalletSnapshot,
+    AppendAdminRedeemCodesInput, UpdateAdminRedeemCodeBatchBalanceBucketInput,
+    UpdateAdminRedeemCodeBatchInput, UpdateAdminWalletRefundGatewayInput,
     UpdateWalletRechargeCheckoutInput, WalletLookupKey, WalletMutationOutcome,
     WalletReadRepository, WalletWriteRepository,
 };
@@ -2482,10 +2484,15 @@ impl WalletWriteRepository for InMemoryWalletRepository {
         input: CreateAdminRedeemCodeBatchInput,
     ) -> Result<CreateAdminRedeemCodeBatchResult, DataLayerError> {
         validate_admin_redeem_code_batch_input(&input).map_err(DataLayerError::InvalidInput)?;
+        let _lifecycle_guard = self
+            .wallet_lifecycle_lock
+            .lock()
+            .expect("wallet lifecycle lock");
         let now_ms = current_unix_ms();
         let now_secs = current_unix_secs();
         let batch_id = format!("redeem-batch-{}", uuid::Uuid::new_v4());
         let mut plaintext_codes = Vec::with_capacity(input.total_count);
+        let mut batches = self.redeem_batches_by_id.write().expect("wallet repo lock");
         let mut codes_by_id = self.redeem_codes_by_id.write().expect("wallet repo lock");
         let mut code_hash_to_id = self
             .redeem_code_hash_to_id
@@ -2560,10 +2567,7 @@ impl WalletWriteRepository for InMemoryWalletRepository {
             created_at_unix_ms: now_ms,
             updated_at_unix_secs: now_secs,
         };
-        self.redeem_batches_by_id
-            .write()
-            .expect("wallet repo lock")
-            .insert(batch_id, batch.clone());
+        batches.insert(batch_id, batch.clone());
         Ok(CreateAdminRedeemCodeBatchResult {
             batch,
             codes: plaintext_codes,
@@ -2574,18 +2578,18 @@ impl WalletWriteRepository for InMemoryWalletRepository {
         &self,
         input: DisableAdminRedeemCodeBatchInput,
     ) -> Result<WalletMutationOutcome<StoredAdminRedeemCodeBatch>, DataLayerError> {
+        let _lifecycle_guard = self
+            .wallet_lifecycle_lock
+            .lock()
+            .expect("wallet lifecycle lock");
         let now_secs = current_unix_secs();
-        let updated = {
-            let mut batches = self.redeem_batches_by_id.write().expect("wallet repo lock");
-            let Some(batch) = batches.get_mut(&input.batch_id) else {
-                return Ok(WalletMutationOutcome::NotFound);
-            };
-            batch.status = "disabled".to_string();
-            batch.updated_at_unix_secs = now_secs;
-            batch.clone()
-        };
-
+        let mut batches = self.redeem_batches_by_id.write().expect("wallet repo lock");
         let mut codes = self.redeem_codes_by_id.write().expect("wallet repo lock");
+        let Some(batch) = batches.get_mut(&input.batch_id) else {
+            return Ok(WalletMutationOutcome::NotFound);
+        };
+        batch.status = "disabled".to_string();
+        batch.updated_at_unix_secs = now_secs;
         for code in codes
             .values_mut()
             .filter(|code| code.batch_id == input.batch_id)
@@ -2596,65 +2600,303 @@ impl WalletWriteRepository for InMemoryWalletRepository {
                 code.updated_at_unix_secs = now_secs;
             }
         }
-        if let Some(batch) = self
-            .redeem_batches_by_id
-            .write()
-            .expect("wallet repo lock")
-            .get_mut(&input.batch_id)
-        {
-            batch.active_count = 0;
-        }
+        batch.active_count = 0;
 
-        Ok(WalletMutationOutcome::Applied(updated))
+        Ok(WalletMutationOutcome::Applied(batch.clone()))
     }
 
     async fn delete_admin_redeem_code_batch(
         &self,
         input: DeleteAdminRedeemCodeBatchInput,
     ) -> Result<WalletMutationOutcome<StoredAdminRedeemCodeBatch>, DataLayerError> {
-        let batch = {
-            let batches = self.redeem_batches_by_id.read().expect("wallet repo lock");
-            let Some(batch) = batches.get(&input.batch_id) else {
-                return Ok(WalletMutationOutcome::NotFound);
-            };
-            batch.clone()
-        };
+        let _lifecycle_guard = self
+            .wallet_lifecycle_lock
+            .lock()
+            .expect("wallet lifecycle lock");
         let _ = input.operator_id;
-
+        let mut batches = self.redeem_batches_by_id.write().expect("wallet repo lock");
+        let mut codes = self.redeem_codes_by_id.write().expect("wallet repo lock");
+        let mut code_hash_to_id = self
+            .redeem_code_hash_to_id
+            .write()
+            .expect("wallet repo lock");
+        let Some(batch) = batches.get(&input.batch_id) else {
+            return Ok(WalletMutationOutcome::NotFound);
+        };
         if batch.status != "disabled" {
             return Ok(WalletMutationOutcome::Invalid(
                 "only disabled redeem code batch can be deleted".to_string(),
             ));
         }
-
-        let codes = self.redeem_codes_by_id.read().expect("wallet repo lock");
+        let removed_batch = batches
+            .remove(&input.batch_id)
+            .expect("checked batch should exist");
         let code_ids = codes
             .values()
             .filter(|code| code.batch_id == input.batch_id)
             .map(|code| code.id.clone())
             .collect::<Vec<_>>();
-        drop(codes);
+        codes.retain(|code_id, _| !code_ids.contains(code_id));
+        code_hash_to_id.retain(|_, code_id| !code_ids.contains(code_id));
 
-        self.redeem_batches_by_id
-            .write()
-            .expect("wallet repo lock")
-            .remove(&input.batch_id);
-        self.redeem_codes_by_id
-            .write()
-            .expect("wallet repo lock")
-            .retain(|code_id, _| !code_ids.contains(code_id));
-        self.redeem_code_hash_to_id
-            .write()
-            .expect("wallet repo lock")
-            .retain(|_, code_id| !code_ids.contains(code_id));
+        Ok(WalletMutationOutcome::Applied(removed_batch))
+    }
 
-        Ok(WalletMutationOutcome::Applied(batch))
+    async fn update_admin_redeem_code_batch_balance_bucket(
+        &self,
+        input: UpdateAdminRedeemCodeBatchBalanceBucketInput,
+    ) -> Result<WalletMutationOutcome<StoredAdminRedeemCodeBatch>, DataLayerError> {
+        let balance_bucket = input.balance_bucket.trim();
+        if !matches!(balance_bucket, "gift" | "recharge") {
+            return Ok(WalletMutationOutcome::Invalid(
+                "balance_bucket must be gift or recharge".to_string(),
+            ));
+        }
+        let _ = input.operator_id;
+        let _lifecycle_guard = self
+            .wallet_lifecycle_lock
+            .lock()
+            .expect("wallet lifecycle lock");
+        let now_secs = current_unix_secs();
+        let mut batches = self.redeem_batches_by_id.write().expect("wallet repo lock");
+        let codes = self.redeem_codes_by_id.read().expect("wallet repo lock");
+        let Some(batch) = batches.get_mut(&input.batch_id) else {
+            return Ok(WalletMutationOutcome::NotFound);
+        };
+        if batch.status != "active" {
+            return Ok(WalletMutationOutcome::Invalid(
+                "disabled batch balance_bucket cannot be updated".to_string(),
+            ));
+        }
+        if batch
+            .expires_at_unix_secs
+            .is_some_and(|expires_at| expires_at <= now_secs)
+        {
+            return Ok(WalletMutationOutcome::Invalid(
+                "expired batch balance_bucket cannot be updated".to_string(),
+            ));
+        }
+        let active_code_count = codes
+            .values()
+            .filter(|code| code.batch_id == input.batch_id && code.status == "active")
+            .count();
+        if active_code_count == 0 {
+            return Ok(WalletMutationOutcome::Invalid(
+                "batch has no active codes to update".to_string(),
+            ));
+        }
+        batch.balance_bucket = balance_bucket.to_string();
+        batch.updated_at_unix_secs = now_secs;
+        Ok(WalletMutationOutcome::Applied(batch.clone()))
+    }
+
+    async fn append_admin_redeem_codes(
+        &self,
+        input: AppendAdminRedeemCodesInput,
+    ) -> Result<WalletMutationOutcome<CreateAdminRedeemCodeBatchResult>, DataLayerError> {
+        if input.count == 0 || input.count > 5_000 {
+            return Ok(WalletMutationOutcome::Invalid(
+                "redeem code append count must be between 1 and 5000".to_string(),
+            ));
+        }
+        let _ = input.operator_id;
+        let _lifecycle_guard = self
+            .wallet_lifecycle_lock
+            .lock()
+            .expect("wallet lifecycle lock");
+        let now_ms = current_unix_ms();
+        let now_secs = current_unix_secs();
+
+        let mut batches = self.redeem_batches_by_id.write().expect("wallet repo lock");
+        let mut codes_by_id = self.redeem_codes_by_id.write().expect("wallet repo lock");
+        let mut code_hash_to_id = self
+            .redeem_code_hash_to_id
+            .write()
+            .expect("wallet repo lock");
+
+        let Some(batch) = batches.get_mut(&input.batch_id) else {
+            return Ok(WalletMutationOutcome::NotFound);
+        };
+        if batch.status != "active" {
+            return Ok(WalletMutationOutcome::Invalid(
+                "disabled batch cannot append redeem codes".to_string(),
+            ));
+        }
+        if batch
+            .expires_at_unix_secs
+            .is_some_and(|expires_at| expires_at <= now_secs)
+        {
+            return Ok(WalletMutationOutcome::Invalid(
+                "expired batch cannot append redeem codes".to_string(),
+            ));
+        }
+        let Some(next_total_count) = batch.total_count.checked_add(input.count as u64) else {
+            return Ok(WalletMutationOutcome::Invalid(
+                "redeem code batch total_count overflow".to_string(),
+            ));
+        };
+        let batch_name = batch.name.clone();
+        let expires_at_unix_secs = batch.expires_at_unix_secs;
+
+        let mut plaintext_codes = Vec::with_capacity(input.count);
+        for _ in 0..input.count {
+            loop {
+                let code = generate_redeem_code();
+                let normalized =
+                    normalize_redeem_code(&code).expect("generated code should normalize");
+                let code_hash = hash_redeem_code(&normalized);
+                if code_hash_to_id.contains_key(&code_hash) {
+                    continue;
+                }
+                let code_id = format!("redeem-code-{}", uuid::Uuid::new_v4());
+                let prefix = normalized.chars().take(4).collect::<String>();
+                let suffix = normalized
+                    .chars()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<String>();
+                let masked_code = mask_redeem_code(&prefix, &suffix);
+                codes_by_id.insert(
+                    code_id.clone(),
+                    StoredAdminRedeemCode {
+                        id: code_id.clone(),
+                        batch_id: input.batch_id.clone(),
+                        batch_name: Some(batch_name.clone()),
+                        code_prefix: prefix.clone(),
+                        code_suffix: suffix.clone(),
+                        masked_code: masked_code.clone(),
+                        status: "active".to_string(),
+                        redeemed_by_user_id: None,
+                        redeemed_by_user_name: None,
+                        redeemed_wallet_id: None,
+                        redeemed_payment_order_id: None,
+                        redeemed_order_no: None,
+                        redeemed_at_unix_secs: None,
+                        disabled_by: None,
+                        expires_at_unix_secs,
+                        created_at_unix_ms: now_ms,
+                        updated_at_unix_secs: now_secs,
+                    },
+                );
+                code_hash_to_id.insert(code_hash, code_id.clone());
+                plaintext_codes.push(CreatedAdminRedeemCodePlaintext {
+                    code_id,
+                    code,
+                    masked_code,
+                });
+                break;
+            }
+        }
+
+        batch.total_count = next_total_count;
+        batch.active_count = batch.active_count.saturating_add(input.count as u64);
+        batch.updated_at_unix_secs = now_secs;
+        Ok(WalletMutationOutcome::Applied(
+            CreateAdminRedeemCodeBatchResult {
+                batch: batch.clone(),
+                codes: plaintext_codes,
+            },
+        ))
+    }
+
+    async fn update_admin_redeem_code_batch(
+        &self,
+        input: UpdateAdminRedeemCodeBatchInput,
+    ) -> Result<WalletMutationOutcome<StoredAdminRedeemCodeBatch>, DataLayerError> {
+        let normalized_name = match input.name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > 120
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Ok(WalletMutationOutcome::Invalid(
+                        "redeem code batch name is invalid".to_string(),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let normalized_amount = match input.amount_usd {
+            Some(value) => {
+                if !value.is_finite() || value <= 0.0 {
+                    return Ok(WalletMutationOutcome::Invalid(
+                        "redeem code batch amount_usd must be finite and positive".to_string(),
+                    ));
+                }
+                Some(value)
+            }
+            None => None,
+        };
+        if normalized_name.is_none() && normalized_amount.is_none() {
+            return Ok(WalletMutationOutcome::Invalid(
+                "at least one field (name or amount_usd) must be provided".to_string(),
+            ));
+        }
+        let _ = input.operator_id;
+        let _lifecycle_guard = self
+            .wallet_lifecycle_lock
+            .lock()
+            .expect("wallet lifecycle lock");
+        let now_secs = current_unix_secs();
+
+        let mut batches = self.redeem_batches_by_id.write().expect("wallet repo lock");
+        let mut codes = self.redeem_codes_by_id.write().expect("wallet repo lock");
+        let Some(batch) = batches.get_mut(&input.batch_id) else {
+            return Ok(WalletMutationOutcome::NotFound);
+        };
+        if normalized_amount.is_some() {
+            if batch.status != "active" {
+                return Ok(WalletMutationOutcome::Invalid(
+                    "disabled batch amount_usd cannot be updated".to_string(),
+                ));
+            }
+            if batch
+                .expires_at_unix_secs
+                .is_some_and(|expires_at| expires_at <= now_secs)
+            {
+                return Ok(WalletMutationOutcome::Invalid(
+                    "expired batch amount_usd cannot be updated".to_string(),
+                ));
+            }
+            let active_code_count = codes
+                .values()
+                .filter(|code| code.batch_id == input.batch_id && code.status == "active")
+                .count();
+            if active_code_count == 0 {
+                return Ok(WalletMutationOutcome::Invalid(
+                    "batch has no active codes to update amount_usd".to_string(),
+                ));
+            }
+        }
+        if let Some(ref name) = normalized_name {
+            batch.name = name.clone();
+            for code in codes
+                .values_mut()
+                .filter(|code| code.batch_id == input.batch_id)
+            {
+                code.batch_name = Some(name.clone());
+            }
+        }
+        if let Some(amount_usd) = normalized_amount {
+            batch.amount_usd = amount_usd;
+        }
+        batch.updated_at_unix_secs = now_secs;
+        Ok(WalletMutationOutcome::Applied(batch.clone()))
     }
 
     async fn disable_admin_redeem_code(
         &self,
         input: DisableAdminRedeemCodeInput,
     ) -> Result<WalletMutationOutcome<StoredAdminRedeemCode>, DataLayerError> {
+        let _lifecycle_guard = self
+            .wallet_lifecycle_lock
+            .lock()
+            .expect("wallet lifecycle lock");
         let now_secs = current_unix_secs();
         let updated = {
             let mut codes = self.redeem_codes_by_id.write().expect("wallet repo lock");
@@ -4353,6 +4595,296 @@ mod tests {
         assert!(matches!(
             outcome,
             CreateWalletRefundRequestOutcome::Created(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn update_redeem_batch_balance_bucket_rejects_disabled_and_exhausted_batches() {
+        use super::{
+            CreateAdminRedeemCodeBatchInput, DisableAdminRedeemCodeBatchInput,
+            DisableAdminRedeemCodeInput, UpdateAdminRedeemCodeBatchBalanceBucketInput,
+            WalletMutationOutcome,
+        };
+        let repository = InMemoryWalletRepository::seed_read_model(WalletReadSeed::default());
+        let created = repository
+            .create_admin_redeem_code_batch(CreateAdminRedeemCodeBatchInput {
+                name: "batch-active".to_string(),
+                amount_usd: 10.0,
+                currency: "USD".to_string(),
+                balance_bucket: "gift".to_string(),
+                total_count: 1,
+                expires_at_unix_secs: None,
+                description: None,
+                created_by: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("batch creation should succeed");
+        let batch_id = created.batch.id.clone();
+        let code_id = created.codes[0].code_id.clone();
+
+        let blank_outcome = repository
+            .update_admin_redeem_code_batch_balance_bucket(
+                UpdateAdminRedeemCodeBatchBalanceBucketInput {
+                    batch_id: batch_id.clone(),
+                    balance_bucket: "   ".to_string(),
+                    operator_id: Some("admin-1".to_string()),
+                },
+            )
+            .await
+            .expect("blank bucket call should resolve");
+        assert!(matches!(blank_outcome, WalletMutationOutcome::Invalid(_)));
+
+        let switched = repository
+            .update_admin_redeem_code_batch_balance_bucket(
+                UpdateAdminRedeemCodeBatchBalanceBucketInput {
+                    batch_id: batch_id.clone(),
+                    balance_bucket: "recharge".to_string(),
+                    operator_id: Some("admin-1".to_string()),
+                },
+            )
+            .await
+            .expect("active batch update should resolve");
+        assert!(matches!(
+            switched,
+            WalletMutationOutcome::Applied(ref batch) if batch.balance_bucket == "recharge"
+        ));
+
+        // Exhaust active codes by disabling the single code in the batch.
+        let _ = repository
+            .disable_admin_redeem_code(DisableAdminRedeemCodeInput {
+                code_id,
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("disabling code should resolve");
+
+        let exhausted_outcome = repository
+            .update_admin_redeem_code_batch_balance_bucket(
+                UpdateAdminRedeemCodeBatchBalanceBucketInput {
+                    batch_id: batch_id.clone(),
+                    balance_bucket: "gift".to_string(),
+                    operator_id: Some("admin-1".to_string()),
+                },
+            )
+            .await
+            .expect("exhausted batch update should resolve");
+        assert!(matches!(
+            exhausted_outcome,
+            WalletMutationOutcome::Invalid(_)
+        ));
+
+        // Disable the whole batch and confirm updates remain rejected.
+        let _ = repository
+            .disable_admin_redeem_code_batch(DisableAdminRedeemCodeBatchInput {
+                batch_id: batch_id.clone(),
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("disabling batch should resolve");
+        let disabled_outcome = repository
+            .update_admin_redeem_code_batch_balance_bucket(
+                UpdateAdminRedeemCodeBatchBalanceBucketInput {
+                    batch_id,
+                    balance_bucket: "gift".to_string(),
+                    operator_id: Some("admin-1".to_string()),
+                },
+            )
+            .await
+            .expect("disabled batch update should resolve");
+        assert!(matches!(
+            disabled_outcome,
+            WalletMutationOutcome::Invalid(_)
+        ));
+
+        // Expired batch with active codes must also be rejected.
+        let expired = repository
+            .create_admin_redeem_code_batch(CreateAdminRedeemCodeBatchInput {
+                name: "batch-expired".to_string(),
+                amount_usd: 10.0,
+                currency: "USD".to_string(),
+                balance_bucket: "gift".to_string(),
+                total_count: 1,
+                expires_at_unix_secs: Some(1),
+                description: None,
+                created_by: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("expired batch creation should succeed");
+        let expired_outcome = repository
+            .update_admin_redeem_code_batch_balance_bucket(
+                UpdateAdminRedeemCodeBatchBalanceBucketInput {
+                    batch_id: expired.batch.id,
+                    balance_bucket: "recharge".to_string(),
+                    operator_id: Some("admin-1".to_string()),
+                },
+            )
+            .await
+            .expect("expired batch update should resolve");
+        assert!(matches!(
+            expired_outcome,
+            WalletMutationOutcome::Invalid(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn append_redeem_codes_updates_counts_and_rejects_disabled_or_expired() {
+        use super::{
+            AppendAdminRedeemCodesInput, CreateAdminRedeemCodeBatchInput,
+            DisableAdminRedeemCodeBatchInput, WalletMutationOutcome,
+        };
+        let repository = InMemoryWalletRepository::seed_read_model(WalletReadSeed::default());
+        let created = repository
+            .create_admin_redeem_code_batch(CreateAdminRedeemCodeBatchInput {
+                name: "batch-topup".to_string(),
+                amount_usd: 15.0,
+                currency: "USD".to_string(),
+                balance_bucket: "recharge".to_string(),
+                total_count: 2,
+                expires_at_unix_secs: None,
+                description: None,
+                created_by: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("batch creation should succeed");
+        let batch_id = created.batch.id.clone();
+
+        let zero_outcome = repository
+            .append_admin_redeem_codes(AppendAdminRedeemCodesInput {
+                batch_id: batch_id.clone(),
+                count: 0,
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("zero count append should resolve");
+        assert!(matches!(zero_outcome, WalletMutationOutcome::Invalid(_)));
+
+        let appended = repository
+            .append_admin_redeem_codes(AppendAdminRedeemCodesInput {
+                batch_id: batch_id.clone(),
+                count: 3,
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("active batch append should resolve");
+        match appended {
+            WalletMutationOutcome::Applied(result) => {
+                assert_eq!(result.codes.len(), 3);
+                assert_eq!(result.batch.total_count, 5);
+                assert_eq!(result.batch.active_count, 5);
+            }
+            other => panic!("expected Applied, got {other:?}"),
+        }
+
+        let _ = repository
+            .disable_admin_redeem_code_batch(DisableAdminRedeemCodeBatchInput {
+                batch_id: batch_id.clone(),
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("disable should resolve");
+        let disabled_append = repository
+            .append_admin_redeem_codes(AppendAdminRedeemCodesInput {
+                batch_id,
+                count: 2,
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("disabled batch append should resolve");
+        assert!(matches!(disabled_append, WalletMutationOutcome::Invalid(_)));
+
+        let expired = repository
+            .create_admin_redeem_code_batch(CreateAdminRedeemCodeBatchInput {
+                name: "batch-expired-append".to_string(),
+                amount_usd: 10.0,
+                currency: "USD".to_string(),
+                balance_bucket: "gift".to_string(),
+                total_count: 1,
+                expires_at_unix_secs: Some(1),
+                description: None,
+                created_by: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("expired batch creation should succeed");
+        let expired_append = repository
+            .append_admin_redeem_codes(AppendAdminRedeemCodesInput {
+                batch_id: expired.batch.id,
+                count: 1,
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("expired batch append should resolve");
+        assert!(matches!(expired_append, WalletMutationOutcome::Invalid(_)));
+    }
+
+    #[tokio::test]
+    async fn update_redeem_batch_allows_name_always_and_guards_amount() {
+        use super::{
+            CreateAdminRedeemCodeBatchInput, DisableAdminRedeemCodeBatchInput,
+            UpdateAdminRedeemCodeBatchInput, WalletMutationOutcome,
+        };
+        let repository = InMemoryWalletRepository::seed_read_model(WalletReadSeed::default());
+        let created = repository
+            .create_admin_redeem_code_batch(CreateAdminRedeemCodeBatchInput {
+                name: "old-name".to_string(),
+                amount_usd: 20.0,
+                currency: "USD".to_string(),
+                balance_bucket: "recharge".to_string(),
+                total_count: 2,
+                expires_at_unix_secs: None,
+                description: None,
+                created_by: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("batch creation should succeed");
+        let batch_id = created.batch.id.clone();
+
+        // Active batch can update name and amount_usd
+        let updated = repository
+            .update_admin_redeem_code_batch(UpdateAdminRedeemCodeBatchInput {
+                batch_id: batch_id.clone(),
+                name: Some("new-name".to_string()),
+                amount_usd: Some(25.5),
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("active batch update should resolve");
+        assert!(matches!(
+            updated,
+            WalletMutationOutcome::Applied(ref b) if b.name == "new-name" && (b.amount_usd - 25.5).abs() < 1e-9
+        ));
+
+        // Disable batch: name can still be updated, amount_usd must be rejected
+        let _ = repository
+            .disable_admin_redeem_code_batch(DisableAdminRedeemCodeBatchInput {
+                batch_id: batch_id.clone(),
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("disable should resolve");
+
+        let disabled_amount = repository
+            .update_admin_redeem_code_batch(UpdateAdminRedeemCodeBatchInput {
+                batch_id: batch_id.clone(),
+                name: None,
+                amount_usd: Some(30.0),
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("disabled amount update should resolve");
+        assert!(matches!(disabled_amount, WalletMutationOutcome::Invalid(_)));
+
+        let disabled_name = repository
+            .update_admin_redeem_code_batch(UpdateAdminRedeemCodeBatchInput {
+                batch_id,
+                name: Some("archived-name".to_string()),
+                amount_usd: None,
+                operator_id: Some("admin-1".to_string()),
+            })
+            .await
+            .expect("disabled name update should resolve");
+        assert!(matches!(
+            disabled_name,
+            WalletMutationOutcome::Applied(ref b) if b.name == "archived-name" && (b.amount_usd - 25.5).abs() < 1e-9
         ));
     }
 }

@@ -47,7 +47,9 @@ use aether_data_contracts::repository::wallet::{
     StoredAdminWalletListPage, StoredAdminWalletRefund, StoredAdminWalletRefundPage,
     StoredAdminWalletRefundRequestItem, StoredAdminWalletRefundRequestPage,
     StoredAdminWalletTransaction, StoredAdminWalletTransactionPage, StoredWalletDailyUsageLedger,
-    StoredWalletDailyUsageLedgerPage, StoredWalletSnapshot, UpdateAdminWalletRefundGatewayInput,
+    StoredWalletDailyUsageLedgerPage, StoredWalletSnapshot,
+    AppendAdminRedeemCodesInput, UpdateAdminRedeemCodeBatchBalanceBucketInput,
+    UpdateAdminRedeemCodeBatchInput, UpdateAdminWalletRefundGatewayInput,
     UpdateWalletRechargeCheckoutInput, WalletLookupKey, WalletMutationOutcome,
     WalletReadRepository, WalletWriteRepository,
 };
@@ -6968,92 +6970,8 @@ VALUES (
                     .await
                     .map_postgres_err()?;
 
-                    let mut plaintext_codes = Vec::with_capacity(input.total_count);
-                    for _ in 0..input.total_count {
-                        let (normalized_code, display_code) = loop {
-                            let normalized = generate_redeem_code_normalized();
-                            let code_hash = hash_redeem_code(&normalized);
-                            let insert_result = sqlx::query(
-                                r#"
-INSERT INTO redeem_codes (
-  id,
-  batch_id,
-  code_hash,
-  code_prefix,
-  code_suffix,
-  status,
-  created_at,
-  updated_at
-)
-VALUES (
-  $1,
-  $2,
-  $3,
-  $4,
-  $5,
-  'active',
-  NOW(),
-  NOW()
-)
-                                "#,
-                            )
-                            .bind(Uuid::new_v4().to_string())
-                            .bind(&batch_id)
-                            .bind(&code_hash)
-                            .bind(redeem_code_prefix(&normalized))
-                            .bind(redeem_code_suffix(&normalized))
-                            .execute(&mut **tx)
-                            .await;
-                            match insert_result {
-                                Ok(_) => {
-                                    break (normalized.clone(), format_redeem_code(&normalized));
-                                }
-                                Err(sqlx::Error::Database(err))
-                                    if err.code().as_deref() == Some("23505") =>
-                                {
-                                    continue;
-                                }
-                                Err(err) => return Err(DataLayerError::postgres(err)),
-                            }
-                        };
-                        let code_hash = hash_redeem_code(&normalized_code);
-                        let row = sqlx::query(
-                            r#"
-SELECT
-  codes.id,
-  codes.batch_id,
-  batches.name AS batch_name,
-  codes.code_prefix,
-  codes.code_suffix,
-  codes.status,
-  codes.redeemed_by_user_id,
-  NULL::TEXT AS redeemed_by_user_name,
-  codes.redeemed_wallet_id,
-  codes.redeemed_payment_order_id,
-  NULL::TEXT AS redeemed_order_no,
-  CAST(EXTRACT(EPOCH FROM codes.redeemed_at) AS BIGINT) AS redeemed_at_unix_secs,
-  codes.disabled_by,
-  CAST(EXTRACT(EPOCH FROM batches.expires_at) AS BIGINT) AS expires_at_unix_secs,
-  CAST(EXTRACT(EPOCH FROM codes.created_at) AS BIGINT) AS created_at_unix_ms,
-  CAST(EXTRACT(EPOCH FROM codes.updated_at) AS BIGINT) AS updated_at_unix_secs
-FROM redeem_codes AS codes
-JOIN redeem_code_batches AS batches
-  ON batches.id = codes.batch_id
-WHERE codes.code_hash = $1
-LIMIT 1
-                            "#,
-                        )
-                        .bind(&code_hash)
-                        .fetch_one(&mut **tx)
-                        .await
-                        .map_postgres_err()?;
-                        let code = map_admin_redeem_code_row(&row)?;
-                        plaintext_codes.push(CreatedAdminRedeemCodePlaintext {
-                            code_id: code.id,
-                            code: display_code,
-                            masked_code: code.masked_code,
-                        });
-                    }
+                    let plaintext_codes =
+                        insert_unique_redeem_codes_batch(tx, &batch_id, input.total_count).await?;
 
                     let batch_row = sqlx::query(
                         r#"
@@ -7316,6 +7234,396 @@ WHERE id = $1
                     .map_postgres_err()?;
 
                     Ok(WalletMutationOutcome::Applied(batch))
+                })
+            })
+            .await
+    }
+
+    async fn update_admin_redeem_code_batch_balance_bucket(
+        &self,
+        input: UpdateAdminRedeemCodeBatchBalanceBucketInput,
+    ) -> Result<WalletMutationOutcome<StoredAdminRedeemCodeBatch>, DataLayerError> {
+        let balance_bucket = input.balance_bucket.trim();
+        if !matches!(balance_bucket, "gift" | "recharge") {
+            return Ok(WalletMutationOutcome::Invalid(
+                "balance_bucket must be gift or recharge".to_string(),
+            ));
+        }
+        let balance_bucket = balance_bucket.to_string();
+        self.tx_runner
+            .run_read_write(|tx| {
+                Box::pin(async move {
+                    let Some(current_batch) = sqlx::query(
+                        r#"
+SELECT
+  status,
+  (expires_at IS NOT NULL AND expires_at <= NOW()) AS is_expired
+FROM redeem_code_batches
+WHERE id = $1
+FOR UPDATE
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_postgres_err()?
+                    else {
+                        return Ok(WalletMutationOutcome::NotFound);
+                    };
+                    let status: String = row_get(&current_batch, "status")?;
+                    if status != "active" {
+                        return Ok(WalletMutationOutcome::Invalid(
+                            "disabled batch balance_bucket cannot be updated".to_string(),
+                        ));
+                    }
+                    let is_expired: bool = row_get(&current_batch, "is_expired")?;
+                    if is_expired {
+                        return Ok(WalletMutationOutcome::Invalid(
+                            "expired batch balance_bucket cannot be updated".to_string(),
+                        ));
+                    }
+
+                    let active_row = sqlx::query(
+                        r#"
+SELECT CAST(COUNT(*) AS BIGINT) AS active_count
+FROM redeem_codes
+WHERE batch_id = $1
+  AND status = 'active'
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+                    let active_count: i64 = row_get(&active_row, "active_count")?;
+                    if active_count <= 0 {
+                        return Ok(WalletMutationOutcome::Invalid(
+                            "batch has no active codes to update".to_string(),
+                        ));
+                    }
+
+                    sqlx::query(
+                        r#"
+UPDATE redeem_code_batches
+SET
+  balance_bucket = $2,
+  updated_at = NOW()
+WHERE id = $1
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .bind(&balance_bucket)
+                    .execute(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+                    let _ = input.operator_id;
+
+                    let row = sqlx::query(
+                        r#"
+SELECT
+  batches.id,
+  batches.name,
+  CAST(batches.amount_usd AS DOUBLE PRECISION) AS amount_usd,
+  batches.currency,
+  batches.balance_bucket,
+  CAST(batches.total_count AS BIGINT) AS total_count,
+  CAST(COALESCE(stats.redeemed_count, 0) AS BIGINT) AS redeemed_count,
+  CAST(COALESCE(stats.active_count, 0) AS BIGINT) AS active_count,
+  batches.status,
+  batches.description,
+  batches.created_by,
+  CAST(EXTRACT(EPOCH FROM batches.expires_at) AS BIGINT) AS expires_at_unix_secs,
+  CAST(EXTRACT(EPOCH FROM batches.created_at) AS BIGINT) AS created_at_unix_ms,
+  CAST(EXTRACT(EPOCH FROM batches.updated_at) AS BIGINT) AS updated_at_unix_secs
+FROM redeem_code_batches AS batches
+LEFT JOIN (
+  SELECT
+    batch_id,
+    COUNT(*) FILTER (WHERE status = 'redeemed') AS redeemed_count,
+    COUNT(*) FILTER (WHERE status = 'active') AS active_count
+  FROM redeem_codes
+  GROUP BY batch_id
+) AS stats
+  ON stats.batch_id = batches.id
+WHERE batches.id = $1
+LIMIT 1
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+                    let batch = map_admin_redeem_code_batch_row(&row)?;
+                    Ok(WalletMutationOutcome::Applied(batch))
+                })
+            })
+            .await
+    }
+
+    async fn append_admin_redeem_codes(
+        &self,
+        input: AppendAdminRedeemCodesInput,
+    ) -> Result<WalletMutationOutcome<CreateAdminRedeemCodeBatchResult>, DataLayerError> {
+        if input.count == 0 || input.count > 5_000 {
+            return Ok(WalletMutationOutcome::Invalid(
+                "redeem code append count must be between 1 and 5000".to_string(),
+            ));
+        }
+        let add_count_i32 = i32::try_from(input.count).map_err(|_| {
+            DataLayerError::InvalidInput("redeem code append count overflow".to_string())
+        })?;
+        self.tx_runner
+            .run_read_write(|tx| {
+                Box::pin(async move {
+                    let Some(current_batch) = sqlx::query(
+                        r#"
+SELECT
+  status,
+  total_count,
+  (expires_at IS NOT NULL AND expires_at <= NOW()) AS is_expired
+FROM redeem_code_batches
+WHERE id = $1
+FOR UPDATE
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_postgres_err()?
+                    else {
+                        return Ok(WalletMutationOutcome::NotFound);
+                    };
+                    let status: String = row_get(&current_batch, "status")?;
+                    if status != "active" {
+                        return Ok(WalletMutationOutcome::Invalid(
+                            "disabled batch cannot append redeem codes".to_string(),
+                        ));
+                    }
+                    let is_expired: bool = row_get(&current_batch, "is_expired")?;
+                    if is_expired {
+                        return Ok(WalletMutationOutcome::Invalid(
+                            "expired batch cannot append redeem codes".to_string(),
+                        ));
+                    }
+                    let current_total_count: i32 = row_get(&current_batch, "total_count")?;
+                    let Some(next_total_count) = current_total_count.checked_add(add_count_i32)
+                    else {
+                        return Ok(WalletMutationOutcome::Invalid(
+                            "redeem code batch total_count overflow".to_string(),
+                        ));
+                    };
+                    let _ = input.operator_id;
+
+                    let plaintext_codes =
+                        insert_unique_redeem_codes_batch(tx, &input.batch_id, input.count).await?;
+
+                    sqlx::query(
+                        r#"
+UPDATE redeem_code_batches
+SET
+  total_count = $2,
+  updated_at = NOW()
+WHERE id = $1
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .bind(next_total_count)
+                    .execute(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+
+                    let batch_row = sqlx::query(
+                        r#"
+SELECT
+  batches.id,
+  batches.name,
+  CAST(batches.amount_usd AS DOUBLE PRECISION) AS amount_usd,
+  batches.currency,
+  batches.balance_bucket,
+  CAST(batches.total_count AS BIGINT) AS total_count,
+  CAST(COALESCE(stats.redeemed_count, 0) AS BIGINT) AS redeemed_count,
+  CAST(COALESCE(stats.active_count, 0) AS BIGINT) AS active_count,
+  batches.status,
+  batches.description,
+  batches.created_by,
+  CAST(EXTRACT(EPOCH FROM batches.expires_at) AS BIGINT) AS expires_at_unix_secs,
+  CAST(EXTRACT(EPOCH FROM batches.created_at) AS BIGINT) AS created_at_unix_ms,
+  CAST(EXTRACT(EPOCH FROM batches.updated_at) AS BIGINT) AS updated_at_unix_secs
+FROM redeem_code_batches AS batches
+LEFT JOIN (
+  SELECT
+    batch_id,
+    COUNT(*) FILTER (WHERE status = 'redeemed') AS redeemed_count,
+    COUNT(*) FILTER (WHERE status = 'active') AS active_count
+  FROM redeem_codes
+  GROUP BY batch_id
+) AS stats
+  ON stats.batch_id = batches.id
+WHERE batches.id = $1
+LIMIT 1
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+                    Ok(WalletMutationOutcome::Applied(
+                        CreateAdminRedeemCodeBatchResult {
+                            batch: map_admin_redeem_code_batch_row(&batch_row)?,
+                            codes: plaintext_codes,
+                        },
+                    ))
+                })
+            })
+            .await
+    }
+
+    async fn update_admin_redeem_code_batch(
+        &self,
+        input: UpdateAdminRedeemCodeBatchInput,
+    ) -> Result<WalletMutationOutcome<StoredAdminRedeemCodeBatch>, DataLayerError> {
+        let normalized_name = match input.name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.chars().count() > 120
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Ok(WalletMutationOutcome::Invalid(
+                        "redeem code batch name is invalid".to_string(),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let normalized_amount = match input.amount_usd {
+            Some(value) => {
+                if !value.is_finite() || value <= 0.0 {
+                    return Ok(WalletMutationOutcome::Invalid(
+                        "redeem code batch amount_usd must be finite and positive".to_string(),
+                    ));
+                }
+                Some(value)
+            }
+            None => None,
+        };
+        if normalized_name.is_none() && normalized_amount.is_none() {
+            return Ok(WalletMutationOutcome::Invalid(
+                "at least one field (name or amount_usd) must be provided".to_string(),
+            ));
+        }
+
+        self.tx_runner
+            .run_read_write(|tx| {
+                Box::pin(async move {
+                    let Some(current_batch) = sqlx::query(
+                        r#"
+SELECT
+  status,
+  (expires_at IS NOT NULL AND expires_at <= NOW()) AS is_expired
+FROM redeem_code_batches
+WHERE id = $1
+FOR UPDATE
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_postgres_err()?
+                    else {
+                        return Ok(WalletMutationOutcome::NotFound);
+                    };
+
+                    if normalized_amount.is_some() {
+                        let status: String = row_get(&current_batch, "status")?;
+                        if status != "active" {
+                            return Ok(WalletMutationOutcome::Invalid(
+                                "disabled batch amount_usd cannot be updated".to_string(),
+                            ));
+                        }
+                        let is_expired: bool = row_get(&current_batch, "is_expired")?;
+                        if is_expired {
+                            return Ok(WalletMutationOutcome::Invalid(
+                                "expired batch amount_usd cannot be updated".to_string(),
+                            ));
+                        }
+                        let active_row = sqlx::query(
+                            r#"
+SELECT CAST(COUNT(*) AS BIGINT) AS active_count
+FROM redeem_codes
+WHERE batch_id = $1
+  AND status = 'active'
+                            "#,
+                        )
+                        .bind(&input.batch_id)
+                        .fetch_one(&mut **tx)
+                        .await
+                        .map_postgres_err()?;
+                        let active_count: i64 = row_get(&active_row, "active_count")?;
+                        if active_count <= 0 {
+                            return Ok(WalletMutationOutcome::Invalid(
+                                "batch has no active codes to update amount_usd".to_string(),
+                            ));
+                        }
+                    }
+
+                    sqlx::query(
+                        r#"
+UPDATE redeem_code_batches
+SET
+  name = COALESCE($2, name),
+  amount_usd = COALESCE($3, amount_usd),
+  updated_at = NOW()
+WHERE id = $1
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .bind(normalized_name.as_deref())
+                    .bind(normalized_amount)
+                    .execute(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+                    let _ = input.operator_id;
+
+                    let row = sqlx::query(
+                        r#"
+SELECT
+  batches.id,
+  batches.name,
+  CAST(batches.amount_usd AS DOUBLE PRECISION) AS amount_usd,
+  batches.currency,
+  batches.balance_bucket,
+  CAST(batches.total_count AS BIGINT) AS total_count,
+  CAST(COALESCE(stats.redeemed_count, 0) AS BIGINT) AS redeemed_count,
+  CAST(COALESCE(stats.active_count, 0) AS BIGINT) AS active_count,
+  batches.status,
+  batches.description,
+  batches.created_by,
+  CAST(EXTRACT(EPOCH FROM batches.expires_at) AS BIGINT) AS expires_at_unix_secs,
+  CAST(EXTRACT(EPOCH FROM batches.created_at) AS BIGINT) AS created_at_unix_ms,
+  CAST(EXTRACT(EPOCH FROM batches.updated_at) AS BIGINT) AS updated_at_unix_secs
+FROM redeem_code_batches AS batches
+LEFT JOIN (
+  SELECT
+    batch_id,
+    COUNT(*) FILTER (WHERE status = 'redeemed') AS redeemed_count,
+    COUNT(*) FILTER (WHERE status = 'active') AS active_count
+  FROM redeem_codes
+  GROUP BY batch_id
+) AS stats
+  ON stats.batch_id = batches.id
+WHERE batches.id = $1
+LIMIT 1
+                        "#,
+                    )
+                    .bind(&input.batch_id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+                    Ok(WalletMutationOutcome::Applied(
+                        map_admin_redeem_code_batch_row(&row)?,
+                    ))
                 })
             })
             .await
@@ -7640,7 +7948,7 @@ RETURNING
                         "batch_name": batch_name,
                         "balance_bucket": balance_bucket,
                     });
-                    let order_row = sqlx::query(
+                    sqlx::query(
                         r#"
 INSERT INTO payment_orders (
   id,
@@ -7674,6 +7982,28 @@ VALUES (
   NOW(),
   NOW()
 )
+                        "#,
+                    )
+                    .bind(&order_id)
+                    .bind(&input.order_no)
+                    .bind(&wallet.id)
+                    .bind(&input.user_id)
+                    .bind(amount_usd)
+                    .bind(refundable_amount_usd)
+                    .bind(payment_method)
+                    .bind(&gateway_order_id)
+                    .bind(&gateway_response)
+                    .execute(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+
+                    let referral_snapshot =
+                        crate::referrals::capture_paid_referral_obligations(tx, &order_id).await?;
+                    let order_row = sqlx::query(
+                        r#"
+UPDATE payment_orders
+SET gateway_response = $2
+WHERE id = $1
 RETURNING
   id,
   order_no,
@@ -7698,14 +8028,7 @@ RETURNING
                         "#,
                     )
                     .bind(&order_id)
-                    .bind(&input.order_no)
-                    .bind(&wallet.id)
-                    .bind(&input.user_id)
-                    .bind(amount_usd)
-                    .bind(refundable_amount_usd)
-                    .bind(payment_method)
-                    .bind(&gateway_order_id)
-                    .bind(&gateway_response)
+                    .bind(&referral_snapshot)
                     .fetch_one(&mut **tx)
                     .await
                     .map_postgres_err()?;
@@ -7822,6 +8145,89 @@ fn payment_gateway_response_map(
         Some(serde_json::Value::Object(map)) => map,
         _ => serde_json::Map::new(),
     }
+}
+
+async fn insert_unique_redeem_codes_batch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    batch_id: &str,
+    count: usize,
+) -> Result<Vec<CreatedAdminRedeemCodePlaintext>, DataLayerError> {
+    let mut plaintext_codes = Vec::with_capacity(count);
+    let mut seen_hashes = std::collections::HashSet::with_capacity(count);
+    while plaintext_codes.len() < count {
+        let remaining = count - plaintext_codes.len();
+        let mut ids = Vec::with_capacity(remaining);
+        let mut hashes = Vec::with_capacity(remaining);
+        let mut prefixes = Vec::with_capacity(remaining);
+        let mut suffixes = Vec::with_capacity(remaining);
+        let mut candidates = std::collections::HashMap::with_capacity(remaining);
+        while ids.len() < remaining {
+            let normalized = generate_redeem_code_normalized();
+            let code_hash = hash_redeem_code(&normalized);
+            if !seen_hashes.insert(code_hash.clone()) {
+                continue;
+            }
+            let code_id = Uuid::new_v4().to_string();
+            let prefix = redeem_code_prefix(&normalized);
+            let suffix = redeem_code_suffix(&normalized);
+            let masked_code = mask_redeem_code(&prefix, &suffix);
+            let display_code = format_redeem_code(&normalized);
+            ids.push(code_id.clone());
+            hashes.push(code_hash.clone());
+            prefixes.push(prefix);
+            suffixes.push(suffix);
+            candidates.insert(
+                code_hash,
+                CreatedAdminRedeemCodePlaintext {
+                    code_id,
+                    code: display_code,
+                    masked_code,
+                },
+            );
+        }
+
+        let inserted_hashes: Vec<String> = sqlx::query_scalar(
+            r#"
+INSERT INTO redeem_codes (
+  id,
+  batch_id,
+  code_hash,
+  code_prefix,
+  code_suffix,
+  status,
+  created_at,
+  updated_at
+)
+SELECT
+  item.id,
+  $1,
+  item.code_hash,
+  item.code_prefix,
+  item.code_suffix,
+  'active',
+  NOW(),
+  NOW()
+FROM UNNEST($2::TEXT[], $3::TEXT[], $4::TEXT[], $5::TEXT[]) AS item(id, code_hash, code_prefix, code_suffix)
+ON CONFLICT (code_hash) DO NOTHING
+RETURNING code_hash
+            "#,
+        )
+        .bind(batch_id)
+        .bind(&ids)
+        .bind(&hashes)
+        .bind(&prefixes)
+        .bind(&suffixes)
+        .fetch_all(&mut **tx)
+        .await
+        .map_postgres_err()?;
+
+        for inserted_hash in inserted_hashes {
+            if let Some(item) = candidates.remove(&inserted_hash) {
+                plaintext_codes.push(item);
+            }
+        }
+    }
+    Ok(plaintext_codes)
 }
 
 fn normalize_redeem_code(value: &str) -> Option<String> {

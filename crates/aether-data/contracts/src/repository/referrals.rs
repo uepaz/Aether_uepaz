@@ -78,7 +78,6 @@ pub fn is_real_referral_payment(method: &str, kind: &str, amount: f64) -> bool {
                 | "admin_manual"
                 | "redeem_code"
                 | "gift"
-                | "card_code"
                 | "gift_code"
                 | "card_recharge"
         )
@@ -123,12 +122,21 @@ mod tests {
             "wallet_recharge",
             1.0
         ));
+        assert!(is_real_referral_payment(
+            "card_code",
+            "wallet_recharge",
+            1.0
+        ));
+        assert!(is_real_referral_payment(
+            " CARD_CODE ",
+            "wallet_recharge",
+            1.0
+        ));
         for method in [
             "manual",
             " ADMIN_MANUAL ",
             "gift",
             "redeem_code",
-            "card_code",
             "gift_code",
             "card_recharge",
         ] {
