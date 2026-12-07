@@ -231,7 +231,7 @@ async fn gateway_locally_denies_explicit_trusted_balance_failure_without_hitting
     .await
     .expect("request should succeed");
 
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
     assert_eq!(
         response
             .headers()
@@ -247,8 +247,12 @@ async fn gateway_locally_denies_explicit_trusted_balance_failure_without_hitting
         Some("ai_public")
     );
     let payload: serde_json::Value = response.json().await.expect("response json should parse");
-    assert_eq!(payload["error"]["type"], "balance_exceeded");
-    assert_eq!(payload["error"]["message"], "余额不足（剩余: $0.00）");
+    assert_eq!(payload["error"]["type"], "insufficient_quota");
+    assert_eq!(payload["error"]["code"], "insufficient_quota");
+    assert_eq!(
+        payload["error"]["message"],
+        "Payment required: insufficient quota"
+    );
     assert_eq!(payload["error"]["details"]["balance_type"], "USD");
     assert_eq!(payload["error"]["details"]["remaining"], 0.0);
 

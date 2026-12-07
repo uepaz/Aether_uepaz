@@ -245,32 +245,42 @@ pub(crate) fn build_local_balance_denied_response(
     control_decision: Option<&GatewayControlDecision>,
     balance_remaining: Option<f64>,
 ) -> Result<Response<Body>, GatewayError> {
-    let message = match balance_remaining {
-        Some(remaining) => format!("余额不足（剩余: ${remaining:.2}）"),
-        None => "余额不足".to_string(),
-    };
-    let fallback_payload = json!({
-        "error": {
-            "type": "balance_exceeded",
-            "message": message,
-            "details": {
-                "balance_type": "USD",
-                "remaining": balance_remaining,
+    let message = "Payment required: insufficient quota";
+    let payload = if local_error_uses_claude_format(control_decision, None) {
+        json!({
+            "type": "error",
+            "error": {
+                "type": "insufficient_quota",
+                "code": "insufficient_quota",
+                "message": message,
             }
-        }
-    });
-    let payload = build_local_error_payload(
-        control_decision,
-        None,
-        &message,
-        LocalCoreSyncErrorKind::RateLimit,
-        fallback_payload,
-    );
+        })
+    } else if local_error_uses_gemini_format(control_decision) {
+        json!({
+            "error": {
+                "code": 402,
+                "message": message,
+                "status": "RESOURCE_EXHAUSTED",
+            }
+        })
+    } else {
+        json!({
+            "error": {
+                "type": "insufficient_quota",
+                "code": "insufficient_quota",
+                "message": message,
+                "details": {
+                    "balance_type": "USD",
+                    "remaining": balance_remaining,
+                }
+            }
+        })
+    };
     let body =
         serde_json::to_vec(&payload).map_err(|err| GatewayError::Internal(err.to_string()))?;
     let headers = BTreeMap::from([("content-type".to_string(), "application/json".to_string())]);
     build_client_response_from_parts(
-        StatusCode::TOO_MANY_REQUESTS.as_u16(),
+        StatusCode::PAYMENT_REQUIRED.as_u16(),
         &headers,
         Body::from(body),
         trace_id,
@@ -546,6 +556,19 @@ fn local_error_uses_claude_format(
     })
 }
 
+fn local_error_uses_gemini_format(control_decision: Option<&GatewayControlDecision>) -> bool {
+    control_decision.is_some_and(|decision| {
+        decision.route_family.as_deref() == Some("gemini")
+            || decision
+                .auth_endpoint_signature
+                .as_deref()
+                .is_some_and(|format| {
+                    crate::ai_serving::normalize_api_format_alias(format)
+                        .eq_ignore_ascii_case("gemini:generate_content")
+                })
+    })
+}
+
 fn local_error_kind_for_status(status: StatusCode) -> LocalCoreSyncErrorKind {
     match status.as_u16() {
         400 | 405 | 422 => LocalCoreSyncErrorKind::InvalidRequest,
@@ -564,8 +587,9 @@ mod tests {
     use super::{
         build_client_response, build_client_response_from_parts,
         build_client_response_from_parts_with_mutator, build_local_auth_rejection_response,
-        build_local_http_error_response_with_request_path, build_local_overloaded_response,
-        build_local_plan_usage_limited_response, build_local_user_rpm_limited_response,
+        build_local_balance_denied_response, build_local_http_error_response_with_request_path,
+        build_local_overloaded_response, build_local_plan_usage_limited_response,
+        build_local_user_rpm_limited_response,
     };
     use crate::control::{GatewayControlDecision, GatewayLocalAuthRejection};
     use crate::plan_usage_policy::PlanUsagePolicyRejection;
@@ -868,5 +892,60 @@ mod tests {
         assert_eq!(response.headers()["x-ratelimit-window"], "calendar_week");
         let payload = response_json(response).await;
         assert_eq!(payload["error"]["type"], "plan_usage_limit_exceeded");
+    }
+
+    #[tokio::test]
+    async fn balance_denied_returns_402_with_insufficient_quota_code() {
+        let openai_response =
+            build_local_balance_denied_response("trace-balance-openai", None, Some(0.0))
+                .expect("openai balance denied response should build");
+        assert_eq!(openai_response.status(), http::StatusCode::PAYMENT_REQUIRED);
+        let openai_payload = response_json(openai_response).await;
+        assert_eq!(openai_payload["error"]["type"], "insufficient_quota");
+        assert_eq!(openai_payload["error"]["code"], "insufficient_quota");
+        assert_eq!(
+            openai_payload["error"]["message"],
+            "Payment required: insufficient quota"
+        );
+        assert_eq!(openai_payload["error"]["details"]["remaining"], 0.0);
+
+        let decision = claude_decision();
+        let claude_response = build_local_balance_denied_response(
+            "trace-balance-claude",
+            Some(&decision),
+            Some(-0.01),
+        )
+        .expect("claude balance denied response should build");
+        assert_eq!(claude_response.status(), http::StatusCode::PAYMENT_REQUIRED);
+        let claude_payload = response_json(claude_response).await;
+        assert_eq!(claude_payload["type"], "error");
+        assert_eq!(claude_payload["error"]["type"], "insufficient_quota");
+        assert_eq!(claude_payload["error"]["code"], "insufficient_quota");
+        assert_eq!(
+            claude_payload["error"]["message"],
+            "Payment required: insufficient quota"
+        );
+
+        let gemini_decision = GatewayControlDecision::synthetic(
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            Some("ai_public".to_string()),
+            Some("gemini".to_string()),
+            Some("generate_content".to_string()),
+            Some("gemini:generate_content".to_string()),
+        );
+        let gemini_response = build_local_balance_denied_response(
+            "trace-balance-gemini",
+            Some(&gemini_decision),
+            Some(0.0),
+        )
+        .expect("gemini balance denied response should build");
+        assert_eq!(gemini_response.status(), http::StatusCode::PAYMENT_REQUIRED);
+        let gemini_payload = response_json(gemini_response).await;
+        assert_eq!(gemini_payload["error"]["code"], 402);
+        assert_eq!(gemini_payload["error"]["status"], "RESOURCE_EXHAUSTED");
+        assert_eq!(
+            gemini_payload["error"]["message"],
+            "Payment required: insufficient quota"
+        );
     }
 }

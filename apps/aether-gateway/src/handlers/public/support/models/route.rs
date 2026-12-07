@@ -13,7 +13,8 @@ use super::models_responses::{
     build_claude_model_detail_response, build_claude_models_list_response,
     build_codex_models_list_response, build_empty_models_list_response,
     build_gemini_model_detail_response, build_gemini_models_list_response,
-    build_models_auth_error_response, build_models_not_found_response,
+    build_models_auth_error_response, build_models_balance_denied_response,
+    build_models_not_found_response,
     build_openai_model_detail_response, build_openai_models_list_response,
     build_static_codex_models_list_response,
 };
@@ -320,6 +321,12 @@ pub(super) async fn maybe_build_local_models_route_response(
     }
 
     let auth_context = decision.auth_context.as_ref()?;
+    if matches!(
+        auth_context.local_rejection,
+        Some(crate::control::GatewayLocalAuthRejection::BalanceDenied { .. })
+    ) {
+        return Some(build_models_balance_denied_response(api_format));
+    }
     if !auth_context.access_allowed || auth_context.local_rejection.is_some() {
         return Some(build_models_auth_error_response(api_format));
     }

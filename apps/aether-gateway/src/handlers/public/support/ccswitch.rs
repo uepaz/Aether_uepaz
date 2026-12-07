@@ -37,9 +37,17 @@ fn ccswitch_usage_auth_error_response(
             "钱包数据暂不可用",
             false,
         ),
-        Some(GatewayLocalAuthRejection::BalanceDenied { .. }) => {
-            build_auth_error_response(http::StatusCode::FORBIDDEN, "API Key 余额不足", false)
-        }
+        Some(GatewayLocalAuthRejection::BalanceDenied { .. }) => (
+            http::StatusCode::PAYMENT_REQUIRED,
+            axum::Json(json!({
+                "error": {
+                    "type": "insufficient_quota",
+                    "code": "insufficient_quota",
+                    "message": "Payment required: insufficient quota",
+                }
+            })),
+        )
+            .into_response(),
     }
 }
 

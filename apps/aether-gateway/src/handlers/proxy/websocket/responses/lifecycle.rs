@@ -395,7 +395,9 @@ pub(super) async fn send_responses_websocket_turn_start_error(
             .await;
         }
         GatewayError::Client { status, message } => {
-            let (error_type, code) = if status.as_u16() == 429 {
+            let (error_type, code) = if status.as_u16() == 402 {
+                ("insufficient_quota", "insufficient_quota")
+            } else if status.as_u16() == 429 {
                 ("rate_limit_error", "gateway_request_capacity_exceeded")
             } else {
                 ("invalid_request_error", "gateway_request_not_allowed")

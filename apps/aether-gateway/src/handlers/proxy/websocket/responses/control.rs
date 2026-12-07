@@ -142,14 +142,10 @@ fn websocket_auth_rejection_error(rejection: GatewayLocalAuthRejection) -> Gatew
         GatewayLocalAuthRejection::WalletUnavailable => {
             (StatusCode::FORBIDDEN, "The account wallet is unavailable")
         }
-        GatewayLocalAuthRejection::BalanceDenied { remaining } => {
-            let message = match remaining {
-                Some(remaining) => format!("Insufficient balance (remaining: ${remaining:.2})"),
-                None => "Insufficient balance".to_string(),
-            };
+        GatewayLocalAuthRejection::BalanceDenied { .. } => {
             return GatewayError::Client {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                message,
+                status: StatusCode::PAYMENT_REQUIRED,
+                message: "Payment required: insufficient quota".to_string(),
             };
         }
         GatewayLocalAuthRejection::ProviderNotAllowed { .. } => (

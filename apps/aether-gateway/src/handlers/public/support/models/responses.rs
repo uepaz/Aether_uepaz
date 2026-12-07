@@ -56,6 +56,47 @@ pub(crate) fn build_models_auth_error_response(api_format: &str) -> Response<Bod
     }
 }
 
+pub(super) fn build_models_balance_denied_response(api_format: &str) -> Response<Body> {
+    let message = "Payment required: insufficient quota";
+    match api_format {
+        "claude:messages" => (
+            http::StatusCode::PAYMENT_REQUIRED,
+            Json(json!({
+                "type": "error",
+                "error": {
+                    "type": "insufficient_quota",
+                    "code": "insufficient_quota",
+                    "message": message,
+                },
+            })),
+        )
+            .into_response(),
+        "gemini:generate_content" => (
+            http::StatusCode::PAYMENT_REQUIRED,
+            Json(json!({
+                "error": {
+                    "code": 402,
+                    "message": message,
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            })),
+        )
+            .into_response(),
+        _ => (
+            http::StatusCode::PAYMENT_REQUIRED,
+            Json(json!({
+                "error": {
+                    "message": message,
+                    "type": "insufficient_quota",
+                    "param": null,
+                    "code": "insufficient_quota",
+                }
+            })),
+        )
+            .into_response(),
+    }
+}
+
 pub(super) fn build_models_not_found_response(model_id: &str, api_format: &str) -> Response<Body> {
     match api_format {
         "claude:messages" => (
