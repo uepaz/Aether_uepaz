@@ -62,7 +62,6 @@ const ALTERNATE_PROVIDER_KEY_ID: &str = "provider-key-responses-ws-e2e-alt";
 const ALTERNATE_PROVIDER_API_KEY: &str = "sk-upstream-responses-ws-e2e-alt";
 const GLOBAL_MODEL_ID: &str = "global-model-responses-ws-e2e";
 const PROVIDER_MODEL_ID: &str = "provider-model-responses-ws-e2e";
-const API_KEY_ID: &str = "api-key-responses-ws-e2e";
 const PUBLIC_MODEL: &str = "gpt-responses-ws-e2e";
 const UPSTREAM_MODEL: &str = "gpt-responses-ws-upstream";
 
@@ -1295,7 +1294,7 @@ impl Harness {
             SpawnedServer::start(mock_upstream_router(Arc::clone(&upstream))).await?;
 
         let database = TemporaryPostgres::new().await?;
-        let api_key_id = format!("{API_KEY_ID}-{}", uuid::Uuid::new_v4());
+        let api_key_id = uuid::Uuid::new_v4().to_string();
         prepare_and_seed_database(
             &database.config,
             upstream_server.base_url(),
