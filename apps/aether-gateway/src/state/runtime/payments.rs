@@ -311,6 +311,108 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn admin_update_redeem_code_batch_balance_bucket(
+        &self,
+        batch_id: &str,
+        balance_bucket: &str,
+        operator_id: Option<&str>,
+    ) -> Result<
+        AdminWalletMutationOutcome<aether_data::repository::wallet::StoredAdminRedeemCodeBatch>,
+        GatewayError,
+    > {
+        match self
+            .data
+            .update_admin_redeem_code_batch_balance_bucket(
+                aether_data::repository::wallet::UpdateAdminRedeemCodeBatchBalanceBucketInput {
+                    batch_id: batch_id.to_string(),
+                    balance_bucket: balance_bucket.to_string(),
+                    operator_id: operator_id.map(ToOwned::to_owned),
+                },
+            )
+            .await
+            .map_err(|err| GatewayError::Internal(err.to_string()))?
+        {
+            Some(aether_data::repository::wallet::WalletMutationOutcome::Applied(batch)) => {
+                Ok(AdminWalletMutationOutcome::Applied(batch))
+            }
+            Some(aether_data::repository::wallet::WalletMutationOutcome::NotFound) => {
+                Ok(AdminWalletMutationOutcome::NotFound)
+            }
+            Some(aether_data::repository::wallet::WalletMutationOutcome::Invalid(detail)) => {
+                Ok(AdminWalletMutationOutcome::Invalid(detail))
+            }
+            None => Ok(AdminWalletMutationOutcome::Unavailable),
+        }
+    }
+
+    pub(crate) async fn admin_append_redeem_codes(
+        &self,
+        batch_id: &str,
+        count: usize,
+        operator_id: Option<&str>,
+    ) -> Result<
+        AdminWalletMutationOutcome<aether_data::repository::wallet::CreateAdminRedeemCodeBatchResult>,
+        GatewayError,
+    > {
+        match self
+            .data
+            .append_admin_redeem_codes(aether_data::repository::wallet::AppendAdminRedeemCodesInput {
+                batch_id: batch_id.to_string(),
+                count,
+                operator_id: operator_id.map(ToOwned::to_owned),
+            })
+            .await
+            .map_err(|err| GatewayError::Internal(err.to_string()))?
+        {
+            Some(aether_data::repository::wallet::WalletMutationOutcome::Applied(result)) => {
+                Ok(AdminWalletMutationOutcome::Applied(result))
+            }
+            Some(aether_data::repository::wallet::WalletMutationOutcome::NotFound) => {
+                Ok(AdminWalletMutationOutcome::NotFound)
+            }
+            Some(aether_data::repository::wallet::WalletMutationOutcome::Invalid(detail)) => {
+                Ok(AdminWalletMutationOutcome::Invalid(detail))
+            }
+            None => Ok(AdminWalletMutationOutcome::Unavailable),
+        }
+    }
+
+    pub(crate) async fn admin_update_redeem_code_batch(
+        &self,
+        batch_id: &str,
+        name: Option<String>,
+        amount_usd: Option<f64>,
+        operator_id: Option<&str>,
+    ) -> Result<
+        AdminWalletMutationOutcome<aether_data::repository::wallet::StoredAdminRedeemCodeBatch>,
+        GatewayError,
+    > {
+        match self
+            .data
+            .update_admin_redeem_code_batch(
+                aether_data::repository::wallet::UpdateAdminRedeemCodeBatchInput {
+                    batch_id: batch_id.to_string(),
+                    name,
+                    amount_usd,
+                    operator_id: operator_id.map(ToOwned::to_owned),
+                },
+            )
+            .await
+            .map_err(|err| GatewayError::Internal(err.to_string()))?
+        {
+            Some(aether_data::repository::wallet::WalletMutationOutcome::Applied(batch)) => {
+                Ok(AdminWalletMutationOutcome::Applied(batch))
+            }
+            Some(aether_data::repository::wallet::WalletMutationOutcome::NotFound) => {
+                Ok(AdminWalletMutationOutcome::NotFound)
+            }
+            Some(aether_data::repository::wallet::WalletMutationOutcome::Invalid(detail)) => {
+                Ok(AdminWalletMutationOutcome::Invalid(detail))
+            }
+            None => Ok(AdminWalletMutationOutcome::Unavailable),
+        }
+    }
+
     pub(crate) async fn admin_disable_redeem_code(
         &self,
         code_id: &str,

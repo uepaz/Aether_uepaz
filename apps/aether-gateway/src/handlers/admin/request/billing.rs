@@ -368,6 +368,55 @@ impl<'a> AdminAppState<'a> {
             .await
     }
 
+    pub(crate) async fn admin_update_redeem_code_batch_balance_bucket(
+        &self,
+        batch_id: &str,
+        balance_bucket: &str,
+        operator_id: Option<&str>,
+    ) -> Result<
+        crate::AdminWalletMutationOutcome<
+            aether_data::repository::wallet::StoredAdminRedeemCodeBatch,
+        >,
+        GatewayError,
+    > {
+        self.app
+            .admin_update_redeem_code_batch_balance_bucket(batch_id, balance_bucket, operator_id)
+            .await
+    }
+
+    pub(crate) async fn admin_append_redeem_codes(
+        &self,
+        batch_id: &str,
+        count: usize,
+        operator_id: Option<&str>,
+    ) -> Result<
+        crate::AdminWalletMutationOutcome<
+            aether_data::repository::wallet::CreateAdminRedeemCodeBatchResult,
+        >,
+        GatewayError,
+    > {
+        self.app
+            .admin_append_redeem_codes(batch_id, count, operator_id)
+            .await
+    }
+
+    pub(crate) async fn admin_update_redeem_code_batch(
+        &self,
+        batch_id: &str,
+        name: Option<String>,
+        amount_usd: Option<f64>,
+        operator_id: Option<&str>,
+    ) -> Result<
+        crate::AdminWalletMutationOutcome<
+            aether_data::repository::wallet::StoredAdminRedeemCodeBatch,
+        >,
+        GatewayError,
+    > {
+        self.app
+            .admin_update_redeem_code_batch(batch_id, name, amount_usd, operator_id)
+            .await
+    }
+
     pub(crate) async fn admin_disable_redeem_code(
         &self,
         code_id: &str,

@@ -6,6 +6,7 @@ use super::{
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
+use tracing::warn;
 use uuid::Uuid;
 
 use aether_data::repository::wallet::stored_timestamp_unix_secs;
@@ -105,16 +106,28 @@ pub(super) async fn handle_wallet_redeem(
             order,
             amount_usd,
             batch_name,
-        } => build_auth_json_response(
-            http::StatusCode::OK,
-            json!({
-                "order": build_wallet_payment_order_payload(&order),
-                "wallet": build_auth_wallet_summary_payload(Some(&wallet)),
-                "amount_usd": amount_usd,
-                "batch_name": batch_name,
-            }),
-            None,
-        ),
+        } => {
+            if let Err(err) = state
+                .apply_referral_rewards_for_payment_order_id(&order.id)
+                .await
+            {
+                warn!(
+                    error = ?err,
+                    order_id = %order.id,
+                    "failed to apply referral rewards for redeemed wallet order"
+                );
+            }
+            build_auth_json_response(
+                http::StatusCode::OK,
+                json!({
+                    "order": build_wallet_payment_order_payload(&order),
+                    "wallet": build_auth_wallet_summary_payload(Some(&wallet)),
+                    "amount_usd": amount_usd,
+                    "batch_name": batch_name,
+                }),
+                None,
+            )
+        }
         aether_data::repository::wallet::RedeemWalletCodeOutcome::InvalidCode => {
             build_auth_error_response(http::StatusCode::BAD_REQUEST, "兑换码格式无效", false)
         }

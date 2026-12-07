@@ -205,6 +205,48 @@ fn classifies_admin_payments_redeem_code_routes_as_admin_proxy_route() {
         delete_batch.route_kind.as_deref(),
         Some("delete_redeem_code_batch")
     );
+
+    let bucket_batch_uri: Uri = "/api/admin/payments/redeem-codes/batches/batch-1/balance-bucket"
+        .parse()
+        .expect("uri should parse");
+    let bucket_batch = classify_control_route(&http::Method::POST, &bucket_batch_uri, &headers)
+        .expect("route should classify");
+    assert_eq!(
+        bucket_batch.route_family.as_deref(),
+        Some("payments_manage")
+    );
+    assert_eq!(
+        bucket_batch.route_kind.as_deref(),
+        Some("update_redeem_code_batch_balance_bucket")
+    );
+
+    let append_codes_uri: Uri = "/api/admin/payments/redeem-codes/batches/batch-1/codes"
+        .parse()
+        .expect("uri should parse");
+    let append_codes = classify_control_route(&http::Method::POST, &append_codes_uri, &headers)
+        .expect("route should classify");
+    assert_eq!(
+        append_codes.route_family.as_deref(),
+        Some("payments_manage")
+    );
+    assert_eq!(
+        append_codes.route_kind.as_deref(),
+        Some("append_redeem_codes")
+    );
+
+    let update_batch_uri: Uri = "/api/admin/payments/redeem-codes/batches/batch-1/update"
+        .parse()
+        .expect("uri should parse");
+    let update_batch = classify_control_route(&http::Method::POST, &update_batch_uri, &headers)
+        .expect("route should classify");
+    assert_eq!(
+        update_batch.route_family.as_deref(),
+        Some("payments_manage")
+    );
+    assert_eq!(
+        update_batch.route_kind.as_deref(),
+        Some("update_redeem_code_batch")
+    );
 }
 
 #[test]

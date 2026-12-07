@@ -358,6 +358,15 @@ pub(crate) fn admin_proxy_local_requires_buffered_body(
                 | (Some("payments_manage"), http::Method::POST, Some("create_redeem_code_batch"))
                 | (Some("payments_manage"), http::Method::POST, Some("delete_redeem_code_batch"))
                 | (
+                    Some("payments_manage"),
+                    http::Method::POST,
+                    Some(
+                        "update_redeem_code_batch_balance_bucket"
+                            | "append_redeem_codes"
+                            | "update_redeem_code_batch",
+                    ),
+                )
+                | (
                     Some("api_keys_manage"),
                     http::Method::POST,
                     Some("create_api_key" | "create_api_key_install_session"),

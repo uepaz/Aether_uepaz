@@ -66,11 +66,23 @@ pub(super) async fn maybe_build_local_admin_payments_response(
             && path.matches('/').count() == 7)
         || (request_context.method() == http::Method::POST
             && path.starts_with("/api/admin/payments/redeem-codes/batches/")
+            && path.ends_with("/codes")
+            && path.matches('/').count() == 7)
+        || (request_context.method() == http::Method::POST
+            && path.starts_with("/api/admin/payments/redeem-codes/batches/")
             && path.ends_with("/disable")
             && path.matches('/').count() == 7)
         || (request_context.method() == http::Method::POST
             && path.starts_with("/api/admin/payments/redeem-codes/batches/")
             && path.ends_with("/delete")
+            && path.matches('/').count() == 7)
+        || (request_context.method() == http::Method::POST
+            && path.starts_with("/api/admin/payments/redeem-codes/batches/")
+            && path.ends_with("/balance-bucket")
+            && path.matches('/').count() == 7)
+        || (request_context.method() == http::Method::POST
+            && path.starts_with("/api/admin/payments/redeem-codes/batches/")
+            && path.ends_with("/update")
             && path.matches('/').count() == 7)
         || (request_context.method() == http::Method::POST
             && path.starts_with("/api/admin/payments/redeem-codes/codes/")

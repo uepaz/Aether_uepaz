@@ -731,6 +731,18 @@ pub(super) fn classify_admin_basic_family_route(
         ))
     } else if method == http::Method::POST
         && normalized_path_no_trailing.starts_with("/api/admin/payments/redeem-codes/batches/")
+        && normalized_path_no_trailing.ends_with("/codes")
+        && normalized_path_no_trailing.matches('/').count() == 7
+    {
+        Some(classified(
+            "admin_proxy",
+            "payments_manage",
+            "append_redeem_codes",
+            "admin:payments",
+            false,
+        ))
+    } else if method == http::Method::POST
+        && normalized_path_no_trailing.starts_with("/api/admin/payments/redeem-codes/batches/")
         && normalized_path_no_trailing.ends_with("/disable")
         && normalized_path_no_trailing.matches('/').count() == 7
     {
@@ -750,6 +762,30 @@ pub(super) fn classify_admin_basic_family_route(
             "admin_proxy",
             "payments_manage",
             "delete_redeem_code_batch",
+            "admin:payments",
+            false,
+        ))
+    } else if method == http::Method::POST
+        && normalized_path_no_trailing.starts_with("/api/admin/payments/redeem-codes/batches/")
+        && normalized_path_no_trailing.ends_with("/balance-bucket")
+        && normalized_path_no_trailing.matches('/').count() == 7
+    {
+        Some(classified(
+            "admin_proxy",
+            "payments_manage",
+            "update_redeem_code_batch_balance_bucket",
+            "admin:payments",
+            false,
+        ))
+    } else if method == http::Method::POST
+        && normalized_path_no_trailing.starts_with("/api/admin/payments/redeem-codes/batches/")
+        && normalized_path_no_trailing.ends_with("/update")
+        && normalized_path_no_trailing.matches('/').count() == 7
+    {
+        Some(classified(
+            "admin_proxy",
+            "payments_manage",
+            "update_redeem_code_batch",
             "admin:payments",
             false,
         ))

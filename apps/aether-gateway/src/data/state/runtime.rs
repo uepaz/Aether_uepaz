@@ -36,7 +36,9 @@ use super::{
     StoredUsagePolicyCostReservation, StoredUsagePolicyRequestAdmission, StoredUsageSettlement,
     StoredUserAuditLogPage, StoredUserAuthRecord, StoredUserExportRow, StoredUserSummary,
     StoredVideoTask, StoredWalletDailyUsageLedger, StoredWalletDailyUsageLedgerPage,
-    StoredWalletSnapshot, UpdateAdminWalletRefundGatewayInput, UpdateAnnouncementRecord,
+    AppendAdminRedeemCodesInput, StoredWalletSnapshot,
+    UpdateAdminRedeemCodeBatchBalanceBucketInput, UpdateAdminRedeemCodeBatchInput,
+    UpdateAdminWalletRefundGatewayInput, UpdateAnnouncementRecord,
     UpdateWalletRechargeCheckoutInput, UpsertBackgroundTaskEvent, UpsertBackgroundTaskRun,
     UpsertUsageRecord, UpsertVideoTask, UsageSettlementInput, UserDailyQuotaAvailabilityRecord,
     UserPlanEntitlementRecord, VideoTaskLookupKey, VideoTaskModelCount, VideoTaskQueryFilter,
@@ -1338,6 +1340,42 @@ impl GatewayDataState {
         match &self.wallet_writer {
             Some(repository) => repository
                 .delete_admin_redeem_code_batch(input)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn update_admin_redeem_code_batch_balance_bucket(
+        &self,
+        input: UpdateAdminRedeemCodeBatchBalanceBucketInput,
+    ) -> Result<Option<WalletMutationOutcome<StoredAdminRedeemCodeBatch>>, DataLayerError> {
+        match &self.wallet_writer {
+            Some(repository) => repository
+                .update_admin_redeem_code_batch_balance_bucket(input)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn append_admin_redeem_codes(
+        &self,
+        input: AppendAdminRedeemCodesInput,
+    ) -> Result<Option<WalletMutationOutcome<CreateAdminRedeemCodeBatchResult>>, DataLayerError> {
+        match &self.wallet_writer {
+            Some(repository) => repository.append_admin_redeem_codes(input).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn update_admin_redeem_code_batch(
+        &self,
+        input: UpdateAdminRedeemCodeBatchInput,
+    ) -> Result<Option<WalletMutationOutcome<StoredAdminRedeemCodeBatch>>, DataLayerError> {
+        match &self.wallet_writer {
+            Some(repository) => repository
+                .update_admin_redeem_code_batch(input)
                 .await
                 .map(Some),
             None => Ok(None),

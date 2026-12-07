@@ -82,7 +82,9 @@ use aether_data::repository::wallet::{
     StoredAdminWalletLedgerPage, StoredAdminWalletListPage, StoredAdminWalletRefund,
     StoredAdminWalletRefundPage, StoredAdminWalletRefundRequestPage, StoredAdminWalletTransaction,
     StoredAdminWalletTransactionPage, StoredWalletDailyUsageLedger,
-    StoredWalletDailyUsageLedgerPage, StoredWalletSnapshot, UpdateAdminWalletRefundGatewayInput,
+    StoredWalletDailyUsageLedgerPage, StoredWalletSnapshot,
+    AppendAdminRedeemCodesInput, UpdateAdminRedeemCodeBatchBalanceBucketInput,
+    UpdateAdminRedeemCodeBatchInput, UpdateAdminWalletRefundGatewayInput,
     UpdateWalletRechargeCheckoutInput, WalletLookupKey, WalletMutationOutcome,
     WalletReadRepository, WalletWriteRepository,
 };
