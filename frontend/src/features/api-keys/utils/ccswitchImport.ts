@@ -117,17 +117,17 @@ export function ccSwitchTargetLabel(targetApp: CcSwitchTargetApp): string {
 export function defaultCcSwitchProviderName(
   siteName?: string,
 ): string {
-  return siteName?.trim() || 'Aether'
+  return siteName?.trim() || 'UpToken'
 }
 
 function buildCodexToml(baseUrl: string, modelId: string, providerName: string): string {
   return [
-    'model_provider = "aether"',
+    'model_provider = "uptoken"',
     `model = ${quoteTomlString(modelId)}`,
     'model_reasoning_effort = "high"',
     'disable_response_storage = true',
     '',
-    '[model_providers.aether]',
+    '[model_providers.uptoken]',
     `name = ${quoteTomlString(providerName)}`,
     `base_url = ${quoteTomlString(aetherV1BaseUrl(baseUrl))}`,
     `model_catalog_url = ${quoteTomlString(`${normalizedBaseUrl(baseUrl)}/codex/models`)}`,

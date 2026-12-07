@@ -15,7 +15,7 @@ export function useOverviewExport() {
       const url = URL.createObjectURL(blob)
       const anchor = document.createElement('a')
       anchor.href = url
-      anchor.download = `aether-${path}-${query.from.slice(0, 10)}.csv`
+      anchor.download = `uptoken-${path}-${query.from.slice(0, 10)}.csv`
       anchor.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (cause) {

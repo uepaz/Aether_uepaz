@@ -118,10 +118,10 @@ describe('ccswitchImport', () => {
     expect(params.get('apiKey')).toBe('sk-user-live-1')
     expect(params.get('model')).toBe('gpt-5')
     expect(config.auth).toEqual({ OPENAI_API_KEY: 'sk-user-live-1' })
-    expect(config.config).toContain('model_provider = "aether"')
+    expect(config.config).toContain('model_provider = "uptoken"')
     expect(config.config).toContain('model = "gpt-5"')
     expect(config.config).toContain([
-      '[model_providers.aether]',
+      '[model_providers.uptoken]',
       'name = "UpToken"',
       'base_url = "https://aether.example.com/v1"',
       'model_catalog_url = "https://aether.example.com/codex/models"',

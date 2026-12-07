@@ -113,7 +113,7 @@ async fn read_site_name(state: &AppState) -> String {
         .await
         .ok()
         .flatten();
-    system_config_string(value.as_ref()).unwrap_or_else(|| "Aether".to_string())
+    system_config_string(value.as_ref()).unwrap_or_else(|| "UpToken".to_string())
 }
 
 pub(crate) fn build_unhandled_public_support_response(

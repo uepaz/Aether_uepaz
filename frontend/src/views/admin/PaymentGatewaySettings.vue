@@ -353,7 +353,7 @@
               <Input
                 id="gateway-callback-base"
                 v-model="form.callback_base_url"
-                :placeholder="defaultCallbackBaseUrl || 'https://aether.example.com'"
+                :placeholder="defaultCallbackBaseUrl || 'https://uptoken.example.com'"
               />
             </div>
 

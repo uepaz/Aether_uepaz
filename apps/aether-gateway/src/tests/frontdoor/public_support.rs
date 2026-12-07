@@ -5155,7 +5155,7 @@ async fn gateway_handles_ccswitch_usage_for_standalone_key_without_owner_usage()
     assert_eq!(response.status(), StatusCode::OK);
     let payload: serde_json::Value = response.json().await.expect("json body should parse");
     assert_eq!(payload["is_valid"], true);
-    assert_eq!(payload["plan_name"], "Aether");
+    assert_eq!(payload["plan_name"], "UpToken");
     assert_eq!(payload["remaining"], 2.5);
     assert_eq!(payload["used"], 0.5);
     assert_eq!(payload["wallet"]["wallet"]["id"], "wallet-standalone-1");

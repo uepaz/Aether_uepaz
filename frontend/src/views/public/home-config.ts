@@ -27,13 +27,13 @@ export function useCliConfigs(baseUrl: Ref<string>) {
   }
 }`)
 
-  const codexConfig = computed(() => `model_provider = "aether"
+  const codexConfig = computed(() => `model_provider = "uptoken"
 model = "latest-model-name"
 model_reasoning_effort = "high"
 network_access = "enabled"
 disable_response_storage = true
 
-[model_providers.aether]
+[model_providers.uptoken]
 name = "OpenAI"
 base_url = "${baseUrl.value}/v1"
 wire_api = "responses"

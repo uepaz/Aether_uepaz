@@ -7,7 +7,7 @@ use axum::{
 };
 use serde_json::json;
 
-const PUBLIC_MODELS_OWNER: &str = "aether";
+const PUBLIC_MODELS_OWNER: &str = "uptoken";
 
 pub(super) fn build_static_codex_models_list_response() -> Response<Body> {
     (
