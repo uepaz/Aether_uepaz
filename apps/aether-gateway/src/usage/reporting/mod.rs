@@ -289,7 +289,7 @@ async fn handle_local_stream_report(state: &AppState, payload: &GatewayStreamRep
                 payload
                     .terminal_summary
                     .as_ref()
-                    .and_then(|summary| summary.parser_error.clone())
+                    .and_then(|summary| summary.execution_error_message().map(ToOwned::to_owned))
                     .unwrap_or_else(|| {
                         if missing_terminal_event {
                             STREAM_MISSING_TERMINAL_EVENT_MESSAGE.to_string()

@@ -1,9 +1,14 @@
 pub mod chat_spec;
 pub mod cli_spec;
+mod grounding;
+mod partial_args;
 pub mod request;
 pub mod response;
 pub mod spec;
 pub mod stream;
+
+#[cfg(test)]
+mod grounding_tests;
 
 use crate::formats::shared::family::LocalStandardSpec;
 

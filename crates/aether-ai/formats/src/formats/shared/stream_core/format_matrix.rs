@@ -14,15 +14,19 @@ use crate::formats::openai::responses::history::{
     record_converted_response_history, ResponseHistoryRecord,
 };
 use crate::formats::shared::error_body::{
-    build_core_error_body_for_client_format, LocalCoreSyncErrorKind,
+    build_core_error_body_for_client_format, build_core_error_body_for_client_format_with_status,
+    LocalCoreSyncErrorKind,
 };
+use crate::formats::shared::json_fence::{requests_json, JsonFenceStream};
 use crate::formats::shared::sse::encode_json_sse;
 use crate::formats::shared::stream_core::common::{
     canonical_usage_from_openai_usage, decode_json_data_line, openai_stream_terminal_error_body,
-    openai_stream_terminal_error_message, required_stream_end, unsupported_stream_event_message,
-    CanonicalStreamEvent, CanonicalStreamFrame, CanonicalUsage,
+    openai_stream_terminal_error_message, required_stream_end, sse_record_data_line,
+    unsupported_stream_event_message, validate_sse_record_json, CanonicalStreamEvent,
+    CanonicalStreamFrame, CanonicalUsage,
 };
 use crate::formats::shared::AiSurfaceFinalizeError;
+use crate::provider_compat::tool_args_cr::{self, ToolArgsCrStream};
 
 const PROVIDER_STREAM_FINISH_ERROR_MESSAGE: &str =
     "Upstream stream ended with finish reason: error";
@@ -37,10 +41,35 @@ pub struct StreamingStandardFormatMatrix {
     pending_sse_event: Option<String>,
     terminated: bool,
     history_recorded: bool,
+    refusal_projected: bool,
+    refusal_reported: bool,
     pending_history_record: Option<ResponseHistoryRecord>,
+    json_fence: Option<JsonFenceStream>,
+    tool_args_cr: Option<ToolArgsCrStream>,
+    reasoning_carry: crate::provider_compat::reasoning_carry::ReasoningCarryState,
+    gemini_signatures: crate::provider_compat::gemini_signature::SignatureCarryStream,
 }
 
 impl StreamingStandardFormatMatrix {
+    /// Consume one complete SSE record after transport framing has joined its
+    /// data fields. Keep the line entry for callers that already supply JSON.
+    pub fn transform_event(
+        &mut self,
+        report_context: &Value,
+        event: Option<&str>,
+        data: &str,
+    ) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        if self.terminated {
+            return Ok(Vec::new());
+        }
+        if let Err(error) = validate_sse_record_json(data) {
+            self.terminated = true;
+            return Err(error);
+        }
+        self.pending_sse_event = None;
+        self.transform_line(report_context, sse_record_data_line(event, data))
+    }
+
     pub fn transform_line(
         &mut self,
         report_context: &Value,
@@ -55,6 +84,14 @@ impl StreamingStandardFormatMatrix {
             self.terminated = true;
             return self.emit_error(error_body);
         }
+        if report_context
+            .get(crate::provider_compat::reasoning_carry::REASONING_CARRY_SCOPE_KEY)
+            .is_some()
+        {
+            if let Some(event) = decode_json_data_line(&line) {
+                self.reasoning_carry.observe_event(&event, report_context);
+            }
+        }
         let (provider, client, propagated_actual_service_tier) = (
             &mut self.provider,
             &mut self.client,
@@ -63,8 +100,45 @@ impl StreamingStandardFormatMatrix {
         let Some(provider) = provider.as_mut() else {
             return Ok(Vec::new());
         };
+        let is_chat_done = matches!(provider, ProviderStreamParser::OpenAIChat(_))
+            && line
+                .trim_ascii()
+                .strip_prefix(b"data:")
+                .is_some_and(|data| data.trim_ascii() == b"[DONE]");
         let mut frames = provider.push_line(report_context, line)?;
-        if self.required_end.is_some() {
+        if matches!(
+            provider,
+            ProviderStreamParser::Gemini(_) | ProviderStreamParser::OpenAIChat(_)
+        ) {
+            // Gemini and Chat can send usage after their finish reason, without
+            // content. Keep the terminal until EOF (or [DONE] for Chat) so that
+            // clients receive one final event carrying the latest merged usage
+            // snapshot without stalling past [DONE].
+            let strict = strict_format_conversion(report_context).unwrap_or(false);
+            frames.retain(|frame| {
+                if let CanonicalStreamEvent::Finish { finish_reason, .. } = &frame.event {
+                    if finish_reason.as_deref().is_some_and(|reason| {
+                        reason.trim() == "error"
+                            || (strict && !canonical_stream_finish_reason_is_supported(reason))
+                    }) {
+                        return true;
+                    }
+                    self.pending_usage_finish = Some(frame.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if is_chat_done
+                && !frames
+                    .iter()
+                    .any(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. }))
+            {
+                if let Some(pending) = self.pending_usage_finish.take() {
+                    frames.push(pending);
+                }
+            }
+        } else if self.required_end.is_some() {
             // A usage report may precede [DONE]. Release those counts only once
             // the upstream has confirmed that its turn ended.
             let finish = frames
@@ -88,6 +162,9 @@ impl StreamingStandardFormatMatrix {
                 client.set_actual_service_tier(propagated_actual_service_tier.as_deref());
             }
         }
+        self.reasoning_carry.map_frames(&mut frames);
+        self.gemini_signatures
+            .map_frames(&mut frames, report_context);
         self.emit_frames(report_context, frames)
     }
 
@@ -124,7 +201,13 @@ impl StreamingStandardFormatMatrix {
             };
             return client.emit_error(error_body);
         }
-        let frames = provider.finish(report_context)?;
+        let mut frames = provider.finish(report_context)?;
+        self.reasoning_carry.map_frames(&mut frames);
+        self.gemini_signatures
+            .map_frames(&mut frames, report_context);
+        if let Some(pending) = self.pending_usage_finish.take() {
+            frames.push(pending);
+        }
         if provider.actual_service_tier() != propagated_actual_service_tier.as_deref() {
             *propagated_actual_service_tier = provider.actual_service_tier().map(ToOwned::to_owned);
             if let Some(client) = client.as_mut() {
@@ -133,6 +216,16 @@ impl StreamingStandardFormatMatrix {
         }
         let mut out = self.emit_frames(report_context, frames)?;
         if let Some(client) = self.client.as_mut() {
+            if let Some(filter) = self.tool_args_cr.as_mut() {
+                for frame in filter.flush() {
+                    out.extend(client.emit(frame)?);
+                }
+            }
+            if let Some(filter) = self.json_fence.as_mut() {
+                for frame in filter.flush(false) {
+                    out.extend(client.emit(frame)?);
+                }
+            }
             out.extend(client.finish()?);
         }
         self.record_response_history(report_context);
@@ -151,6 +244,9 @@ impl StreamingStandardFormatMatrix {
         self.provider = ProviderStreamParser::for_api_format(provider_api_format.as_str());
         self.client =
             ClientStreamEmitter::for_api_format(client_api_format.as_str(), report_context);
+        if provider_api_format != client_api_format && requests_json(report_context) {
+            self.json_fence = Some(JsonFenceStream::default());
+        }
     }
 
     fn emit_frames(
@@ -158,12 +254,93 @@ impl StreamingStandardFormatMatrix {
         report_context: &Value,
         frames: Vec<CanonicalStreamFrame>,
     ) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        let strict = strict_format_conversion(report_context).unwrap_or(false);
+        if self.tool_args_cr.is_none()
+            && provider_api_format_for_context(report_context)
+                != client_api_format_for_context(report_context)
+            && frames
+                .iter()
+                .any(|frame| tool_args_cr::enabled(&frame.model, report_context, strict))
+        {
+            self.tool_args_cr = Some(ToolArgsCrStream::default());
+        }
+        let frames = match self.tool_args_cr.as_mut() {
+            Some(filter) => frames
+                .into_iter()
+                .flat_map(|frame| filter.push(frame))
+                .collect(),
+            None => frames,
+        };
+        let frames = match self.json_fence.as_mut() {
+            Some(filter) => frames
+                .into_iter()
+                .flat_map(|frame| filter.push(frame))
+                .collect(),
+            None => frames,
+        };
         let Some(client) = self.client.as_mut() else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        let strict = strict_format_conversion(report_context).unwrap_or(false);
         for mut frame in frames {
+            let target = client_api_format_for_context(report_context);
+            if strict
+                && target == "claude:messages"
+                && matches!(&frame.event, CanonicalStreamEvent::Citations(citations) if !citations.is_empty())
+            {
+                return Err(AiSurfaceFinalizeError::new(
+                    "Strict conversion cannot synthesize Claude sealed citations",
+                ));
+            }
+            if let CanonicalStreamEvent::AudioOutput { audio, .. } = &frame.event {
+                if target != "openai:chat" {
+                    crate::formats::openai::chat::audio::validate_metadata_projection(
+                        audio, strict,
+                    )?;
+                }
+            }
+            if let CanonicalStreamEvent::RefusalDelta(text) = &frame.event {
+                if matches!(
+                    target.as_str(),
+                    "claude:messages" | "gemini:generate_content"
+                ) {
+                    if strict {
+                        out.extend(
+                            client.emit_unknown_event(&serde_json::json!({"type":"refusal"}))?,
+                        );
+                        self.terminated = true;
+                        break;
+                    }
+                    self.refusal_projected = true;
+                    frame.event = CanonicalStreamEvent::TextDelta(text.clone());
+                }
+            }
+            if self.refusal_projected {
+                if let CanonicalStreamEvent::Finish { finish_reason, .. } = &mut frame.event {
+                    if finish_reason.as_deref() != Some("error") {
+                        *finish_reason = Some("content_filter".into());
+                    }
+                }
+            }
+            let gemini_thinking_signature =
+                matches!(&frame.event, CanonicalStreamEvent::ReasoningSignature(_))
+                    && provider_api_format_for_context(report_context) == "gemini:generate_content";
+            let unrepresentable_signature =
+                (matches!(&frame.event, CanonicalStreamEvent::TextSignature(_))
+                    && target != "gemini:generate_content")
+                    || (matches!(&frame.event, CanonicalStreamEvent::ToolCallSignature { .. })
+                        && target == "claude:messages")
+                    || (gemini_thinking_signature && target == "claude:messages");
+            if strict && unrepresentable_signature {
+                self.terminated = true;
+                out.extend(client.emit_unknown_event(
+                    &serde_json::json!({"type":"unrepresentable_gemini_signature"}),
+                )?);
+                break;
+            }
+            if gemini_thinking_signature && target == "claude:messages" {
+                continue;
+            }
             if let CanonicalStreamEvent::Finish {
                 finish_reason: Some(finish_reason),
                 ..
@@ -179,9 +356,15 @@ impl StreamingStandardFormatMatrix {
                 }
             }
             if let CanonicalStreamEvent::UnknownEvent(payload) = &frame.event {
+                let requires_native_search =
+                    !matches!(client, ClientStreamEmitter::OpenAIResponses(_))
+                        && crate::provider_compat::tool_search::unsupported_response_item(
+                            payload, true,
+                        )
+                        .is_some();
                 if openai_stream_terminal_error_body(payload).is_some() {
                     out.extend(client.emit_terminal_error_frame(frame)?);
-                } else if strict {
+                } else if strict || requires_native_search {
                     out.extend(client.emit_unknown_event(payload)?);
                 } else {
                     continue;
@@ -189,10 +372,19 @@ impl StreamingStandardFormatMatrix {
                 self.terminated = true;
                 break;
             }
-            if let CanonicalStreamEvent::OpenAiResponsesOutputItem { raw_event, .. } = &frame.event
+            if let CanonicalStreamEvent::OpenAiResponsesOutputItem {
+                item, raw_event, ..
+            } = &frame.event
             {
                 if !matches!(client, ClientStreamEmitter::OpenAIResponses(_)) {
-                    if !strict {
+                    let final_item = raw_event.get("type").and_then(Value::as_str)
+                        != Some("response.output_item.added");
+                    let requires_native_search =
+                        crate::provider_compat::tool_search::unsupported_response_item(
+                            item, final_item,
+                        )
+                        .is_some();
+                    if !strict && !requires_native_search {
                         continue;
                     }
                     self.terminated = true;
@@ -226,11 +418,59 @@ impl StreamingStandardFormatMatrix {
         self.pending_history_record.take()
     }
 
+    pub fn take_response_adaptation_report(&mut self) -> Option<Value> {
+        use crate::formats::context::{ResponseConversionAction, ResponseConversionRule};
+        let mut actions = Vec::new();
+        if self.refusal_projected && !self.refusal_reported {
+            actions.push(ResponseConversionAction {
+                rule: ResponseConversionRule::RefusalAsText,
+                count: 1,
+                lossy: true,
+            });
+            self.refusal_reported = true;
+        }
+        for (rule, count) in [
+            (
+                ResponseConversionRule::GlmFlashToolArgsCr,
+                self.tool_args_cr
+                    .as_mut()
+                    .map_or(0, ToolArgsCrStream::take_count),
+            ),
+            (
+                ResponseConversionRule::JsonFenceRemoved,
+                self.json_fence
+                    .as_mut()
+                    .map_or(0, JsonFenceStream::take_count),
+            ),
+        ] {
+            if count > 0 {
+                actions.push(ResponseConversionAction {
+                    rule,
+                    count: count.min(65_535),
+                    lossy: rule.is_lossy(),
+                });
+            }
+        }
+        (!actions.is_empty()).then(|| serde_json::json!({"schema_version":1,"actions":actions}))
+    }
+
     fn emit_error(&mut self, error_body: Value) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
         let Some(client) = self.client.as_mut() else {
             return Ok(Vec::new());
         };
-        client.emit_error(error_body)
+        let mut out = Vec::new();
+        if let Some(filter) = self.tool_args_cr.as_mut() {
+            for frame in filter.flush() {
+                out.extend(client.emit(frame)?);
+            }
+        }
+        if let Some(filter) = self.json_fence.as_mut() {
+            for frame in filter.flush(false) {
+                out.extend(client.emit(frame)?);
+            }
+        }
+        out.extend(client.emit_error(error_body)?);
+        Ok(out)
     }
 }
 
@@ -279,6 +519,20 @@ pub struct StreamingStandardTerminalObserver {
 }
 
 impl StreamingStandardTerminalObserver {
+    pub fn push_sse_event(
+        &mut self,
+        report_context: &Value,
+        event: Option<&str>,
+        data: &str,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        if let Err(error) = validate_sse_record_json(data) {
+            self.disable_with_error(error.to_string());
+            return Err(error);
+        }
+        self.pending_sse_event = None;
+        self.push_line(report_context, sse_record_data_line(event, data))
+    }
+
     pub fn push_line(
         &mut self,
         report_context: &Value,
@@ -366,10 +620,12 @@ impl StreamingStandardTerminalObserver {
                         summary.finish_reason = None;
                         summary.parser_error =
                             Some(format!("Upstream stream ended before {marker}"));
+                        summary.parser_error_kind =
+                            Some(aether_contracts::ExecutionStreamErrorKind::ExecutionFailure);
                     }
                     return Ok(self.latest_summary.clone());
                 }
-                let frames = provider.finish(report_context)?;
+                let frames = provider.finish_observation(report_context)?;
                 self.observe_frames(frames);
             }
             TerminalStreamParser::OpenAIImage(provider) => {
@@ -386,10 +642,15 @@ impl StreamingStandardTerminalObserver {
         if let Some(summary) = self.latest_summary.as_mut() {
             if summary.parser_error.is_none() {
                 summary.parser_error = Some(parser_error);
+                summary.parser_error_kind =
+                    Some(aether_contracts::ExecutionStreamErrorKind::ObservationFailure);
             }
         } else {
             self.latest_summary = Some(ExecutionStreamTerminalSummary {
                 parser_error: Some(parser_error),
+                parser_error_kind: Some(
+                    aether_contracts::ExecutionStreamErrorKind::ObservationFailure,
+                ),
                 ..ExecutionStreamTerminalSummary::default()
             });
         }
@@ -439,6 +700,8 @@ impl StreamingStandardTerminalObserver {
                 summary.observed_finish = true;
                 summary.finish_reason = Some("error".to_string());
                 summary.parser_error = openai_stream_terminal_error_message(&payload);
+                summary.parser_error_kind =
+                    Some(aether_contracts::ExecutionStreamErrorKind::ExecutionFailure);
                 summary.standardized_usage = payload
                     .pointer("/response/usage")
                     .and_then(|usage| canonical_usage_from_openai_usage(Some(usage)))
@@ -466,6 +729,8 @@ impl StreamingStandardTerminalObserver {
                     })
                 {
                     summary.parser_error.get_or_insert(parser_error);
+                    summary.parser_error_kind =
+                        Some(aether_contracts::ExecutionStreamErrorKind::ExecutionFailure);
                 }
                 summary.finish_reason = finish_reason;
                 summary.standardized_usage = usage.map(standardized_usage_from_canonical);
@@ -591,6 +856,16 @@ impl ProviderStreamParser {
         }
     }
 
+    fn finish_observation(
+        &mut self,
+        report_context: &Value,
+    ) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError> {
+        match self {
+            ProviderStreamParser::OpenAIChat(state) => Ok(state.finish_observation(report_context)),
+            _ => self.finish(report_context),
+        }
+    }
+
     fn actual_service_tier(&self) -> Option<&str> {
         match self {
             ProviderStreamParser::OpenAIChat(state) => state.actual_service_tier(),
@@ -656,7 +931,9 @@ impl ClientStreamEmitter {
                 )))
             }
             FormatId::ClaudeMessages => Self::Claude(ClaudeClientEmitter::default()),
-            FormatId::GeminiGenerateContent => Self::Gemini(GeminiClientEmitter::default()),
+            FormatId::GeminiGenerateContent => {
+                Self::Gemini(GeminiClientEmitter::with_report_context(report_context))
+            }
             FormatId::OpenAiEmbedding
             | FormatId::OpenAiRealtime
             | FormatId::OpenAiSearch
@@ -815,14 +1092,20 @@ fn build_client_error_body_for_line(report_context: &Value, line: &[u8]) -> Opti
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let (message, code, kind) = parse_provider_error(&provider_api_format, &value)?;
-    build_core_error_body_for_client_format(&client_api_format, &message, code.as_deref(), kind)
+    let (message, code, kind, status) = parse_provider_error(&provider_api_format, &value)?;
+    build_core_error_body_for_client_format_with_status(
+        &client_api_format,
+        &message,
+        code.as_deref(),
+        kind,
+        status,
+    )
 }
 
 fn parse_provider_error(
     provider_api_format: &str,
     payload: &Value,
-) -> Option<(String, Option<String>, LocalCoreSyncErrorKind)> {
+) -> Option<(String, Option<String>, LocalCoreSyncErrorKind, Option<u16>)> {
     match FormatId::parse(provider_api_format)? {
         FormatId::OpenAiChat | FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact => {
             parse_openai_error(payload)
@@ -844,7 +1127,9 @@ fn parse_provider_error(
     }
 }
 
-fn parse_openai_error(payload: &Value) -> Option<(String, Option<String>, LocalCoreSyncErrorKind)> {
+fn parse_openai_error(
+    payload: &Value,
+) -> Option<(String, Option<String>, LocalCoreSyncErrorKind, Option<u16>)> {
     let error_body = openai_stream_terminal_error_body(payload)?;
     let error = error_body.get("error")?.as_object()?;
     let message = error.get("message").and_then(Value::as_str)?.to_string();
@@ -866,10 +1151,16 @@ fn parse_openai_error(payload: &Value) -> Option<(String, Option<String>, LocalC
         "overloaded_error" => LocalCoreSyncErrorKind::Overloaded,
         _ => LocalCoreSyncErrorKind::ServerError,
     };
-    Some((message, code, kind))
+    let status = stream_error_http_status(error);
+    let kind = status
+        .map(LocalCoreSyncErrorKind::from_http_status)
+        .unwrap_or(kind);
+    Some((message, code, kind, status))
 }
 
-fn parse_claude_error(payload: &Value) -> Option<(String, Option<String>, LocalCoreSyncErrorKind)> {
+fn parse_claude_error(
+    payload: &Value,
+) -> Option<(String, Option<String>, LocalCoreSyncErrorKind, Option<u16>)> {
     let error = payload.get("error")?.as_object()?;
     let message = error.get("message").and_then(Value::as_str)?.to_string();
     let code = error
@@ -889,10 +1180,16 @@ fn parse_claude_error(payload: &Value) -> Option<(String, Option<String>, LocalC
         "overloaded_error" => LocalCoreSyncErrorKind::Overloaded,
         _ => LocalCoreSyncErrorKind::ServerError,
     };
-    Some((message, code, kind))
+    let status = stream_error_http_status(error);
+    let kind = status
+        .map(LocalCoreSyncErrorKind::from_http_status)
+        .unwrap_or(kind);
+    Some((message, code, kind, status))
 }
 
-fn parse_gemini_error(payload: &Value) -> Option<(String, Option<String>, LocalCoreSyncErrorKind)> {
+fn parse_gemini_error(
+    payload: &Value,
+) -> Option<(String, Option<String>, LocalCoreSyncErrorKind, Option<u16>)> {
     let error = payload.get("error")?.as_object()?;
     let message = error.get("message").and_then(Value::as_str)?.to_string();
     let code = error.get("code").map(|value| match value {
@@ -911,10 +1208,40 @@ fn parse_gemini_error(payload: &Value) -> Option<(String, Option<String>, LocalC
         "NOT_FOUND" => LocalCoreSyncErrorKind::NotFound,
         "RESOURCE_EXHAUSTED" => LocalCoreSyncErrorKind::RateLimit,
         "UNAVAILABLE" => LocalCoreSyncErrorKind::Overloaded,
+        "DEADLINE_EXCEEDED" => LocalCoreSyncErrorKind::DeadlineExceeded,
+        "CANCELLED" => LocalCoreSyncErrorKind::Cancelled,
+        "ABORTED" | "ALREADY_EXISTS" => LocalCoreSyncErrorKind::Conflict,
+        "UNIMPLEMENTED" => LocalCoreSyncErrorKind::NotImplemented,
         _ => LocalCoreSyncErrorKind::ServerError,
     };
     let code = code.filter(|value| !value.is_empty());
-    Some((message, code, kind))
+    let status = error
+        .get("code")
+        .and_then(http_error_status_value)
+        .or_else(|| stream_error_http_status(error));
+    let kind = status
+        .map(LocalCoreSyncErrorKind::from_http_status)
+        .unwrap_or(kind);
+    Some((message, code, kind, status))
+}
+
+fn http_error_status_value(value: &Value) -> Option<u16> {
+    value
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok())
+        .or_else(|| value.as_str()?.parse::<u16>().ok())
+        .filter(|status| (400..600).contains(status))
+}
+fn stream_error_http_status(error: &serde_json::Map<String, Value>) -> Option<u16> {
+    ["status", "status_code"]
+        .into_iter()
+        .find_map(|key| error.get(key).and_then(http_error_status_value))
+        .or_else(|| {
+            ["status", "type", "code"].into_iter().find_map(|key| {
+                LocalCoreSyncErrorKind::from_error_name(error.get(key)?.as_str()?)
+                    .map(LocalCoreSyncErrorKind::default_http_status)
+            })
+        })
 }
 
 #[cfg(test)]
@@ -935,6 +1262,487 @@ mod tests {
 
     fn data_line(value: Value) -> Vec<u8> {
         format!("data: {}\n", value).into_bytes()
+    }
+
+    #[test]
+    fn responses_transport_metadata_keeps_cross_format_streamed_tool_calls() {
+        for client in ["claude:messages", "gemini:generate_content"] {
+            for with_metadata in [false, true] {
+                let ctx = report_context("openai:responses", client);
+                let mut matrix = StreamingStandardFormatMatrix::default();
+                let mut output = Vec::new();
+                let mut item = json!({
+                    "type": "function_call", "id": "fc_echo", "call_id": "call_echo",
+                    "name": "echo", "arguments": "", "status": "in_progress",
+                });
+                if with_metadata {
+                    item["metadata"] = json!({"turn_id": "transport-turn"});
+                    item["internal_chat_message_metadata_passthrough"] =
+                        json!({"turn_id": "transport-turn"});
+                }
+                output.extend(matrix.transform_line(&ctx, data_line(json!({
+                    "type": "response.output_item.added", "output_index": 0, "item": item,
+                }))).unwrap());
+                for delta in ["{\"value\":", "\"echo\"}"] {
+                    output.extend(matrix.transform_line(&ctx, data_line(json!({
+                        "type": "response.function_call_arguments.delta", "output_index": 0,
+                        "item_id": "fc_echo", "delta": delta,
+                    }))).unwrap());
+                }
+                item["arguments"] = json!("{\"value\":\"echo\"}");
+                item["status"] = json!("completed");
+                for event in [
+                    json!({"type": "response.function_call_arguments.done", "output_index": 0,
+                        "item_id": "fc_echo", "arguments": "{\"value\":\"echo\"}"}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                    json!({"type": "response.completed", "response": {
+                        "id": "resp_echo", "status": "completed", "output": [item],
+                        "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
+                    }}),
+                ] {
+                    output.extend(matrix.transform_line(&ctx, data_line(event)).unwrap());
+                }
+                output.extend(matrix.finish(&ctx).unwrap());
+                let events = json_data_events(&output);
+                let calls = if client == "claude:messages" {
+                    let starts: Vec<_> = events
+                        .iter()
+                        .filter_map(|event| {
+                            let block = event.get("content_block")?;
+                            (block["type"] == "tool_use").then_some(block)
+                        })
+                        .collect();
+                    let arguments: String = events
+                        .iter()
+                        .filter_map(|event| event["delta"]["partial_json"].as_str())
+                        .collect();
+                    assert_eq!(
+                        arguments, "{\"value\":\"echo\"}",
+                        "{client}, metadata={with_metadata}: {events:?}"
+                    );
+                    assert!(events.iter().any(|event| event["type"] == "message_stop"));
+                    starts
+                } else {
+                    events
+                        .iter()
+                        .flat_map(|event| {
+                            event["candidates"][0]["content"]["parts"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                        })
+                        .filter_map(|part| part.get("functionCall"))
+                        .collect()
+                };
+                assert_eq!(
+                    calls.len(),
+                    1,
+                    "{client}, metadata={with_metadata}: {events:?}"
+                );
+                assert_eq!(calls[0]["name"], "echo");
+                assert_eq!(calls[0]["id"], "call_echo");
+                if client == "gemini:generate_content" {
+                    assert_eq!(calls[0]["args"], json!({"value": "echo"}));
+                    assert!(events
+                        .iter()
+                        .any(|event| event["candidates"][0]["finishReason"] == "STOP"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structured_json_fence_stream_waits_for_completion_and_keeps_usage() {
+        let mut ctx = report_context("openai:chat", "claude:messages");
+        ctx["original_request_body"] = json!({"response_format":{"type":"json_schema"}});
+        let mut matrix = StreamingStandardFormatMatrix::default();
+        let mut output = Vec::new();
+        for text in ["`", "``json\n", "{\"ok\":true}", "\n```"] {
+            let bytes = matrix
+                .transform_line(
+                    &ctx,
+                    data_line(json!({"choices":[{"index":0,"delta":{"content":text}}]})),
+                )
+                .unwrap();
+            assert!(!json_data_events(&bytes)
+                .iter()
+                .any(|event| event["delta"]["type"] == "text_delta"));
+            output.extend(bytes);
+        }
+        output.extend(matrix.transform_line(&ctx, data_line(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}))).unwrap());
+        output.extend(matrix.finish(&ctx).unwrap());
+        let events = json_data_events(&output);
+        let text = events
+            .iter()
+            .filter_map(|event| event["delta"]["text"].as_str())
+            .collect::<String>();
+        assert_eq!(text, "{\"ok\":true}");
+        assert_eq!(
+            matrix.take_response_adaptation_report(),
+            Some(
+                json!({"schema_version":1,"actions":[{"rule":"json_fence_removed","count":1,"lossy":false}]})
+            )
+        );
+        assert!(matrix.take_response_adaptation_report().is_none());
+        assert!(events
+            .iter()
+            .any(|event| event["usage"]["output_tokens"] == 3));
+        let mut plain = StreamingStandardFormatMatrix::default();
+        let bytes = plain
+            .transform_line(
+                &ctx,
+                data_line(json!({"choices":[{"index":0,"delta":{"content":"ordinary text"}}]})),
+            )
+            .unwrap();
+        assert!(String::from_utf8(bytes).unwrap().contains("ordinary text"));
+    }
+
+    #[test]
+    fn glm_tool_cr_stream_repair_handles_split_escapes_and_interleaved_calls() {
+        for (model, strict, repaired) in [
+            ("vendor/GLM-5.3-FLASH", false, true),
+            ("glm-5.3-flash", true, false),
+            ("ordinary", false, false),
+        ] {
+            let mut ctx = report_context("openai:chat", "openai:responses");
+            ctx["routing_execution_policy"] = json!({"strict_format_conversion":strict});
+            let mut matrix = StreamingStandardFormatMatrix::default();
+            let mut output = matrix.transform_line(&ctx, data_line(json!({"model":model,"choices":[{"index":0,"delta":{"content":"text\rkeep","tool_calls":[
+                {"index":0,"id":"a","function":{"name":"f","arguments":""}},
+                {"index":1,"id":"b","function":{"name":"g","arguments":""}}
+            ]}}]}))).unwrap();
+            let a = r#"{"x":"a\rb\r\nc\\r"}"#;
+            let b = r#"{"x":"d\re\r\nf\\r"}"#;
+            for (a, b) in a.chars().zip(b.chars()) {
+                output.extend(
+                    matrix
+                        .transform_line(
+                            &ctx,
+                            data_line(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                                {"index":0,"function":{"arguments":a.to_string()}},
+                                {"index":1,"function":{"arguments":b.to_string()}}
+                            ]}}]})),
+                        )
+                        .unwrap(),
+                );
+            }
+            output.extend(matrix.transform_line(&ctx, data_line(json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}))).unwrap());
+            output.extend(matrix.finish(&ctx).unwrap());
+            let events = json_data_events(&output);
+            let response = &events
+                .iter()
+                .find(|event| event["type"] == "response.completed")
+                .unwrap()["response"];
+            let calls = response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "function_call")
+                .collect::<Vec<_>>();
+            assert_eq!(calls.len(), 2);
+            let inputs = calls
+                .iter()
+                .map(|call| {
+                    serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                inputs,
+                if repaired {
+                    vec![json!({"x":"ab\r\nc\\r"}), json!({"x":"de\r\nf\\r"})]
+                } else {
+                    vec![
+                        serde_json::from_str::<Value>(a).unwrap(),
+                        serde_json::from_str::<Value>(b).unwrap(),
+                    ]
+                }
+            );
+            assert_eq!(response["output_text"], "text\rkeep");
+            let report = matrix.take_response_adaptation_report();
+            assert_eq!(report.is_some(), repaired);
+            if let Some(report) = report {
+                assert_eq!(
+                    report["actions"],
+                    json!([{"rule":"glm_flash_tool_args_cr","count":2,"lossy":true}])
+                );
+                assert!(!report.to_string().contains("text"));
+            }
+            assert!(matrix.take_response_adaptation_report().is_none());
+        }
+    }
+
+    #[test]
+    fn structured_sse_records_preserve_multiline_data_and_event_names() {
+        let ctx = report_context("claude:messages", "openai:chat");
+        let mut matrix = StreamingStandardFormatMatrix::default();
+        let mut observer = StreamingStandardTerminalObserver::default();
+        let text = "{\"index\":0,\n\"delta\":{\"type\":\"text_delta\",\"text\":\"HELLO\"}}";
+        let out = matrix
+            .transform_event(&ctx, Some("content_block_delta"), text)
+            .unwrap();
+        observer
+            .push_sse_event(&ctx, Some("content_block_delta"), text)
+            .unwrap();
+        let terminal =
+            "{\"delta\":{\"stop_reason\":\"end_turn\"},\n\"usage\":{\"output_tokens\":3}}";
+        let mut output = String::from_utf8(out).unwrap();
+        output.push_str(
+            &String::from_utf8(
+                matrix
+                    .transform_event(&ctx, Some("message_delta"), terminal)
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        observer
+            .push_sse_event(&ctx, Some("message_delta"), terminal)
+            .unwrap();
+        assert!(output.contains("HELLO"));
+        assert!(output.contains("\"completion_tokens\":3"));
+        let summary = observer.finish(&ctx).unwrap().unwrap();
+        assert!(summary.observed_finish);
+        assert_eq!(summary.standardized_usage.unwrap().output_tokens, 3);
+    }
+
+    #[test]
+    fn malformed_sse_json_fails_without_echoing_the_payload_in_both_modes() {
+        for strict in [false, true] {
+            let mut ctx = report_context("openai:chat", "claude:messages");
+            ctx["routing_execution_policy"] = json!({"strict_format_conversion":strict});
+            let mut matrix = StreamingStandardFormatMatrix::default();
+            let malformed = "{\"secret-upstream-text\": broken";
+            let error = matrix.transform_event(&ctx, None, malformed).unwrap_err();
+            assert_eq!(error.0, "malformed JSON in upstream SSE event");
+            assert!(!error.to_string().contains("secret-upstream-text"));
+            assert!(matrix
+                .transform_event(&ctx, None, "[DONE]")
+                .unwrap()
+                .is_empty());
+            assert!(matrix.finish(&ctx).unwrap().is_empty());
+            let mut observer = StreamingStandardTerminalObserver::default();
+            let error = observer.push_sse_event(&ctx, None, malformed).unwrap_err();
+            assert_eq!(error.0, "malformed JSON in upstream SSE event");
+            observer.push_sse_event(&ctx, None, "[DONE]").unwrap();
+            let summary = observer.finish(&ctx).unwrap().unwrap();
+            assert!(!summary.observed_finish);
+            assert!(summary.observation_failed());
+            assert!(!summary.has_execution_error());
+            assert_eq!(summary.parser_error, Some(error.to_string()));
+            for data in ["", "  \n ", "[DONE]"] {
+                let mut matrix = StreamingStandardFormatMatrix::default();
+                assert!(matrix.transform_event(&ctx, None, data).unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn round11_chat_late_partial_usage_reaches_one_client_terminal_and_observer() {
+        for client in ["openai:chat", "openai:responses", "claude:messages"] {
+            let mut ctx = report_context("openai:chat", client);
+            ctx["upstream_url"] = json!("https://api.openai.com/v1/chat/completions");
+            let mut matrix = StreamingStandardFormatMatrix::default();
+            let mut observer = StreamingStandardTerminalObserver::default();
+            let records = [
+                json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":"length"}],
+                    "usage":{"prompt_tokens":2,"total_tokens":2}}),
+                json!({"choices":[],"usage":null}),
+                json!({"choices":[],"usage":{"completion_tokens":3}}),
+                json!({"choices":[],"usage":{}}),
+            ];
+            let mut output = Vec::new();
+            for record in records {
+                output.extend(
+                    matrix
+                        .transform_line(&ctx, data_line(record.clone()))
+                        .unwrap(),
+                );
+                observer.push_line(&ctx, data_line(record)).unwrap();
+            }
+            output.extend(matrix.transform_event(&ctx, None, "[DONE]").unwrap());
+            observer.push_sse_event(&ctx, None, "[DONE]").unwrap();
+            output.extend(matrix.finish(&ctx).unwrap());
+            let output = String::from_utf8(output).unwrap();
+            let (finish, token) = match client {
+                "openai:chat" => ("\"finish_reason\":\"length\"", "\"completion_tokens\":3"),
+                "claude:messages" => ("\"stop_reason\":\"max_tokens\"", "\"output_tokens\":3"),
+                _ => ("\"status\":\"incomplete\"", "\"output_tokens\":3"),
+            };
+            assert!(output.contains(finish), "{client}: {output}");
+            assert!(output.contains(token), "{client}: {output}");
+            let terminal_marker = match client {
+                "openai:chat" => "data: [DONE]",
+                "claude:messages" => "event: message_stop",
+                _ => "event: response.incomplete",
+            };
+            assert_eq!(
+                output.matches(terminal_marker).count(),
+                1,
+                "{client}: {output}"
+            );
+            let summary = observer.finish(&ctx).unwrap().unwrap();
+            assert_eq!(summary.finish_reason.as_deref(), Some("length"));
+            let usage = summary.standardized_usage.unwrap();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (2, 3));
+            if client != "claude:messages" {
+                assert!(output.contains("\"total_tokens\":5"), "{client}: {output}");
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_terminal_without_content_and_trailing_usage_reach_client_and_observer() {
+        for (content, trailing_usage) in [
+            (None, false),
+            (None, true),
+            (Some(json!({"parts": []})), true),
+        ] {
+            let ctx = report_context("gemini:generate_content", "openai:chat");
+            let mut matrix = StreamingStandardFormatMatrix::default();
+            let mut observer = StreamingStandardTerminalObserver::default();
+            let usage = json!({"promptTokenCount":7,"candidatesTokenCount":3,"totalTokenCount":10});
+            let mut terminal = json!({"candidates":[{"finishReason":"MAX_TOKENS"}]});
+            if let Some(content) = content {
+                terminal["candidates"][0]["content"] = content;
+            }
+            if !trailing_usage {
+                terminal["usageMetadata"] = usage.clone();
+            }
+            let mut records = vec![
+                json!({"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}),
+                terminal,
+            ];
+            if trailing_usage {
+                records.push(json!({"usageMetadata":usage}));
+            }
+            let mut output = Vec::new();
+            for record in records {
+                output.extend(
+                    matrix
+                        .transform_line(&ctx, data_line(record.clone()))
+                        .unwrap(),
+                );
+                observer.push_line(&ctx, data_line(record)).unwrap();
+            }
+            output.extend(matrix.finish(&ctx).unwrap());
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains("\"finish_reason\":\"length\""), "{output}");
+            assert!(output.contains("\"completion_tokens\":3"), "{output}");
+            assert_eq!(output.matches("data: [DONE]").count(), 1);
+            let summary = observer.finish(&ctx).unwrap().unwrap();
+            assert_eq!(summary.finish_reason.as_deref(), Some("length"));
+            assert_eq!(summary.standardized_usage.unwrap().output_tokens, 3);
+            assert_eq!(summary.unknown_event_count, 0);
+        }
+    }
+
+    #[test]
+    fn gemini_final_usage_snapshot_replaces_the_early_terminal_usage() {
+        for wrapped in [false, true] {
+            let ctx = report_context("gemini:generate_content", "openai:chat");
+            let mut matrix = StreamingStandardFormatMatrix::default();
+            let mut observer = StreamingStandardTerminalObserver::default();
+            let mut late = json!({"candidates":[],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"totalTokenCount":10}});
+            if wrapped {
+                late = json!({"response":late});
+            }
+            let records = [
+                json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"hello"}]}}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":1}}),
+                late,
+            ];
+            let mut output = Vec::new();
+            for record in records {
+                output.extend(
+                    matrix
+                        .transform_line(&ctx, data_line(record.clone()))
+                        .unwrap(),
+                );
+                observer.push_line(&ctx, data_line(record)).unwrap();
+            }
+            output.extend(matrix.finish(&ctx).unwrap());
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains("\"completion_tokens\":3"), "{output}");
+            assert_eq!(output.matches("data: [DONE]").count(), 1);
+            assert_eq!(
+                observer
+                    .finish(&ctx)
+                    .unwrap()
+                    .unwrap()
+                    .standardized_usage
+                    .unwrap()
+                    .output_tokens,
+                3
+            );
+        }
+    }
+
+    #[test]
+    fn reused_chat_tool_index_with_a_new_id_creates_a_distinct_response_call() {
+        let ctx = report_context("openai:chat", "openai:responses");
+        let mut matrix = StreamingStandardFormatMatrix::default();
+        let mut output = Vec::new();
+        for (id, name, args) in [
+            ("a", "f", "{\"x\":"),
+            ("a", "f", "1}"),
+            ("b", "g", "{\"y\":2}"),
+        ] {
+            output.extend(matrix.transform_line(&ctx, data_line(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args}}]}}]}))).unwrap());
+        }
+        output.extend(
+            matrix
+                .transform_line(
+                    &ctx,
+                    data_line(
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                    ),
+                )
+                .unwrap(),
+        );
+        output.extend(matrix.finish(&ctx).unwrap());
+        let body = String::from_utf8(output).unwrap();
+        let complete = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|event| event["type"] == "response.completed")
+            .unwrap();
+        let calls = complete["response"]["output"].as_array().unwrap();
+        assert_eq!(calls.len(), 2, "{body}");
+        assert_eq!(calls[0]["call_id"], "a");
+        assert_eq!(calls[0]["name"], "f");
+        assert_eq!(calls[0]["arguments"], "{\"x\":1}");
+        assert_eq!(calls[1]["call_id"], "b");
+        assert_eq!(calls[1]["name"], "g");
+        assert_eq!(calls[1]["arguments"], "{\"y\":2}");
+        assert_ne!(calls[0]["id"], calls[1]["id"]);
+    }
+
+    #[test]
+    fn claude_refusal_and_context_limit_keep_their_terminal_meaning() {
+        for strict in [false, true] {
+            for (source, expected) in [
+                ("refusal", "content_filter"),
+                ("model_context_window_exceeded", "length"),
+            ] {
+                let mut ctx = report_context("claude:messages", "openai:chat");
+                ctx["routing_execution_policy"] = json!({"strict_format_conversion":strict});
+                let mut matrix = StreamingStandardFormatMatrix::default();
+                let mut observer = StreamingStandardTerminalObserver::default();
+                let record = json!({"type":"message_delta","delta":{"stop_reason":source},"usage":{"output_tokens":3}});
+                let mut output = matrix
+                    .transform_line(&ctx, data_line(record.clone()))
+                    .unwrap();
+                observer.push_line(&ctx, data_line(record)).unwrap();
+                output.extend(matrix.finish(&ctx).unwrap());
+                let output = String::from_utf8(output).unwrap();
+                assert!(
+                    output.contains(&format!("\"finish_reason\":\"{expected}\"")),
+                    "{output}"
+                );
+                let summary = observer.finish(&ctx).unwrap().unwrap();
+                assert_eq!(summary.finish_reason.as_deref(), Some(expected));
+                assert!(summary.parser_error.is_none());
+            }
+        }
     }
 
     #[test]
@@ -1125,6 +1933,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn round16_strict_claude_stream_rejects_synthetic_citation() {
+        let mut context = report_context("gemini:generate_content", "claude:messages");
+        context["routing_execution_policy"] = json!({"strict_format_conversion":true});
+        let mut matrix = StreamingStandardFormatMatrix::default();
+        let result = matrix.transform_line(&context, data_line(json!({
+            "candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP",
+                "groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.com","title":"source"}}],
+                    "groundingSupports":[{"segment":{"partIndex":0,"startIndex":0,"endIndex":6},"groundingChunkIndices":[0]}]}}]
+        })));
+        assert!(
+            result.is_err(),
+            "strict conversion must not synthesize a Claude sealed citation"
+        );
+    }
+
     /// The citation frame is emitted once the answer is whole, so a provider
     /// that closes the stream without a `finishReason` must still deliver it.
     #[test]
@@ -1141,7 +1965,8 @@ mod tests {
                         "index": 0,
                         "content": {"role": "model", "parts": [{"text": "grounded"}]},
                         "groundingMetadata": {
-                            "groundingChunks": [{"web": {"uri": "https://time.gov/"}}]
+                            "groundingChunks": [{"web": {"uri": "https://time.gov/"}}],
+                            "groundingSupports": [{"segment":{"partIndex":0,"startIndex":0,"endIndex":8},"groundingChunkIndices":[0]}]
                         }
                     }]
                 })),
@@ -1477,7 +2302,7 @@ mod tests {
                 })),
             )
             .expect("tool arguments should convert");
-        let terminal = matrix
+        let mut terminal = matrix
             .transform_line(
                 &report_context,
                 data_line(json!({
@@ -1496,6 +2321,12 @@ mod tests {
                 })),
             )
             .expect("tool finish should convert");
+        assert!(!String::from_utf8_lossy(&terminal).contains("event: response.completed"));
+        terminal.extend(
+            matrix
+                .finish(&report_context)
+                .expect("EOF finalizes trailing usage"),
+        );
         let terminal_sse = String::from_utf8(terminal).expect("SSE should be utf8");
         assert!(terminal_sse.contains("event: response.function_call_arguments.done"));
         assert!(terminal_sse.contains("event: response.output_item.done"));
@@ -1649,6 +2480,11 @@ mod tests {
                 .expect("tool finish should convert"),
         );
 
+        output.extend(
+            matrix
+                .finish(&report_context)
+                .expect("EOF finalizes trailing usage"),
+        );
         let events = json_data_events(&output);
         let added = events
             .iter()
@@ -2055,6 +2891,59 @@ mod tests {
     }
 
     #[test]
+    fn gemini_stream_error_named_status_is_preserved_without_numeric_code() {
+        for (name, status) in [
+            ("DEADLINE_EXCEEDED", 504),
+            ("CANCELLED", 499),
+            ("ABORTED", 409),
+            ("UNIMPLEMENTED", 501),
+        ] {
+            let mut matrix = StreamingStandardFormatMatrix::default();
+            let ctx = report_context("gemini:generate_content", "gemini:generate_content");
+            let output = matrix
+                .transform_line(
+                    &ctx,
+                    data_line(json!({
+                        "error":{"message":"specific failure","status":name}
+                    })),
+                )
+                .unwrap();
+            let events = json_data_events(&output);
+            assert_eq!(events[0]["error"]["code"], status);
+            assert_eq!(events[0]["error"]["status"], name);
+        }
+    }
+
+    #[test]
+    fn gemini_stream_error_keeps_specific_http_status() {
+        for (status, name) in [
+            (408, "DEADLINE_EXCEEDED"),
+            (409, "ABORTED"),
+            (422, "INVALID_ARGUMENT"),
+            (499, "CANCELLED"),
+            (501, "UNIMPLEMENTED"),
+            (504, "DEADLINE_EXCEEDED"),
+            (502, "UNAVAILABLE"),
+            (418, "UNKNOWN"),
+        ] {
+            for provider in ["openai:chat", "claude:messages", "gemini:generate_content"] {
+                let body = if provider == "gemini:generate_content" {
+                    json!({"error":{"code":status,"status":name,"message":"specific failure"}})
+                } else {
+                    json!({"type":"error","error":{"type":"api_error","status":status,"message":"specific failure"}})
+                };
+                let ctx = report_context(provider, "gemini:generate_content");
+                let mut matrix = StreamingStandardFormatMatrix::default();
+                let output = matrix.transform_line(&ctx, data_line(body)).unwrap();
+                let events = json_data_events(&output);
+                assert_eq!(events[0]["error"]["code"], status, "{provider}");
+                assert_eq!(events[0]["error"]["status"], name, "{provider}");
+                assert!(matrix.finish(&ctx).unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn transforms_provider_errors_to_gemini_error_bodies() {
         let cases = [
             (
@@ -2410,7 +3299,7 @@ mod tests {
                 "output_index": 1,
                 "content_index": 0,
                 "annotation_index": 0,
-                "annotation": {"type": "url_citation", "url": "https://example.invalid"},
+                "annotation": {"type": "url_citation", "url": "https://example.invalid", "title":"source", "start_index":0, "end_index":10},
             })),
             data_line(json!({
                 "type": "response.output_text.delta",
@@ -2905,7 +3794,7 @@ mod tests {
     fn openai_responses_client_emits_incomplete_for_length_finish_reason() {
         let report_context = report_context("openai:chat", "openai:responses");
         let mut matrix = StreamingStandardFormatMatrix::default();
-        let output = matrix
+        let mut output = matrix
             .transform_line(
                 &report_context,
                 data_line(json!({
@@ -2925,6 +3814,12 @@ mod tests {
                 })),
             )
             .expect("length finish reason should map to response.incomplete");
+        assert!(!String::from_utf8_lossy(&output).contains("event: response.incomplete"));
+        output.extend(
+            matrix
+                .finish(&report_context)
+                .expect("EOF finalizes trailing usage"),
+        );
         let sse = String::from_utf8(output).expect("sse should be utf8");
 
         assert!(sse.contains("event: response.incomplete\n"));
@@ -3630,6 +4525,7 @@ mod structured_entry_tests {
         assert!(summary.observed_finish);
         assert_eq!(summary.finish_reason.as_deref(), Some("error"));
         assert!(summary.parser_error.is_some());
+        assert!(summary.has_execution_error());
     }
 
     #[test]

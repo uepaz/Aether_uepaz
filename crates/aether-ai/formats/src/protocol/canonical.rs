@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -23,6 +24,7 @@ const CLAUDE_MESSAGES_REQUEST_SOURCE_MARKER: &str = "claude_messages_request";
 const CLAUDE_SYSTEM_SOURCE_MARKER: &str = "claude_system";
 const CLAUDE_THINKING_SOURCE_MARKER: &str = "claude_thinking";
 const CLAUDE_TOOL_RESULT_SOURCE_MARKER: &str = "claude_tool_result";
+const GEMINI_TOOL_RESULT_SOURCE_MARKER: &str = "gemini_tool_result";
 const CLAUDE_RAW_SOURCE_MARKER: &str = "claude_raw";
 const OPENAI_THINKING_SOURCE_MARKER: &str = "openai_thinking";
 const OPENAI_CUSTOM_TOOL_CALL_SOURCE_MARKER: &str = "openai_custom_tool_call";
@@ -220,6 +222,8 @@ pub struct CanonicalThinkingConfig {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalResponseFormat {
+    /// `json_value` requests any JSON value, unlike OpenAI's `json_object`.
+    /// It is an internal semantic kind, never an outbound protocol type.
     pub format_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json_schema: Option<Value>,
@@ -1029,6 +1033,7 @@ pub(crate) fn canonical_blocks_to_openai_chat_message(content: &[CanonicalConten
     let mut reasoning_parts = Vec::new();
     let mut tool_calls = Vec::new();
     let mut annotations = Vec::new();
+    let mut signature_details = Vec::new();
     let mut refusal = Vec::new();
     let mut audio = None;
     let mut text_offset = 0_i64;
@@ -1045,7 +1050,6 @@ pub(crate) fn canonical_blocks_to_openai_chat_message(content: &[CanonicalConten
                         "type": "redacted_thinking",
                         "data": data,
                     }));
-                    continue;
                 }
                 if !text.trim().is_empty() {
                     let omit_reasoning_content = extensions
@@ -1061,7 +1065,11 @@ pub(crate) fn canonical_blocks_to_openai_chat_message(content: &[CanonicalConten
                     if !omit_reasoning_content {
                         reasoning_text.push(text.clone());
                     }
-                    if !omit_reasoning_parts {
+                    if !omit_reasoning_parts
+                        && encrypted_content
+                            .as_ref()
+                            .is_none_or(|value| value.is_empty())
+                    {
                         let mut reasoning_part = Map::new();
                         reasoning_part
                             .insert("type".to_string(), Value::String("thinking".to_string()));
@@ -1090,14 +1098,29 @@ pub(crate) fn canonical_blocks_to_openai_chat_message(content: &[CanonicalConten
                 audio = canonical_audio_to_openai_chat_audio(data.as_deref(), extensions);
             }
             CanonicalContentBlock::Text { text, extensions } => {
+                if let Some(detail) = extensions
+                    .get("gemini")
+                    .and_then(|v| v.get("text_signature_reference"))
+                    .and_then(Value::as_str)
+                    .and_then(|reference| {
+                        crate::provider_compat::gemini_signature::text_reference_detail(
+                            reference,
+                            signature_details.len(),
+                        )
+                    })
+                {
+                    signature_details.push(detail);
+                }
                 if let Some(raw_annotations) = extensions
                     .get(OPENAI_RESPONSES_EXTENSION_NAMESPACE)
                     .or_else(|| extensions.get(OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE))
                     .and_then(|value| value.get("annotations"))
                     .and_then(Value::as_array)
                 {
-                    annotations.extend(raw_annotations.iter().map(|annotation| {
-                        offset_openai_annotation_indices(annotation, text_offset)
+                    annotations.extend(raw_annotations.iter().filter_map(|annotation| {
+                        crate::formats::shared::citations::responses_annotation_to_chat(
+                            &offset_openai_annotation_indices(annotation, text_offset),
+                        )
                     }));
                 }
                 text_offset += text.chars().count() as i64;
@@ -1149,6 +1172,9 @@ pub(crate) fn canonical_blocks_to_openai_chat_message(content: &[CanonicalConten
     if !annotations.is_empty() {
         message.insert("annotations".to_string(), Value::Array(annotations));
     }
+    if !signature_details.is_empty() {
+        message.insert("reasoning_details".into(), Value::Array(signature_details));
+    }
     message.insert(
         "content".to_string(),
         openai_content_value_from_parts(visible_blocks, !tool_calls.is_empty()),
@@ -1180,14 +1206,20 @@ fn canonical_tool_use_to_openai_chat_tool_call(
             "custom": Value::Object(custom),
         });
     }
-    json!({
+    let mut call = json!({
         "id": id,
         "type": "function",
         "function": {
             "name": name,
             "arguments": canonicalize_tool_arguments(input),
         }
-    })
+    });
+    if let Some(signature) =
+        crate::provider_compat::gemini_signature::extension_signature(extensions)
+    {
+        call["extra_content"] = json!({"google":{"thought_signature":signature}});
+    }
+    call
 }
 
 pub(crate) fn canonical_tool_use_to_openai_responses_item(
@@ -1565,6 +1597,12 @@ pub(crate) fn gemini_contents_to_canonical_messages(
     let mut next_generated_tool_call_index = 0usize;
     for content in contents {
         let content_object = content.as_object()?;
+        if content_object
+            .get("role")
+            .is_some_and(|role| !role.is_string())
+        {
+            return None;
+        }
         let role = match content_object
             .get("role")
             .and_then(Value::as_str)
@@ -1576,7 +1614,8 @@ pub(crate) fn gemini_contents_to_canonical_messages(
             "model" => CanonicalRole::Assistant,
             "system" => CanonicalRole::System,
             "tool" | "function" => CanonicalRole::Tool,
-            _ => CanonicalRole::User,
+            "user" => CanonicalRole::User,
+            _ => return None,
         };
         let parts = content_object.get("parts").and_then(Value::as_array)?;
         let mut blocks = Vec::new();
@@ -1680,8 +1719,7 @@ pub(crate) fn gemini_part_to_canonical_block(
         let is_thinking = part_object
             .get("thought")
             .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || (text.trim().is_empty() && thought_signature.is_some());
+            .unwrap_or(false);
         if is_thinking {
             return Some(CanonicalContentBlock::Thinking {
                 text: text.to_string(),
@@ -1689,7 +1727,9 @@ pub(crate) fn gemini_part_to_canonical_block(
                 encrypted_content: None,
                 extensions: gemini_extensions(
                     part_object,
-                    &["text", "thought", "thoughtSignature", "thought_signature"],
+                    // Retain the source namespace even for a standard thinking
+                    // part. Its signature must only be replayed to Gemini.
+                    &["text", "thought"],
                 ),
             });
         }
@@ -1754,19 +1794,26 @@ pub(crate) fn gemini_part_to_canonical_block(
             .get("response")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let output = match response {
-            Value::Object(mut object) => object
-                .remove("result")
-                .unwrap_or_else(|| Value::Object(object)),
-            other => other,
-        };
+        // FunctionResponse.parts is a native media container; response is
+        // arbitrary business JSON, even when its keys resemble media parts.
+        gemini_function_response_media_blocks(function_response)?;
+        let (output, is_error) = gemini_function_response_output(&response);
+        let mut extensions =
+            gemini_extensions(part_object, &["functionResponse", "function_response"]);
+        canonical_extension_object_mut(&mut extensions, AETHER_EXTENSION_NAMESPACE).extend([
+            ("source".into(), json!(GEMINI_TOOL_RESULT_SOURCE_MARKER)),
+            (
+                "gemini_function_response".into(),
+                Value::Object(function_response.clone()),
+            ),
+        ]);
         return Some(CanonicalContentBlock::ToolResult {
             tool_use_id,
             name,
             output: Some(output.clone()),
             content_text: Some(openai_responses_tool_output_text(&output)),
-            is_error: false,
-            extensions: gemini_extensions(part_object, &["functionResponse", "function_response"]),
+            is_error,
+            extensions,
         });
     }
     Some(CanonicalContentBlock::Unknown {
@@ -1774,6 +1821,383 @@ pub(crate) fn gemini_part_to_canonical_block(
         payload: part.clone(),
         extensions: BTreeMap::from([("gemini".to_string(), part.clone())]),
     })
+}
+
+/// Only a single known envelope key is a compatibility wrapper. Additional
+/// keys belong to the result and must remain visible to the model.
+pub(crate) fn gemini_function_response_output(response: &Value) -> (Value, bool) {
+    if let Some(object) = response.as_object().filter(|object| object.len() == 1) {
+        for key in ["result", "output", "error"] {
+            if let Some(value) = object.get(key) {
+                return (value.clone(), key == "error");
+            }
+        }
+    }
+    (response.clone(), false)
+}
+
+pub(crate) fn is_gemini_tool_result(extensions: &BTreeMap<String, Value>) -> bool {
+    extensions
+        .get(AETHER_EXTENSION_NAMESPACE)
+        .and_then(|value| value.get("source"))
+        .and_then(Value::as_str)
+        == Some(GEMINI_TOOL_RESULT_SOURCE_MARKER)
+}
+
+fn native_gemini_function_response(
+    extensions: &BTreeMap<String, Value>,
+) -> Option<&Map<String, Value>> {
+    is_gemini_tool_result(extensions).then_some(())?;
+    extensions
+        .get(AETHER_EXTENSION_NAMESPACE)?
+        .get("gemini_function_response")?
+        .as_object()
+}
+
+/// Google exposes tool-result media outside Chat's ordinary content field.
+/// Only a parsed Chat tool message is a trusted source for this extension;
+/// similarly named keys inside business JSON or other roles are not media.
+fn google_chat_tool_result_parts(extensions: &BTreeMap<String, Value>) -> Option<&Value> {
+    is_openai_chat_tool_result(extensions).then_some(())?;
+    extensions
+        .get("openai")?
+        .pointer("/extra_content/google/parts")
+}
+
+pub(crate) fn is_google_chat_tool_result(extensions: &BTreeMap<String, Value>) -> bool {
+    google_chat_tool_result_parts(extensions).is_some()
+}
+
+fn google_chat_tool_media_is_projectable(parts: &[Value]) -> bool {
+    parts.iter().all(|part| {
+        let Some(part) = part.as_object().filter(|part| part.len() == 1) else {
+            // Media processing/range metadata has no target equivalent.
+            return false;
+        };
+        let Some((kind, data)) = part.iter().next() else {
+            return false;
+        };
+        let Some(data) = data.as_object() else {
+            return false;
+        };
+        let inline = match kind.as_str() {
+            "inlineData" | "inline_data" => true,
+            "fileData" | "file_data" => false,
+            _ => return false,
+        };
+        // FunctionResponseBlob/FileData have only these string fields.
+        // Native Gemini/Chat retain raw data; cross-format projections cannot
+        // silently discard unknown fields, invalid labels or competing aliases.
+        data.iter().all(|(key, value)| {
+            value.is_string()
+                && (matches!(
+                    key.as_str(),
+                    "mimeType" | "mime_type" | "displayName" | "display_name"
+                ) || if inline {
+                    key == "data"
+                } else {
+                    matches!(key.as_str(), "fileUri" | "file_uri")
+                })
+        }) && [
+            ["mimeType", "mime_type"],
+            ["displayName", "display_name"],
+            ["fileUri", "file_uri"],
+        ]
+        .iter()
+        .all(|aliases| {
+            aliases
+                .iter()
+                .filter(|key| data.contains_key(**key))
+                .count()
+                <= 1
+        })
+    })
+}
+
+fn gemini_function_response_media_blocks(
+    function_response: &Map<String, Value>,
+) -> Option<Vec<CanonicalContentBlock>> {
+    let Some(parts) = function_response.get("parts") else {
+        return Some(Vec::new());
+    };
+    let mut blocks = Vec::new();
+    for part in parts.as_array()? {
+        let part_object = part.as_object()?;
+        let mut metadata_count = 0;
+        for (key, value) in part_object {
+            match key.as_str() {
+                "inlineData" | "inline_data" | "fileData" | "file_data" => {}
+                "videoMetadata"
+                | "video_metadata"
+                | "documentMetadata"
+                | "document_metadata"
+                | "spreadsheetMetadata"
+                | "spreadsheet_metadata"
+                | "audioMetadata"
+                | "audio_metadata" => {
+                    value.as_object()?;
+                    metadata_count += 1;
+                    if metadata_count > 1 {
+                        return None;
+                    }
+                }
+                "mediaProcessing" | "media_processing" => {
+                    value.as_str()?;
+                }
+                "mediaResolution" | "media_resolution" => {
+                    value.as_object()?;
+                }
+                _ => return None,
+            }
+        }
+        if ["inlineData", "inline_data", "fileData", "file_data"]
+            .iter()
+            .filter(|key| part_object.contains_key(**key))
+            .count()
+            != 1
+        {
+            return None;
+        }
+        let inline = part_object
+            .get("inlineData")
+            .or_else(|| part_object.get("inline_data"));
+        let file = part_object
+            .get("fileData")
+            .or_else(|| part_object.get("file_data"));
+        let (data, block) = match (inline, file) {
+            (Some(data), None) => {
+                let data = data.as_object()?;
+                (
+                    data,
+                    gemini_inline_data_to_canonical_block(data, part_object)?,
+                )
+            }
+            (None, Some(data)) => {
+                let data = data.as_object()?;
+                (
+                    data,
+                    gemini_file_data_to_canonical_block(data, part_object)?,
+                )
+            }
+            _ => return None,
+        };
+        if let Some(name) = data
+            .get("displayName")
+            .or_else(|| data.get("display_name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+        {
+            blocks.push(CanonicalContentBlock::Text {
+                text: format!("[Attachment: {name}]"),
+                extensions: BTreeMap::new(),
+            });
+        }
+        blocks.push(block);
+    }
+    Some(blocks)
+}
+
+/// Interpret content arrays only when their provenance identifies an actual
+/// protocol content container. Gemini's response JSON is never such a container.
+pub(crate) fn canonical_tool_result_content_blocks(
+    output: Option<&Value>,
+    content_text: Option<&str>,
+    extensions: &BTreeMap<String, Value>,
+) -> Option<Vec<CanonicalContentBlock>> {
+    if let Some(parts) = google_chat_tool_result_parts(extensions) {
+        let parts_array = parts.as_array()?;
+        if !google_chat_tool_media_is_projectable(parts_array) {
+            return None;
+        }
+        let mut blocks = if let Some(parts) = output.and_then(Value::as_array) {
+            parts
+                .iter()
+                .map(openai_part_to_canonical_block)
+                .collect::<Option<Vec<_>>>()?
+        } else {
+            vec![CanonicalContentBlock::Text {
+                text: output
+                    .map(openai_responses_tool_output_text)
+                    .unwrap_or_else(|| content_text.unwrap_or_default().to_owned()),
+                extensions: BTreeMap::new(),
+            }]
+        };
+        let native = Map::from_iter([("parts".into(), parts.clone())]);
+        blocks.extend(gemini_function_response_media_blocks(&native)?);
+        return Some(blocks);
+    }
+    if let Some(native) = native_gemini_function_response(extensions) {
+        if native
+            .get("parts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|part| part.as_object().is_some_and(|part| part.len() > 1))
+        {
+            // Media processing/range metadata has no equivalent on the other
+            // result protocols. Native Gemini emission uses the retained raw
+            // FunctionResponse directly; cross-format emission must refuse.
+            return None;
+        }
+        let text = output
+            .map(openai_responses_tool_output_text)
+            .unwrap_or_else(|| content_text.unwrap_or_default().to_owned());
+        let mut blocks = vec![CanonicalContentBlock::Text {
+            text,
+            extensions: BTreeMap::new(),
+        }];
+        blocks.extend(gemini_function_response_media_blocks(native)?);
+        return Some(blocks);
+    }
+    let parts = output?.as_array()?;
+    if is_claude_tool_result(extensions) {
+        return parts.iter().map(claude_block_to_canonical_block).collect();
+    }
+    if is_openai_chat_tool_result(extensions) {
+        return parts.iter().map(openai_part_to_canonical_block).collect();
+    }
+    if is_openai_responses_tool_result(extensions)
+        && extensions
+            .get(AETHER_EXTENSION_NAMESPACE)
+            .and_then(|value| value.get("native_content_array"))
+            == Some(&Value::Bool(true))
+    {
+        return parts
+            .iter()
+            .map(openai_responses_part_to_canonical_block)
+            .collect();
+    }
+    None
+}
+
+fn canonical_tool_result_media_to_gemini(block: &CanonicalContentBlock) -> Option<Value> {
+    let (data, url, media_type) = match block {
+        CanonicalContentBlock::Image {
+            data,
+            url,
+            media_type,
+            ..
+        } => (
+            data.as_deref(),
+            url.as_deref(),
+            media_type.as_deref().unwrap_or("image/png").to_owned(),
+        ),
+        CanonicalContentBlock::File {
+            data,
+            file_url,
+            media_type,
+            ..
+        } => (
+            data.as_deref(),
+            file_url.as_deref(),
+            media_type
+                .as_deref()
+                .unwrap_or("application/octet-stream")
+                .to_owned(),
+        ),
+        CanonicalContentBlock::Audio {
+            data,
+            media_type,
+            format,
+            ..
+        } => (
+            data.as_deref(),
+            None,
+            media_type
+                .clone()
+                .unwrap_or_else(|| format!("audio/{}", format.as_deref().unwrap_or("wav"))),
+        ),
+        _ => return None,
+    };
+    if let Some(data) = data.filter(|data| !data.is_empty()) {
+        Some(json!({"inlineData":{"mimeType":media_type,"data":data}}))
+    } else {
+        url.filter(|url| !url.is_empty())
+            .map(|url| json!({"fileData":{"mimeType":media_type,"fileUri":url}}))
+    }
+}
+
+pub(crate) fn canonical_tool_result_to_gemini_function_response(
+    tool_use_id: &str,
+    name: &str,
+    output: Option<&Value>,
+    content_text: Option<&str>,
+    is_error: bool,
+    extensions: &BTreeMap<String, Value>,
+) -> Option<Value> {
+    if let Some(native) = native_gemini_function_response(extensions) {
+        let mut result = native.clone();
+        result.insert("id".into(), json!(tool_use_id));
+        result.insert("name".into(), json!(name));
+        return Some(Value::Object(result));
+    }
+    if let Some(parts) = google_chat_tool_result_parts(extensions) {
+        // Validate the native media union, but retain its raw fields (including
+        // display names and processing metadata) for the Gemini destination.
+        let native = Map::from_iter([("parts".into(), parts.clone())]);
+        gemini_function_response_media_blocks(&native)?;
+        let mut plain_extensions = extensions.clone();
+        plain_extensions
+            .get_mut("openai")?
+            .pointer_mut("/extra_content/google")?
+            .as_object_mut()?
+            .remove("parts");
+        let mut result = canonical_tool_result_to_gemini_function_response(
+            tool_use_id,
+            name,
+            output,
+            content_text,
+            is_error,
+            &plain_extensions,
+        )?;
+        if !parts.as_array()?.is_empty() {
+            let output_parts = result
+                .as_object_mut()?
+                .entry("parts")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()?;
+            output_parts.extend(parts.as_array()?.iter().cloned());
+        }
+        return Some(result);
+    }
+    let mut media = Vec::new();
+    let typed = canonical_tool_result_content_blocks(output, content_text, extensions);
+    if typed.is_none()
+        && output.is_some_and(Value::is_array)
+        && (is_claude_tool_result(extensions)
+            || is_openai_chat_tool_result(extensions)
+            || (is_openai_responses_tool_result(extensions)
+                && extensions
+                    .get(AETHER_EXTENSION_NAMESPACE)
+                    .and_then(|value| value.get("native_content_array"))
+                    == Some(&Value::Bool(true))))
+    {
+        return None;
+    }
+    let result = if let Some(blocks) = typed {
+        let mut texts = Vec::new();
+        for block in blocks {
+            match block {
+                CanonicalContentBlock::Text { text, .. } => texts.push(text),
+                other => media.push(canonical_tool_result_media_to_gemini(&other)?),
+            }
+        }
+        Value::String(texts.join("\n\n"))
+    } else {
+        output
+            .cloned()
+            .unwrap_or_else(|| json!(content_text.unwrap_or_default()))
+    };
+    let response = if is_error {
+        json!({"error":result})
+    } else {
+        json!({"result":result})
+    };
+    let mut result = json!({"id":tool_use_id,"name":name,"response":response});
+    if !media.is_empty() {
+        result["parts"] = Value::Array(media);
+    }
+    Some(result)
 }
 
 fn gemini_explicit_function_id(function: &Map<String, Value>) -> Option<&str> {
@@ -1984,6 +2408,9 @@ pub(crate) fn claude_messages_to_canonical(
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             );
+            if role == CanonicalRole::Unknown {
+                return None;
+            }
             Some(CanonicalMessage {
                 role,
                 content: claude_content_to_canonical_blocks(message.get("content"))?,
@@ -2080,11 +2507,12 @@ pub(crate) fn claude_block_to_canonical_block(block: &Value) -> Option<Canonical
         "image" => claude_media_block_to_canonical(block_object, true),
         "document" => claude_media_block_to_canonical(block_object, false),
         "tool_use" => Some(CanonicalContentBlock::ToolUse {
-            id: block_object
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            id: claude_original_tool_use_id(
+                block_object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
             name: block_object
                 .get("name")
                 .and_then(Value::as_str)
@@ -2107,11 +2535,12 @@ pub(crate) fn claude_block_to_canonical_block(block: &Value) -> Option<Canonical
                 json!({ "source": CLAUDE_TOOL_RESULT_SOURCE_MARKER }),
             );
             Some(CanonicalContentBlock::ToolResult {
-                tool_use_id: block_object
-                    .get("tool_use_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                tool_use_id: claude_original_tool_use_id(
+                    block_object
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ),
                 name: None,
                 output: content.clone(),
                 content_text: content.as_ref().map(openai_responses_tool_output_text),
@@ -2217,6 +2646,64 @@ pub(crate) fn claude_media_block_to_canonical(
     }
 }
 
+fn openai_message_reasoning_text(message: &Map<String, Value>) -> Option<String> {
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if let Some(text) = message
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
+            return Some(text.to_string());
+        }
+    }
+    let text = message
+        .get("reasoning_details")?
+        .as_array()?
+        .iter()
+        .filter(|detail| detail.get("type").and_then(Value::as_str) != Some("reasoning.encrypted"))
+        .filter_map(|detail| {
+            detail
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .or_else(|| detail.get("summary").and_then(Value::as_str))
+        })
+        .collect::<String>();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+pub(crate) fn openai_request_message_content_blocks(
+    message: &Map<String, Value>,
+) -> Option<Vec<CanonicalContentBlock>> {
+    let mut message = message.clone();
+    if let Some(text) = openai_message_reasoning_text(&message) {
+        message.insert("reasoning_content".to_string(), Value::String(text));
+    }
+    openai_message_content_blocks(&message)
+}
+
+/// A refusal is a known block only when every payload field has an audited
+/// meaning. Extra payload metadata must still follow the unknown-field policy.
+pub(crate) fn canonical_refusal_text(block: &CanonicalContentBlock) -> Option<&str> {
+    let CanonicalContentBlock::Unknown {
+        raw_type, payload, ..
+    } = block
+    else {
+        return None;
+    };
+    if raw_type != "refusal" {
+        return None;
+    }
+    let object = payload.as_object()?;
+    if object.len() != 2 || object.get("type")?.as_str()? != "refusal" {
+        return None;
+    }
+    object
+        .get("refusal")?
+        .as_str()
+        .filter(|text| !text.is_empty())
+}
+
 pub(crate) fn openai_message_content_blocks(
     message: &Map<String, Value>,
 ) -> Option<Vec<CanonicalContentBlock>> {
@@ -2224,16 +2711,76 @@ pub(crate) fn openai_message_content_blocks(
     let mut blocks = if role == CanonicalRole::Tool {
         Vec::new()
     } else {
-        openai_content_to_blocks(message.get("content"))?
+        let mut google_thought = OpenAIChatGoogleThoughtState::default();
+        let content = (role == CanonicalRole::Assistant)
+            .then(|| google_thought.normalize_content(message))
+            .flatten();
+        let mut blocks =
+            openai_content_to_blocks(content.as_ref().or_else(|| message.get("content")))?;
+        blocks.extend(openai_content_to_blocks(Some(&Value::Array(
+            google_thought.finish(),
+        )))?);
+        blocks
     };
+    // Typed content is an ordered native source of readable reasoning. Some
+    // providers repeat it in reasoning_* fields; those aliases must not insert
+    // another copy before the content. Opaque reasoning_parts remain separate.
+    let has_content_thinking = blocks.iter().any(|block| {
+        matches!(block, CanonicalContentBlock::Thinking { text, .. } if !text.trim().is_empty())
+    });
     if role == CanonicalRole::Assistant {
-        let reasoning_blocks = openai_reasoning_blocks(message);
+        if let Some(reference) =
+            crate::provider_compat::gemini_signature::read_text_reference(message)
+        {
+            if let Some(CanonicalContentBlock::Text { extensions, .. }) = blocks
+                .iter_mut()
+                .rev()
+                .find(|block| matches!(block, CanonicalContentBlock::Text { .. }))
+            {
+                canonical_extension_object_mut(extensions, "gemini")
+                    .insert("thoughtSignature".into(), json!(reference));
+            } else {
+                blocks.push(CanonicalContentBlock::Text {
+                    text: String::new(),
+                    extensions: BTreeMap::from([(
+                        "gemini".into(),
+                        json!({"thoughtSignature":reference}),
+                    )]),
+                });
+            }
+        }
+    }
+    if role == CanonicalRole::Assistant {
+        let mut reasoning_blocks = openai_reasoning_blocks(message);
+        if !reasoning_blocks.is_empty()
+            && !has_content_thinking
+            && !reasoning_blocks.iter().any(|block| {
+                matches!(block, CanonicalContentBlock::Thinking { text, .. } if !text.trim().is_empty())
+            })
+        {
+            if let Some(text) = message
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+            {
+                let mut extensions = BTreeMap::new();
+                canonical_extension_object_mut(&mut extensions, "openai")
+                    .insert("omit_reasoning_parts".into(), Value::Bool(true));
+                reasoning_blocks.push(CanonicalContentBlock::Thinking {
+                    text: text.into(),
+                    signature: None,
+                    encrypted_content: None,
+                    extensions: openai_thinking_extensions(extensions),
+                });
+            }
+        }
         if !reasoning_blocks.is_empty() {
             blocks.splice(0..0, reasoning_blocks);
         } else if let Some(reasoning_content) = message
             .get("reasoning_content")
+            .filter(|_| !has_content_thinking)
             .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
+            .filter(|text| !text.trim().is_empty())
         {
             let mut extensions = BTreeMap::new();
             canonical_extension_object_mut(&mut extensions, "openai")
@@ -2251,6 +2798,17 @@ pub(crate) fn openai_message_content_blocks(
         }
         if let Some(audio_object) = message.get("audio").and_then(Value::as_object) {
             blocks.push(openai_chat_audio_to_canonical_block(audio_object));
+        }
+        if let Some(refusal) = message
+            .get("refusal")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            blocks.push(CanonicalContentBlock::Unknown {
+                raw_type: "refusal".into(),
+                payload: json!({"type":"refusal","refusal":refusal}),
+                extensions: BTreeMap::new(),
+            });
         }
     }
     let mut saw_tool_calls = false;
@@ -2281,13 +2839,25 @@ pub(crate) fn openai_message_content_blocks(
                 blocks.push(CanonicalContentBlock::ToolUse {
                     id,
                     name,
-                    input: parse_jsonish_value(
-                        custom.get("input").or_else(|| custom.get("arguments")),
-                    ),
+                    input: custom
+                        .get("input")
+                        .or_else(|| custom.get("arguments"))
+                        .cloned()
+                        .unwrap_or_default(),
                     extensions,
                 });
             } else {
                 let function = tool_call.get("function").and_then(Value::as_object)?;
+                let mut extensions = openai_extensions(tool_call, &["id", "type", "function"]);
+                if let Some(signature) = tool_call
+                    .get("extra_content")
+                    .and_then(|v| v.pointer("/google/thought_signature"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    canonical_extension_object_mut(&mut extensions, "gemini")
+                        .insert("thoughtSignature".into(), json!(signature));
+                }
                 blocks.push(CanonicalContentBlock::ToolUse {
                     id,
                     name: function
@@ -2296,7 +2866,7 @@ pub(crate) fn openai_message_content_blocks(
                         .unwrap_or_default()
                         .to_string(),
                     input: parse_jsonish_value(function.get("arguments")),
-                    extensions: openai_extensions(tool_call, &["id", "type", "function"]),
+                    extensions,
                 });
             }
         }
@@ -2348,6 +2918,33 @@ pub(crate) fn openai_message_content_blocks(
             is_error: false,
             extensions,
         });
+    }
+    if role == CanonicalRole::Assistant {
+        if let Some(annotations) = message.get("annotations").filter(|value| !value.is_null()) {
+            for annotation in annotations.as_array()? {
+                let mut citation = crate::formats::shared::citations::openai_url_annotation_to_canonical(annotation, true)?;
+                let start = citation["start_index"].as_u64()? as usize;
+                let end = citation["end_index"].as_u64()? as usize;
+                let mut offset = 0;
+                let mut attached = false;
+                for block in &mut blocks {
+                    let CanonicalContentBlock::Text { text, extensions } = block else {continue;};
+                    let len = text.chars().count();
+                    if start >= offset && end <= offset + len {
+                        citation["start_index"] = Value::from((start - offset) as u64);
+                        citation["end_index"] = Value::from((end - offset) as u64);
+                        citation["cited_text"] = Value::String(text.chars().skip(start-offset).take(end-start).collect());
+                        crate::formats::shared::citations::attach_canonical_citations(extensions, &[citation.clone()]);
+                        attached = true;
+                        break;
+                    }
+                    offset += len;
+                }
+                // A Chat-wide span that crosses canonical parts cannot be
+                // assigned to one Responses/Claude text part without loss.
+                if !attached {return None;}
+            }
+        }
     }
     Some(blocks)
 }
@@ -2521,12 +3118,21 @@ pub(crate) fn openai_responses_input_to_canonical_messages(
                         pending_reasoning = reasoning;
                     }
                     "message" => {
+                        if item_object
+                            .get("role")
+                            .is_some_and(|role| !role.is_string())
+                        {
+                            return None;
+                        }
                         let role = openai_role_to_canonical(
                             item_object
                                 .get("role")
                                 .and_then(Value::as_str)
                                 .unwrap_or("user"),
                         );
+                        if role == CanonicalRole::Unknown {
+                            return None;
+                        }
                         let is_assistant = role == CanonicalRole::Assistant;
                         let mut extensions =
                             openai_responses_extensions(item_object, &["type", "role", "content"]);
@@ -2665,7 +3271,8 @@ pub(crate) fn openai_responses_input_to_canonical_messages(
                         );
                         extensions.insert(
                             AETHER_EXTENSION_NAMESPACE.to_string(),
-                            json!({ "source": OPENAI_RESPONSES_TOOL_RESULT_SOURCE_MARKER }),
+                            json!({ "source": OPENAI_RESPONSES_TOOL_RESULT_SOURCE_MARKER,
+                                "native_content_array": raw_output.is_some_and(Value::is_array) }),
                         );
                         messages.push(CanonicalMessage {
                             role: CanonicalRole::Tool,
@@ -3078,11 +3685,11 @@ pub(crate) fn openai_responses_output_to_canonical(
                 blocks.push(CanonicalContentBlock::ToolUse {
                     id,
                     name: name.to_string(),
-                    input: parse_jsonish_value(
-                        item_object
-                            .get("input")
-                            .or_else(|| item_object.get("arguments")),
-                    ),
+                    input: item_object
+                        .get("input")
+                        .or_else(|| item_object.get("arguments"))
+                        .cloned()
+                        .unwrap_or_default(),
                     extensions,
                 });
             }
@@ -3142,7 +3749,8 @@ pub(crate) fn openai_responses_output_to_canonical(
                 );
                 extensions.insert(
                     AETHER_EXTENSION_NAMESPACE.to_string(),
-                    json!({ "source": OPENAI_RESPONSES_TOOL_RESULT_SOURCE_MARKER }),
+                    json!({ "source": OPENAI_RESPONSES_TOOL_RESULT_SOURCE_MARKER,
+                        "native_content_array": raw_output.is_some_and(Value::is_array) }),
                 );
                 blocks.push(CanonicalContentBlock::ToolResult {
                     tool_use_id: id,
@@ -3267,7 +3875,8 @@ fn openai_responses_hosted_tool_result_to_block(
     );
     extensions.insert(
         AETHER_EXTENSION_NAMESPACE.to_string(),
-        json!({ "source": OPENAI_RESPONSES_TOOL_RESULT_SOURCE_MARKER }),
+        json!({ "source": OPENAI_RESPONSES_TOOL_RESULT_SOURCE_MARKER,
+            "native_content_array": raw_output.is_some_and(Value::is_array) }),
     );
     canonical_extension_object_mut(&mut extensions, OPENAI_RESPONSES_EXTENSION_NAMESPACE).insert(
         "item_type".to_string(),
@@ -3421,6 +4030,23 @@ pub(crate) fn openai_responses_part_to_canonical_block(
             extensions: {
                 let mut extensions = openai_responses_extensions(part_object, &["type", "text"]);
                 mark_openai_responses_content_block(&mut extensions);
+                if let Some(annotations) = part_object.get("annotations").and_then(Value::as_array) {
+                    let text = part_object.get("text").and_then(Value::as_str).unwrap_or_default();
+                    let citations = annotations.iter().filter_map(|annotation| {
+                        let mut citation = crate::formats::shared::citations::openai_url_annotation_to_canonical(annotation, false)?;
+                        let start = citation["start_index"].as_u64()? as usize;
+                        let end = citation["end_index"].as_u64()? as usize;
+                        if end > text.chars().count() {return None;}
+                        citation["cited_text"] = Value::String(text.chars().skip(start).take(end-start).collect());
+                        Some(citation)
+                    }).collect::<Vec<_>>();
+                    if !citations.is_empty() && citations.len() == annotations.len() {
+                        canonical_extension_object_mut(&mut extensions, "claude").insert("citations".into(),
+                            Value::Array(crate::formats::shared::citations::canonical_citations_to_claude_citations(&citations)));
+                        canonical_extension_object_mut(&mut extensions, "aether")
+                            .insert("synthetic_claude_citations".into(), Value::Bool(true));
+                    }
+                }
                 extensions
             },
         }),
@@ -3582,6 +4208,258 @@ pub(crate) fn openai_responses_part_to_canonical_block(
     }
 }
 
+/// Read only Google's explicit boolean thought marker. A signature, a marker
+/// preference, and similarly named fields inside tool arguments are unrelated.
+fn openai_google_thought_marker(message: &Map<String, Value>) -> Option<bool> {
+    message
+        .get("extra_content")
+        .and_then(|value| value.pointer("/google/thought"))
+        .and_then(Value::as_bool)
+}
+
+#[derive(Debug, Default)]
+enum GoogleThoughtPhase {
+    #[default]
+    Idle,
+    Plain,
+    Opening,
+    Wrapped,
+    BodyClosing,
+}
+
+/// A marked Google Chat part may open a wrapper which ends in an unmarked
+/// part. Retain at most one incomplete ASCII tag, not the growing thought.
+/// Unmarked prose never starts tag detection; unknown/media blocks stay raw.
+#[derive(Debug, Default)]
+pub(crate) struct OpenAIChatGoogleThoughtState {
+    phase: GoogleThoughtPhase,
+    pending: String,
+}
+
+impl OpenAIChatGoogleThoughtState {
+    const OPEN: &'static str = "<thought>";
+    const CLOSE: &'static str = "</thought>";
+
+    fn part(text: String, thinking: bool, original: Option<&Map<String, Value>>) -> Value {
+        let mut part = original.cloned().unwrap_or_default();
+        part.remove("text");
+        part.insert(
+            "type".into(),
+            json!(if thinking { "thinking" } else { "text" }),
+        );
+        part.insert(
+            if thinking { "thinking" } else { "text" }.into(),
+            json!(text),
+        );
+        Value::Object(part)
+    }
+
+    fn text(&mut self, text: &str, marker: Option<bool>) -> Vec<(bool, String)> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut text = text.to_owned();
+        let marked = marker == Some(true);
+        if marker == Some(false)
+            && matches!(
+                self.phase,
+                GoogleThoughtPhase::Opening | GoogleThoughtPhase::Wrapped
+            )
+        {
+            let wrapped = matches!(self.phase, GoogleThoughtPhase::Wrapped);
+            let previous = std::mem::take(&mut self.pending);
+            self.phase = GoogleThoughtPhase::Idle;
+            let joined = format!("{previous}{text}");
+            if wrapped && (Self::CLOSE.starts_with(&joined) || joined.starts_with(Self::CLOSE)) {
+                self.phase = GoogleThoughtPhase::BodyClosing;
+                text = joined;
+            } else {
+                if !previous.is_empty() {
+                    out.push((true, previous));
+                }
+                out.push((false, text));
+                return out;
+            }
+        }
+        if matches!(self.phase, GoogleThoughtPhase::BodyClosing) {
+            let previous = std::mem::take(&mut self.pending);
+            let joined = format!("{previous}{text}");
+            if joined.len() < Self::CLOSE.len() && Self::CLOSE.starts_with(&joined) {
+                self.pending = joined;
+                return out;
+            }
+            if let Some(rest) = joined.strip_prefix(Self::CLOSE) {
+                if !rest.is_empty() {
+                    out.push((marked, rest.to_owned()));
+                }
+            } else {
+                if !previous.is_empty() {
+                    out.push((false, previous));
+                }
+                out.push((marked, text));
+            }
+            self.phase = if marked {
+                GoogleThoughtPhase::Plain
+            } else {
+                GoogleThoughtPhase::Idle
+            };
+            return out;
+        }
+        match self.phase {
+            GoogleThoughtPhase::Idle if marked => {
+                if Self::OPEN.starts_with(&text) || text.starts_with(Self::OPEN) {
+                    self.phase = GoogleThoughtPhase::Opening;
+                } else {
+                    self.phase = GoogleThoughtPhase::Plain;
+                    return vec![(true, text)];
+                }
+            }
+            GoogleThoughtPhase::Idle | GoogleThoughtPhase::Plain => {
+                self.phase = if marked {
+                    GoogleThoughtPhase::Plain
+                } else {
+                    GoogleThoughtPhase::Idle
+                };
+                return vec![(marked, text)];
+            }
+            _ => {}
+        }
+        if matches!(self.phase, GoogleThoughtPhase::Opening) {
+            let previous = std::mem::take(&mut self.pending);
+            let joined = format!("{previous}{text}");
+            if joined.len() < Self::OPEN.len() && Self::OPEN.starts_with(&joined) {
+                self.pending = joined;
+                return out;
+            }
+            if let Some(rest) = joined.strip_prefix(Self::OPEN) {
+                text = rest.to_owned();
+                self.phase = GoogleThoughtPhase::Wrapped;
+            } else {
+                // A partial marked prefix was ordinary thought text after all.
+                // Do not let it reclassify a following unmarked body fragment.
+                if !previous.is_empty() {
+                    out.push((true, previous));
+                }
+                out.push((marked, text));
+                self.phase = if marked {
+                    GoogleThoughtPhase::Plain
+                } else {
+                    GoogleThoughtPhase::Idle
+                };
+                return out;
+            }
+        }
+        if matches!(self.phase, GoogleThoughtPhase::Wrapped) {
+            let joined = format!("{}{text}", std::mem::take(&mut self.pending));
+            if let Some(position) = joined.find(Self::CLOSE) {
+                if position > 0 {
+                    out.push((true, joined[..position].to_owned()));
+                }
+                let rest = &joined[position + Self::CLOSE.len()..];
+                if !rest.is_empty() {
+                    out.push((marked, rest.to_owned()));
+                }
+                self.phase = if marked {
+                    GoogleThoughtPhase::Plain
+                } else {
+                    GoogleThoughtPhase::Idle
+                };
+            } else {
+                let keep = (1..Self::CLOSE.len())
+                    .rev()
+                    .find(|&length| joined.ends_with(&Self::CLOSE[..length]))
+                    .unwrap_or(0);
+                let split = joined.len() - keep;
+                if split > 0 {
+                    out.push((true, joined[..split].to_owned()));
+                }
+                self.pending = joined[split..].to_owned();
+            }
+        }
+        out
+    }
+
+    /// `None` means the existing content should be consumed unchanged. `Some`
+    /// also records a buffered marked prefix, so reasoning aliases in that
+    /// same delta do not create a duplicate while its opening tag is pending.
+    pub(crate) fn normalize_content(&mut self, message: &Map<String, Value>) -> Option<Value> {
+        let marker = openai_google_thought_marker(message);
+        let marked = marker == Some(true);
+        let active = matches!(
+            self.phase,
+            GoogleThoughtPhase::Opening
+                | GoogleThoughtPhase::Wrapped
+                | GoogleThoughtPhase::BodyClosing
+        );
+        let content = message.get("content")?;
+        if !marked && !active {
+            if !content.is_null() {
+                self.phase = GoogleThoughtPhase::Idle;
+            }
+            return None;
+        }
+        let parts: Vec<Value> = match content {
+            Value::String(text) if !text.is_empty() => vec![json!({"type":"text","text":text})],
+            Value::Array(parts) if !parts.is_empty() => parts.clone(),
+            _ => return None,
+        };
+        let mut out = Vec::new();
+        let mut handled = false;
+        for part in parts {
+            let object = part.as_object();
+            let text = object
+                .filter(|object| {
+                    matches!(
+                        object.get("type").and_then(Value::as_str),
+                        Some("text" | "input_text" | "output_text")
+                    )
+                })
+                .and_then(|object| object.get("text"))
+                .and_then(Value::as_str);
+            if text == Some("") {
+                out.push(part);
+                continue;
+            }
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                handled = true;
+                out.extend(
+                    self.text(text, marker)
+                        .into_iter()
+                        .map(|(thinking, text)| Self::part(text, thinking, object)),
+                );
+            } else {
+                let pending = self.finish();
+                handled |= !pending.is_empty();
+                out.extend(pending);
+                out.push(part);
+            }
+        }
+        handled.then_some(Value::Array(out))
+    }
+
+    pub(crate) fn finish(&mut self) -> Vec<Value> {
+        let thinking = !matches!(self.phase, GoogleThoughtPhase::BodyClosing);
+        self.phase = GoogleThoughtPhase::Idle;
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        vec![Self::part(
+            std::mem::take(&mut self.pending),
+            thinking,
+            None,
+        )]
+    }
+
+    pub(crate) fn has_pending_thought(&self) -> bool {
+        !self.pending.is_empty()
+            && matches!(
+                self.phase,
+                GoogleThoughtPhase::Opening | GoogleThoughtPhase::Wrapped
+            )
+    }
+}
+
 pub(crate) fn openai_content_to_blocks(
     content: Option<&Value>,
 ) -> Option<Vec<CanonicalContentBlock>> {
@@ -3616,6 +4494,41 @@ pub(crate) fn openai_part_to_canonical_block(part: &Value) -> Option<CanonicalCo
                 .to_string(),
             extensions: openai_extensions(part_object, &["type", "text"]),
         }),
+        "thinking" => {
+            // Mistral emits a string or a list of TextChunks here. Only that
+            // declared shape is readable reasoning: never recursively flatten
+            // media or arbitrary business objects inside an unknown chunk.
+            let text = match part_object.get("thinking") {
+                Some(Value::Null) => Some(String::new()),
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(Value::Array(chunks)) => chunks
+                    .iter()
+                    .map(|chunk| {
+                        let chunk = chunk.as_object()?;
+                        (chunk.get("type").and_then(Value::as_str) == Some("text"))
+                            .then(|| chunk.get("text").and_then(Value::as_str))
+                            .flatten()
+                    })
+                    .collect::<Option<String>>(),
+                _ => None,
+            };
+            match text {
+                Some(text) => Some(CanonicalContentBlock::Thinking {
+                    text,
+                    signature: None,
+                    encrypted_content: None,
+                    extensions: openai_thinking_extensions(openai_extensions(
+                        part_object,
+                        &["type", "thinking"],
+                    )),
+                }),
+                None => Some(CanonicalContentBlock::Unknown {
+                    raw_type,
+                    payload: part.clone(),
+                    extensions: BTreeMap::new(),
+                }),
+            }
+        }
         "image_url" | "input_image" | "output_image" => {
             let image_object = part_object.get("image_url").and_then(Value::as_object);
             let url = part_object
@@ -3644,6 +4557,36 @@ pub(crate) fn openai_part_to_canonical_block(part: &Value) -> Option<CanonicalCo
                 media_type,
                 detail,
                 extensions: openai_extensions(part_object, &["type", "image_url", "url", "detail"]),
+            })
+        }
+        "video_url" => {
+            let video = part_object.get("video_url")?;
+            let url = video
+                .as_str()
+                .or_else(|| video.get("url").and_then(Value::as_str))?;
+            if url.trim().is_empty() {
+                return None;
+            }
+            let mime = video
+                .get("mime_type")
+                .or_else(|| part_object.get("mime_type"))
+                .and_then(Value::as_str)
+                .unwrap_or("video/mp4");
+            let (media_type, data, file_url) =
+                split_data_url(Some(url.to_string()), Some(mime.to_string()));
+            if !media_type
+                .as_deref()
+                .is_some_and(|mime| mime.starts_with("video/"))
+            {
+                return None;
+            }
+            Some(CanonicalContentBlock::File {
+                data,
+                file_id: None,
+                file_url,
+                media_type,
+                filename: None,
+                extensions: BTreeMap::from([("openai".to_string(), json!({"video_url": video}))]),
             })
         }
         "file" | "input_file" => {
@@ -3707,7 +4650,9 @@ pub(crate) fn openai_part_to_canonical_block(part: &Value) -> Option<CanonicalCo
     }
 }
 
-pub(crate) fn canonical_message_to_openai_chat_messages(message: &CanonicalMessage) -> Vec<Value> {
+pub(crate) fn canonical_message_to_openai_chat_messages(
+    message: &CanonicalMessage,
+) -> Option<Vec<Value>> {
     let mut messages = Vec::new();
     let mut pending_start = 0usize;
     let mut saw_tool_result = false;
@@ -3724,15 +4669,15 @@ pub(crate) fn canonical_message_to_openai_chat_messages(message: &CanonicalMessa
                     messages.push(message_value);
                 }
             }
-            messages.push(canonical_tool_result_to_openai_chat(block));
+            messages.push(canonical_tool_result_to_openai_chat(block)?);
             pending_start = index + 1;
         }
     }
 
     if !saw_tool_result {
-        return vec![canonical_message_without_tool_results_to_openai_chat(
+        return Some(vec![canonical_message_without_tool_results_to_openai_chat(
             message,
-        )];
+        )]);
     }
 
     if pending_start < message.content.len() {
@@ -3745,7 +4690,7 @@ pub(crate) fn canonical_message_to_openai_chat_messages(message: &CanonicalMessa
         }
     }
 
-    messages
+    Some(messages)
 }
 
 fn canonical_message_without_tool_results_to_openai_chat(message: &CanonicalMessage) -> Value {
@@ -3783,6 +4728,7 @@ fn canonical_message_blocks_to_openai_chat(
     let mut tool_calls = Vec::new();
     let mut reasoning_segments = Vec::new();
     let mut reasoning_parts = Vec::new();
+    let mut refusal_parts = Vec::new();
     for block in content {
         match block {
             CanonicalContentBlock::Thinking {
@@ -3796,7 +4742,6 @@ fn canonical_message_blocks_to_openai_chat(
                         "type": "redacted_thinking",
                         "data": data,
                     }));
-                    continue;
                 }
                 if !text.trim().is_empty() {
                     let omit_reasoning_content = extensions
@@ -3812,7 +4757,11 @@ fn canonical_message_blocks_to_openai_chat(
                     if !omit_reasoning_content {
                         reasoning_segments.push(text.clone());
                     }
-                    if !omit_reasoning_parts {
+                    if !omit_reasoning_parts
+                        && encrypted_content
+                            .as_ref()
+                            .is_none_or(|value| value.is_empty())
+                    {
                         let mut reasoning_part = Map::new();
                         reasoning_part
                             .insert("type".to_string(), Value::String("thinking".to_string()));
@@ -3836,6 +4785,12 @@ fn canonical_message_blocks_to_openai_chat(
                 id, name, input, extensions,
             )),
             CanonicalContentBlock::ToolResult { .. } => {}
+            CanonicalContentBlock::Unknown { .. }
+                if message.role == CanonicalRole::Assistant
+                    && canonical_refusal_text(block).is_some() =>
+            {
+                refusal_parts.push(canonical_refusal_text(block).unwrap().to_owned());
+            }
             other => {
                 if let Some(part) = canonical_content_block_to_openai_part(other) {
                     content_parts.push(part);
@@ -3848,6 +4803,7 @@ fn canonical_message_blocks_to_openai_chat(
         && tool_calls.is_empty()
         && reasoning_segments.is_empty()
         && reasoning_parts.is_empty()
+        && refusal_parts.is_empty()
     {
         return None;
     }
@@ -3871,10 +4827,13 @@ fn canonical_message_blocks_to_openai_chat(
     if !reasoning_parts.is_empty() {
         output.insert("reasoning_parts".to_string(), Value::Array(reasoning_parts));
     }
+    if !refusal_parts.is_empty() {
+        output.insert("refusal".into(), Value::String(refusal_parts.join("")));
+    }
     Some(Value::Object(output))
 }
 
-fn canonical_tool_result_to_openai_chat(block: &CanonicalContentBlock) -> Value {
+fn canonical_tool_result_to_openai_chat(block: &CanonicalContentBlock) -> Option<Value> {
     let CanonicalContentBlock::ToolResult {
         tool_use_id,
         content_text,
@@ -3893,7 +4852,27 @@ fn canonical_tool_result_to_openai_chat(block: &CanonicalContentBlock) -> Value 
         "tool_call_id".to_string(),
         Value::String(tool_use_id.clone()),
     );
-    let content = if is_claude_tool_result(extensions) {
+    let content = if is_gemini_tool_result(extensions) {
+        let blocks = canonical_tool_result_content_blocks(
+            result_output.as_ref(),
+            content_text.as_deref(),
+            extensions,
+        )?;
+        let parts = blocks
+            .iter()
+            .map(canonical_content_block_to_openai_part)
+            .collect::<Option<Vec<_>>>()?;
+        let content = if parts.iter().all(openai_chat_part_is_text) {
+            Value::String(openai_text_parts_to_string(&parts))
+        } else {
+            Value::Array(parts)
+        };
+        if *is_error {
+            openai_chat_tool_error_content(content)
+        } else {
+            content
+        }
+    } else if is_claude_tool_result(extensions) {
         let content =
             openai_chat_tool_result_content(result_output.as_ref(), content_text.as_deref());
         if *is_error {
@@ -3907,12 +4886,29 @@ fn canonical_tool_result_to_openai_chat(block: &CanonicalContentBlock) -> Value 
             content_text.as_deref(),
         )
     } else {
-        result_output
-            .clone()
-            .unwrap_or_else(|| Value::String(content_text.clone().unwrap_or_default()))
+        match result_output {
+            Some(value) if is_openai_chat_tool_result(extensions) => {
+                // Native Chat history retains its original wire representation.
+                value.clone()
+            }
+            Some(Value::String(text)) => Value::String(text.clone()),
+            // Gemini functionResponse results are JSON values, not Chat content
+            // blocks. Preserve that value as JSON text instead of emitting an
+            // invalid object/scalar or mistaking a result array for media parts.
+            Some(value) => Value::String(value.to_string()),
+            None => Value::String(content_text.clone().unwrap_or_default()),
+        }
     };
     output.insert("content".to_string(), content);
-    Value::Object(output)
+    if is_openai_chat_tool_result(extensions) {
+        if let Some(extra_content) = extensions
+            .get("openai")
+            .and_then(|value| value.get("extra_content"))
+        {
+            output.insert("extra_content".into(), extra_content.clone());
+        }
+    }
+    Some(Value::Object(output))
 }
 
 fn claude_thinking_extensions(mut extensions: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
@@ -4327,6 +5323,19 @@ pub(crate) fn canonical_content_block_to_openai_part(
             filename,
             extensions,
         } => {
+            if media_type
+                .as_deref()
+                .is_some_and(|mime| mime.starts_with("video/"))
+            {
+                let video = extensions
+                    .get("openai")
+                    .and_then(|openai| openai.get("video_url"))
+                    .cloned()
+                    .unwrap_or_else(
+                        || json!({"url": media_data_or_url(media_type, data, file_url)}),
+                    );
+                return Some(json!({"type": "video_url", "video_url": video}));
+            }
             let mut file = Map::new();
             if let Some(value) = file_id {
                 file.insert("file_id".to_string(), Value::String(value.clone()));
@@ -4586,7 +5595,10 @@ pub(crate) fn openai_content_value_from_parts(parts: Vec<Value>, tool_only: bool
 }
 
 fn coalesce_openai_responses_text_content(content: Vec<Value>) -> Vec<Value> {
-    if content.len() <= 1 {
+    // Annotation indices belong to their own output_text part. Retain those
+    // part boundaries instead of attaching a later part's spans to the first.
+    if content.len() <= 1 || content.iter().any(|part| part.get("annotations")
+        .and_then(Value::as_array).is_some_and(|annotations| !annotations.is_empty())) {
         return content;
     }
     let mut text = String::new();
@@ -4796,7 +5808,11 @@ pub(crate) fn claude_thinking_to_canonical(
 ) -> Option<CanonicalThinkingConfig> {
     let thinking = request.get("thinking").and_then(Value::as_object);
     let output_config = request.get("output_config").and_then(Value::as_object);
-    if thinking.is_none() && output_config.is_none() {
+    if thinking.is_none()
+        && output_config
+            .and_then(|value| value.get("effort"))
+            .is_none()
+    {
         return None;
     }
     let mut extensions = BTreeMap::new();
@@ -4814,10 +5830,15 @@ pub(crate) fn claude_thinking_to_canonical(
             );
         }
     }
-    if let Some(reasoning_effort) = output_config
-        .and_then(|value| value.get("effort"))
-        .and_then(Value::as_str)
-        .and_then(claude_output_effort_to_openai_reasoning_effort)
+    if let Some(reasoning_effort) = thinking
+        .filter(|value| value.get("type").and_then(Value::as_str) == Some("disabled"))
+        .map(|_| "none")
+        .or_else(|| {
+            output_config
+                .and_then(|value| value.get("effort"))
+                .and_then(Value::as_str)
+                .and_then(claude_output_effort_to_openai_reasoning_effort)
+        })
         .or_else(|| {
             thinking
                 .and_then(|value| value.get("budget_tokens"))
@@ -4834,7 +5855,7 @@ pub(crate) fn claude_thinking_to_canonical(
         enabled: thinking
             .and_then(|value| value.get("type"))
             .and_then(Value::as_str)
-            .is_none_or(|value| value == "enabled"),
+            .is_none_or(|value| matches!(value, "enabled" | "adaptive")),
         budget_tokens: thinking
             .and_then(|value| value.get("budget_tokens"))
             .and_then(Value::as_u64),
@@ -4912,11 +5933,9 @@ pub(crate) fn gemini_thinking_to_canonical(
         );
     }
     Some(CanonicalThinkingConfig {
-        enabled: thinking_config
-            .get("includeThoughts")
-            .or_else(|| thinking_config.get("include_thoughts"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
+        // includeThoughts controls whether summaries are returned, not whether
+        // the model reasons. Only an explicit zero budget disables reasoning.
+        enabled: budget_tokens != Some(0),
         budget_tokens,
         extensions,
     })
@@ -4952,7 +5971,7 @@ pub(crate) fn gemini_response_format_to_canonical(
         format_type: if json_schema.is_some() {
             "json_schema".to_string()
         } else {
-            "json_object".to_string()
+            "json_value".into()
         },
         json_schema,
         extensions: BTreeMap::new(),
@@ -4979,32 +5998,99 @@ fn gemini_declaration_parameters_to_json_schema(declaration: &Map<String, Value>
 /// `STRING`, ...); other protocols expect JSON Schema's lower-case names.
 pub(crate) fn gemini_openapi_schema_to_json_schema(schema: &Value) -> Value {
     fn normalize(value: &mut Value) {
-        match value {
-            Value::Object(object) => {
-                for (key, child) in object.iter_mut() {
-                    if key == "type" {
-                        match child {
-                            Value::String(type_name) => lowercase_schema_type(type_name),
-                            Value::Array(type_names) => {
-                                for type_name in type_names.iter_mut() {
-                                    if let Value::String(type_name) = type_name {
-                                        lowercase_schema_type(type_name);
-                                    }
-                                }
-                            }
-                            other => normalize(other),
-                        }
-                    } else if key != "enum"
-                        && key != "const"
-                        && key != "default"
-                        && key != "example"
-                    {
-                        normalize(child);
+        let Some(object) = value.as_object_mut() else {
+            return;
+        };
+        match object.get_mut("type") {
+            Some(Value::String(name)) => lowercase_schema_type(name),
+            Some(Value::Array(names)) => {
+                // Arrays may contain invalid entries; keep those entries as supplied.
+                for name in names {
+                    if let Value::String(name) = name {
+                        lowercase_schema_type(name);
                     }
                 }
             }
-            Value::Array(items) => items.iter_mut().for_each(normalize),
             _ => {}
+        }
+        // These maps contain arbitrary user names, each mapping to a schema. Never
+        // interpret the names themselves as keywords (e.g. a property named enum).
+        for key in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+            "dependencies",
+        ] {
+            if let Some(Value::Object(schemas)) = object.get_mut(key) {
+                for child in schemas.values_mut() {
+                    normalize(child);
+                }
+            }
+        }
+        for key in [
+            "items",
+            "additionalItems",
+            "additionalProperties",
+            "contains",
+            "propertyNames",
+            "not",
+            "if",
+            "then",
+            "else",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "contentSchema",
+        ] {
+            if let Some(child) = object.get_mut(key) {
+                if key == "items" {
+                    if let Value::Array(items) = child {
+                        items.iter_mut().for_each(normalize);
+                        continue;
+                    }
+                }
+                normalize(child);
+            }
+        }
+        for key in ["anyOf", "allOf", "oneOf", "prefixItems"] {
+            if let Some(Value::Array(schemas)) = object.get_mut(key) {
+                schemas.iter_mut().for_each(normalize);
+            }
+        }
+        // Other values are annotations or literal JSON data, including enum/default/
+        // const/example/examples and vendor extensions. Leave their complete subtree alone.
+        let nullable = object.get("nullable").and_then(Value::as_bool);
+        if nullable.is_some() {
+            object.remove("nullable");
+        }
+        if nullable == Some(true) {
+            // Gemini's enum lists string values, while nullable independently
+            // admits null. A type union alone would still fail JSON Schema's
+            // enum constraint. Keep those literal values in the non-null branch.
+            if object.get("enum").is_some_and(Value::is_array) {
+                let non_null = Value::Object(std::mem::take(object));
+                object.insert("anyOf".into(), json!([non_null, {"type":"null"}]));
+                return;
+            }
+            match object.get_mut("type") {
+                Some(Value::String(name)) if name != "null" => {
+                    let name = name.clone();
+                    object.insert("type".into(), json!([name, "null"]));
+                }
+                Some(Value::Array(names)) if !names.iter().any(|name| name == "null") => {
+                    names.push(json!("null"));
+                }
+                _ => {}
+            }
+            if let Some(Value::Array(schemas)) = object.get_mut("anyOf") {
+                if !schemas
+                    .iter()
+                    .any(|schema| schema == &json!({"type":"null"}))
+                {
+                    schemas.push(json!({"type":"null"}));
+                }
+            }
         }
     }
     fn lowercase_schema_type(type_name: &mut String) {
@@ -5915,9 +7001,39 @@ pub(crate) fn canonical_messages_to_claude(canonical: &CanonicalRequest) -> Opti
         let role = match message.role {
             CanonicalRole::Assistant => "assistant",
             CanonicalRole::Tool => "user",
-            CanonicalRole::System | CanonicalRole::Developer => continue,
+            CanonicalRole::System | CanonicalRole::Developer => {
+                messages.push(
+                    json!({"role": "user", "content": canonical_instruction_reminder(message)}),
+                );
+                continue;
+            }
             CanonicalRole::Unknown | CanonicalRole::User => "user",
         };
+        if message.role == CanonicalRole::Assistant && message.content.iter().any(|block| {
+            matches!(block, CanonicalContentBlock::ToolResult { extensions, .. } if is_gemini_tool_result(extensions))
+        }) {
+            // Some Gemini clients place function responses in a model turn.
+            // Correct only the protocol result part; surrounding assistant
+            // text must keep its position and must not be moved into a user turn.
+            let mut current_role = "assistant";
+            let mut current = Vec::new();
+            for block in &message.content {
+                let block_role = if matches!(block, CanonicalContentBlock::ToolResult { extensions, .. }
+                    if is_gemini_tool_result(extensions)) { "user" } else { "assistant" };
+                if current_role != block_role && !current.is_empty() {
+                    messages.push(json!({"role":current_role,"content":simplify_canonical_claude_content(std::mem::take(&mut current))}));
+                }
+                current_role = block_role;
+                let canonical_role = if block_role == "user" { CanonicalRole::User } else { CanonicalRole::Assistant };
+                if let Some(block) = canonical_block_to_claude(block, &canonical_role)? {
+                    current.push(block);
+                }
+            }
+            if !current.is_empty() {
+                messages.push(json!({"role":current_role,"content":simplify_canonical_claude_content(current)}));
+            }
+            continue;
+        }
         let blocks = canonical_blocks_to_claude(&message.content, message.role.clone())?;
         if blocks.is_empty() {
             continue;
@@ -6001,7 +7117,10 @@ pub(crate) fn canonical_block_to_claude(
             let mut out = Map::new();
             out.insert("type".to_string(), Value::String("thinking".to_string()));
             out.insert("thinking".to_string(), Value::String(text.clone()));
-            if let Some(signature) = signature.as_ref().filter(|value| !value.is_empty()) {
+            if let Some(signature) = signature
+                .as_ref()
+                .filter(|value| !value.is_empty() && !extensions.contains_key("gemini"))
+            {
                 out.insert("signature".to_string(), Value::String(signature.clone()));
             }
             out.extend(namespace_extension_object(
@@ -6127,15 +7246,38 @@ pub(crate) fn canonical_block_to_claude(
                 "tool_use_id".to_string(),
                 Value::String(claude_compatible_tool_use_id(tool_use_id)),
             );
-            out.insert(
-                "content".to_string(),
-                canonical_tool_result_content_to_claude(
-                    output.as_ref(),
-                    content_text.as_deref(),
-                    role,
-                    extensions,
-                ),
-            );
+            let content =
+                if is_gemini_tool_result(extensions) || is_google_chat_tool_result(extensions) {
+                    let blocks = canonical_tool_result_content_blocks(
+                        output.as_ref(),
+                        content_text.as_deref(),
+                        extensions,
+                    )?;
+                    if blocks.iter().any(|block| match block {
+                        CanonicalContentBlock::Audio { .. } => true,
+                        CanonicalContentBlock::File { media_type, .. } => {
+                            media_type.as_deref() != Some("application/pdf")
+                        }
+                        _ => false,
+                    }) {
+                        // Messages natively accepts image/PDF tool-result media.
+                        // Do not disguise audio or unsupported files as documents
+                        // or business JSON, and do not fetch URLs to inspect them.
+                        return None;
+                    }
+                    simplify_canonical_claude_content(canonical_blocks_to_claude(
+                        &blocks,
+                        CanonicalRole::User,
+                    )?)
+                } else {
+                    canonical_tool_result_content_to_claude(
+                        output.as_ref(),
+                        content_text.as_deref(),
+                        role,
+                        extensions,
+                    )
+                };
+            out.insert("content".into(), content);
             if *is_error {
                 out.insert("is_error".to_string(), Value::Bool(true));
             }
@@ -6206,16 +7348,39 @@ fn non_empty_tool_result_text(text: &str) -> String {
     }
 }
 
-fn claude_compatible_tool_use_id(id: &str) -> String {
-    let trimmed = id.trim();
-    if trimmed.is_empty() {
-        return "toolu_".to_string();
-    }
-    if trimmed.starts_with("toolu_") || trimmed.starts_with("call_") {
-        trimmed.to_string()
+pub(crate) fn claude_compatible_tool_use_id(id: &str) -> String {
+    const MARKER: &str = "toolu_aether_";
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        && !id.starts_with(MARKER)
+    {
+        id.to_string()
     } else {
-        format!("toolu_{trimmed}")
+        format!("{MARKER}{}", URL_SAFE_NO_PAD.encode(id))
     }
+}
+
+pub(crate) fn claude_original_tool_use_id(id: &str) -> String {
+    id.strip_prefix("toolu_aether_")
+        .and_then(|encoded| URL_SAFE_NO_PAD.decode(encoded).ok())
+        .and_then(|raw| String::from_utf8(raw).ok())
+        .filter(|raw| claude_compatible_tool_use_id(raw) == id)
+        .unwrap_or_else(|| id.to_string())
+}
+
+pub(crate) fn canonical_instruction_reminder(message: &CanonicalMessage) -> String {
+    let text = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            CanonicalContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("<system-reminder>\n{text}\n</system-reminder>")
 }
 
 fn claude_tool_result_content_blocks_are_wire_safe(parts: &[Value]) -> bool {
@@ -6568,6 +7733,72 @@ fn openai_response_format_json_schema(
         }
     }
     (!schema.is_empty()).then_some(Value::Object(schema))
+}
+
+pub(crate) const JSON_FORMAT_INSTRUCTION_PREFIX: &str = "Return only a JSON value";
+
+pub(crate) fn canonical_response_format_instruction(
+    format: &CanonicalResponseFormat,
+) -> Option<String> {
+    let schema = format
+        .json_schema
+        .as_ref()
+        .map(|schema| schema.get("schema").unwrap_or(schema));
+    match (format.format_type.as_str(), schema) {
+        ("json_schema", Some(schema)) => Some(format!(
+            "{JSON_FORMAT_INSTRUCTION_PREFIX} matching this schema, without Markdown or additional prose:\n{schema}"
+        )),
+        ("json_object", _) => Some(format!(
+            "{JSON_FORMAT_INSTRUCTION_PREFIX} that is an object, without Markdown or additional prose."
+        )),
+        ("json_value", _) | ("json_schema", None) => Some(format!(
+            "{JSON_FORMAT_INSTRUCTION_PREFIX}, without Markdown or additional prose."
+        )),
+        _ => None,
+    }
+}
+
+/// Targets with only object/schema output modes cannot encode Gemini's any-value
+/// mode. Keep its meaning in one instruction; do not silently narrow it to object.
+pub(crate) fn canonical_request_with_json_value_instruction(
+    request: &CanonicalRequest,
+) -> std::borrow::Cow<'_, CanonicalRequest> {
+    let Some(format) = request
+        .response_format
+        .as_ref()
+        .filter(|format| format.format_type == "json_value")
+    else {
+        return std::borrow::Cow::Borrowed(request);
+    };
+    let instruction =
+        canonical_response_format_instruction(format).expect("JSON value instruction");
+    let mut request = request.clone();
+    if request.instructions.is_empty() {
+        if let Some(system) = request
+            .system
+            .as_ref()
+            .filter(|system| !system.trim().is_empty())
+        {
+            request.instructions.push(CanonicalInstruction {
+                role: CanonicalRole::System,
+                text: system.clone(),
+                extensions: BTreeMap::new(),
+            });
+        }
+    }
+    if !request
+        .instructions
+        .iter()
+        .any(|existing| existing.text.contains(&instruction))
+    {
+        request.instructions.push(CanonicalInstruction {
+            role: CanonicalRole::System,
+            text: instruction,
+            extensions: BTreeMap::new(),
+        });
+    }
+    request.response_format = None;
+    std::borrow::Cow::Owned(request)
 }
 
 pub(crate) fn canonical_response_format_to_openai(value: &CanonicalResponseFormat) -> Value {
@@ -6963,7 +8194,7 @@ pub(crate) fn openai_finish_reason_to_canonical(
 pub(crate) fn claude_stop_reason_to_canonical(value: Option<&str>) -> Option<CanonicalStopReason> {
     Some(match value? {
         "end_turn" => CanonicalStopReason::EndTurn,
-        "max_tokens" => CanonicalStopReason::MaxTokens,
+        "max_tokens" | "model_context_window_exceeded" => CanonicalStopReason::MaxTokens,
         "stop_sequence" => CanonicalStopReason::StopSequence,
         "tool_use" => CanonicalStopReason::ToolUse,
         "pause_turn" => CanonicalStopReason::PauseTurn,
@@ -7008,8 +8239,7 @@ pub(crate) fn canonical_stop_reason_to_claude(value: Option<&CanonicalStopReason
         Some(CanonicalStopReason::StopSequence) => "stop_sequence",
         Some(CanonicalStopReason::ToolUse) => "tool_use",
         Some(CanonicalStopReason::PauseTurn) => "pause_turn",
-        Some(CanonicalStopReason::Refusal) => "refusal",
-        Some(CanonicalStopReason::ContentFiltered) => "content_filtered",
+        Some(CanonicalStopReason::Refusal | CanonicalStopReason::ContentFiltered) => "refusal",
         _ => "end_turn",
     }
 }
@@ -7353,6 +8583,420 @@ mod tests {
         CanonicalEmbeddingInput, CanonicalEmbeddingRequest, CanonicalRole, CanonicalUsage,
     };
     use serde_json::{json, Value};
+
+    const ROUND13_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9s0AAAAASUVORK5CYII=";
+
+    fn round13_google_tool_history(parts: Option<Value>) -> Value {
+        let business = json!({"ok":true,"extra_content":{"google":{"parts":[{"text":"business-only"}]}},"image":{"$ref":"plot"}}).to_string();
+        let mut tool = json!({"role":"tool","tool_call_id":"call_round13","content":business});
+        if let Some(parts) = parts {
+            tool["extra_content"] = json!({"google":{"parts":parts},"vendor_keep":"kept"});
+        }
+        json!({"model":"source-model","max_tokens":128,"messages":[
+            {"role":"user","content":"Inspect the result."},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_round13","type":"function","function":{"name":"inspect","arguments":"{}"}}]},tool
+        ]})
+    }
+
+    fn round13_convert(
+        source: &Value,
+        target: &str,
+        strict: bool,
+    ) -> Result<Value, crate::formats::registry::FormatError> {
+        crate::formats::registry::convert_request(
+            "openai:chat",
+            target,
+            source,
+            &crate::formats::registry::FormatContext::default()
+                .with_strict_format_conversion(strict),
+        )
+    }
+
+    fn round13_tool_output<'a>(body: &'a Value, target: &str) -> &'a Value {
+        if target == "openai:responses" {
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "function_call_output")
+                .unwrap()
+        } else if target == "claude:messages" {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["content"].as_array())
+                .flatten()
+                .find(|item| item["type"] == "tool_result")
+                .unwrap()
+        } else {
+            body["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|item| item["parts"].as_array().unwrap())
+                .find_map(|part| part.get("functionResponse"))
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn round13_google_chat_tool_media_reaches_gemini_with_original_business_and_identity() {
+        for parts in [
+            json!([{"inlineData":{"mimeType":"image/png","data":ROUND13_PNG,"displayName":"plot"}}]),
+            json!([{"file_data":{"mime_type":"image/png","file_uri":"https://example.invalid/round13.png","display_name":"plot"}}]),
+        ] {
+            let source = round13_google_tool_history(Some(parts.clone()));
+            let converted = round13_convert(&source, "gemini:generate_content", false).unwrap();
+            let result = round13_tool_output(&converted, "gemini:generate_content");
+            assert_eq!(result["id"], "call_round13");
+            assert_eq!(result["name"], "inspect");
+            assert_eq!(
+                result["response"]["result"],
+                source["messages"][2]["content"]
+            );
+            assert_eq!(result["parts"], parts);
+        }
+    }
+
+    #[test]
+    fn round13_google_chat_tool_image_is_nested_in_claude_and_responses_result() {
+        let source = round13_google_tool_history(Some(
+            json!([{"inlineData":{"mimeType":"image/png","data":ROUND13_PNG,"displayName":"plot"}}]),
+        ));
+        for target in ["claude:messages", "openai:responses"] {
+            let converted = round13_convert(&source, target, false).unwrap();
+            let result = round13_tool_output(&converted, target);
+            let parts = result[if target == "claude:messages" {
+                "content"
+            } else {
+                "output"
+            }]
+            .as_array()
+            .expect("tool media must remain typed content");
+            assert_eq!(
+                result[if target == "claude:messages" {
+                    "tool_use_id"
+                } else {
+                    "call_id"
+                }],
+                "call_round13"
+            );
+            assert!(parts
+                .iter()
+                .any(|part| part["text"] == source["messages"][2]["content"]));
+            let images = parts
+                .iter()
+                .filter(|part| part["type"] == "image" || part["type"] == "input_image")
+                .collect::<Vec<_>>();
+            assert_eq!(images.len(), 1);
+            if target == "claude:messages" {
+                assert_eq!(images[0]["source"]["data"], ROUND13_PNG);
+                assert_eq!(images[0]["source"]["media_type"], "image/png");
+            } else {
+                assert_eq!(
+                    images[0]["image_url"],
+                    format!("data:image/png;base64,{ROUND13_PNG}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round13_google_chat_native_tool_content_and_existing_extension_stay_original() {
+        let source = round13_google_tool_history(Some(
+            json!([{"inlineData":{"mimeType":"image/png","data":ROUND13_PNG}}]),
+        ));
+        for strict in [false, true] {
+            let converted = round13_convert(&source, "openai:chat", strict).unwrap();
+            let tool = converted["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "tool")
+                .unwrap();
+            assert_eq!(tool["content"], source["messages"][2]["content"]);
+            assert_eq!(tool["tool_call_id"], "call_round13");
+            assert_eq!(
+                tool["extra_content"],
+                source["messages"][2]["extra_content"]
+            );
+        }
+    }
+
+    #[test]
+    fn round13_google_media_keeps_strict_provider_extension_boundary() {
+        let source = round13_google_tool_history(Some(
+            json!([{"inlineData":{"mimeType":"image/png","data":ROUND13_PNG}}]),
+        ));
+        for target in [
+            "gemini:generate_content",
+            "claude:messages",
+            "openai:responses",
+        ] {
+            let error = round13_convert(&source, target, true).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    crate::formats::registry::FormatError::UnauditedField { .. }
+                        | crate::formats::registry::FormatError::LossyConversionBlocked { .. }
+                ),
+                "{target}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("extra_content"),
+                "strict rejection must identify the unaudited provider extension: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn round13_google_tool_metadata_and_invalid_media_cannot_be_silently_dropped() {
+        let parts = json!([{"inlineData":{"mimeType":"image/png","data":ROUND13_PNG},"videoMetadata":{"startOffset":"1s"}}]);
+        let source = round13_google_tool_history(Some(parts.clone()));
+        let native = round13_convert(&source, "gemini:generate_content", false).unwrap();
+        assert_eq!(
+            round13_tool_output(&native, "gemini:generate_content")["parts"],
+            parts
+        );
+        for target in ["claude:messages", "openai:responses"] {
+            assert!(
+                round13_convert(&source, target, false).is_err(),
+                "{target} cannot express media metadata"
+            );
+            let audio = round13_google_tool_history(Some(
+                json!([{"inlineData":{"mimeType":"audio/wav","data":"AQID"}}]),
+            ));
+            assert!(
+                round13_convert(&audio, target, false).is_err(),
+                "{target} cannot express audio tool output"
+            );
+        }
+        for parts in [
+            json!({"inlineData":{"mimeType":"image/png","data":ROUND13_PNG}}),
+            json!([{"text":"not a FunctionResponsePart"}]),
+            json!([{"inlineData":{"mimeType":"image/png","data":ROUND13_PNG},"fileData":{"mimeType":"image/png","fileUri":"https://example.invalid/x.png"}}]),
+        ] {
+            for target in [
+                "gemini:generate_content",
+                "claude:messages",
+                "openai:responses",
+            ] {
+                assert!(
+                    round13_convert(
+                        &round13_google_tool_history(Some(parts.clone())),
+                        target,
+                        false
+                    )
+                    .is_err(),
+                    "{target} cannot silently discard malformed Google media"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round13_business_google_parts_and_empty_native_parts_do_not_create_media() {
+        for source in [
+            round13_google_tool_history(None),
+            round13_google_tool_history(Some(json!([]))),
+        ] {
+            for target in [
+                "gemini:generate_content",
+                "claude:messages",
+                "openai:responses",
+            ] {
+                let converted = round13_convert(&source, target, false).unwrap();
+                let result = round13_tool_output(&converted, target);
+                if target == "gemini:generate_content" {
+                    assert_eq!(
+                        result["response"]["result"],
+                        source["messages"][2]["content"]
+                    );
+                    assert!(result.get("parts").is_none() || result["parts"] == json!([]));
+                } else {
+                    let output = &result[if target == "claude:messages" {
+                        "content"
+                    } else {
+                        "output"
+                    }];
+                    assert!(
+                        output == &source["messages"][2]["content"]
+                            || output.as_array().is_some_and(|parts| {
+                                parts.iter().all(|part| {
+                                    part["type"] == "text" || part["type"] == "input_text"
+                                })
+                            }),
+                        "business JSON keys must not be interpreted as media"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round13_chat_refusal_history_uses_existing_refusal_block_and_roundtrips() {
+        let source = json!({"model":"m","messages":[{"role":"assistant","content":"context","refusal":"Cannot assist.","tool_calls":[{"id":"c","type":"function","function":{"name":"inspect","arguments":"{\"refusal\":\"business\"}"}}]}]});
+        let request = from_openai_chat_to_canonical_request(&source).unwrap();
+        let refusals = request.messages[0].content.iter().filter(|block| matches!(block, CanonicalContentBlock::Unknown { raw_type, .. } if raw_type == "refusal")).collect::<Vec<_>>();
+        assert_eq!(refusals.len(), 1);
+        assert!(
+            matches!(refusals[0], CanonicalContentBlock::Unknown { payload, extensions, .. } if payload == &json!({"type":"refusal","refusal":"Cannot assist."}) && extensions.is_empty())
+        );
+        let rebuilt = canonical_to_openai_chat_request(&request).unwrap();
+        assert_eq!(rebuilt["messages"][0]["refusal"], "Cannot assist.");
+        assert_eq!(rebuilt["messages"][0]["content"], "context");
+        assert_eq!(
+            rebuilt["messages"][0]["tool_calls"][0]["function"]["arguments"],
+            "{\"refusal\":\"business\"}"
+        );
+    }
+
+    #[test]
+    fn round13_chat_refusal_history_ignores_null_empty_and_business_fields() {
+        for refusal in [Value::Null, json!(""), json!({"text":"not a string"})] {
+            let source = json!({"model":"m","messages":[{"role":"assistant","content":"{\"refusal\":\"business\"}","refusal":refusal}]});
+            let request = from_openai_chat_to_canonical_request(&source).unwrap();
+            assert!(!request.messages[0].content.iter().any(|block| matches!(block, CanonicalContentBlock::Unknown { raw_type, .. } if raw_type == "refusal")));
+        }
+        let source = json!({"model":"m","messages":[{"role":"user","content":"user text","refusal":"not an assistant refusal"}]});
+        let request = from_openai_chat_to_canonical_request(&source).unwrap();
+        assert!(!request.messages[0].content.iter().any(|block| matches!(block, CanonicalContentBlock::Unknown { raw_type, .. } if raw_type == "refusal")));
+    }
+
+    #[test]
+    fn round13_refusal_helper_rejects_unknown_payload_metadata() {
+        for payload in [
+            json!({"type":"refusal","refusal":"known"}),
+            json!({"type":"refusal","refusal":"known","provider_detail":"must not disappear"}),
+            json!({"type":"text","refusal":"business"}),
+        ] {
+            let block = CanonicalContentBlock::Unknown {
+                raw_type: "refusal".into(),
+                payload: payload.clone(),
+                extensions: std::collections::BTreeMap::new(),
+            };
+            assert_eq!(
+                super::canonical_refusal_text(&block),
+                (payload == json!({"type":"refusal","refusal":"known"})).then_some("known")
+            );
+        }
+    }
+
+    #[test]
+    fn round13_google_parts_merge_with_native_chat_content_media_without_reverse_injection() {
+        let mut source = round13_google_tool_history(Some(
+            json!([{"fileData":{"mimeType":"image/png","fileUri":"https://example.invalid/google.png"}}]),
+        ));
+        source["messages"][2]["content"] = json!([{"type":"text","text":"business"},{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{ROUND13_PNG}")}}]);
+        let converted = round13_convert(&source, "gemini:generate_content", false).unwrap();
+        let result = round13_tool_output(&converted, "gemini:generate_content");
+        assert_eq!(result["response"]["result"], "business");
+        assert_eq!(result["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(result["parts"][0]["inlineData"]["data"], ROUND13_PNG);
+        assert_eq!(
+            result["parts"][1]["fileData"]["fileUri"],
+            "https://example.invalid/google.png"
+        );
+        let returned = crate::formats::registry::convert_request(
+            "gemini:generate_content",
+            "openai:chat",
+            &converted,
+            &crate::formats::registry::FormatContext::default(),
+        )
+        .unwrap();
+        let result = returned["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        assert!(
+            result.get("extra_content").is_none(),
+            "generic Chat targets must not receive a new Google-specific extension"
+        );
+        assert_eq!(
+            result["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|part| part["type"] == "image_url")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn round13_google_tool_media_inner_fields_must_be_audited_for_other_targets() {
+        for key in ["inlineData", "file_data"] {
+            let base = if key == "inlineData" {
+                json!({"mimeType":"image/png","data":ROUND13_PNG})
+            } else {
+                json!({"mime_type":"image/png","file_uri":"https://example.invalid/round13.png"})
+            };
+            for (field, value) in [
+                ("unsupportedMetadata", json!({"range":1})),
+                ("displayName", Value::Null),
+                ("display_name", json!(7)),
+            ] {
+                let mut data = base.clone();
+                data[field] = value;
+                let mut part = json!({});
+                part[key] = data;
+                let parts = json!([part]);
+                let source = round13_google_tool_history(Some(parts.clone()));
+                let gemini = round13_convert(&source, "gemini:generate_content", false).unwrap();
+                assert_eq!(
+                    round13_tool_output(&gemini, "gemini:generate_content")["parts"],
+                    parts,
+                    "native Gemini media remains raw"
+                );
+                let chat = round13_convert(&source, "openai:chat", false).unwrap();
+                assert_eq!(
+                    chat["messages"][2]["extra_content"],
+                    source["messages"][2]["extra_content"]
+                );
+                for target in ["claude:messages", "openai:responses"] {
+                    assert!(
+                        round13_convert(&source, target, false).is_err(),
+                        "{target} must reject unrepresentable {key}.{field}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chat_history_keeps_readable_text_beside_sealed_reasoning() {
+        let source = json!({"model":"m","input":[
+            {"type":"reasoning","id":"rs","encrypted_content":"sealed","summary":[{"type":"summary_text","text":"readable plan"}]},
+            {"type":"function_call","call_id":"c","name":"echo","arguments":"{}"}
+        ]});
+        let canonical = from_openai_responses_to_canonical_request(&source).unwrap();
+        let chat = canonical_to_openai_chat_request(&canonical).unwrap();
+        let assistant = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["reasoning_content"], "readable plan");
+        assert_eq!(
+            assistant["reasoning_parts"],
+            json!([{"type":"redacted_thinking","data":"sealed"}])
+        );
+        assert_eq!(assistant["tool_calls"][0]["id"], "c");
+        let replayed = from_openai_chat_to_canonical_request(&chat).unwrap();
+        let chat_again = canonical_to_openai_chat_request(&replayed).unwrap();
+        assert_eq!(chat_again["messages"], chat["messages"]);
+        let response_message =
+            super::canonical_blocks_to_openai_chat_message(&canonical.messages[0].content);
+        assert_eq!(response_message["reasoning_content"], "readable plan");
+        assert_eq!(
+            response_message["reasoning_parts"],
+            assistant["reasoning_parts"]
+        );
+    }
 
     #[test]
     fn sync_response_usage_respects_protocol_field_precedence() {
@@ -8059,6 +9703,21 @@ mod tests {
     }
 
     #[test]
+    fn custom_tool_text_keeps_json_spacing_and_large_integer_spelling() {
+        let input = "{ \"ticket\": 18446744073709551617, \"ratio\": 8.0 }";
+        let chat = json!({"id":"r", "model":"gpt-5", "choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c","type":"custom","custom":{"name":"raw","input":input}}]},"finish_reason":"tool_calls"}]});
+        let canonical = from_openai_chat_to_canonical_response(&chat).unwrap();
+        let responses = canonical_to_openai_responses_response(&canonical, &json!({}));
+        assert_eq!(responses["output"][0]["input"], input);
+        let canonical = from_openai_responses_to_canonical_response(&responses).unwrap();
+        let restored = canonical_to_openai_chat_response(&canonical);
+        assert_eq!(
+            restored["choices"][0]["message"]["tool_calls"][0]["custom"]["input"],
+            input
+        );
+    }
+
+    #[test]
     fn openai_responses_response_preserves_custom_tool_calls_for_chat() {
         let response = json!({
             "id": "resp_custom",
@@ -8747,8 +10406,10 @@ mod tests {
         let rebuilt_chat = canonical_to_openai_chat_response(&canonical);
         assert_eq!(
             rebuilt_chat["choices"][0]["message"]["annotations"],
-            json!([{"type": "file_citation", "start_index": 1, "end_index": 3}])
+            Value::Null
         );
+        assert!(crate::formats::openai::chat::response::to(&canonical, &crate::formats::context::FormatContext::default()).is_none(),
+            "the checked Chat writer rejects Responses-only file citations");
         assert_eq!(
             rebuilt_chat["choices"][0]["message"]["refusal"],
             "partial refusal"
@@ -9558,6 +11219,246 @@ mod tests {
     }
 
     #[test]
+    fn gemini_openapi_schema_walks_schema_locations_not_property_names_or_data() {
+        let literal = json!({"type":"STRING", "nullable":true,
+            "properties":{"type":"OBJECT"}, "nested":{"type":"ARRAY"}});
+        let schema = json!({"type":"OBJECT", "properties":{
+            "type":{"type":"STRING"}, "example":{"type":"INTEGER"},
+            "enum":{"type":"BOOLEAN"}, "default":{"type":"ARRAY","items":{"type":"NUMBER"}},
+            "nullable":{"type":"STRING","nullable":true},
+            "examples":{"type":"OBJECT","additionalProperties":{"type":"STRING"}}
+        }, "$defs":{"example":{"type":"STRING"}},
+            "definitions":{"nullable":{"type":"INTEGER"}},
+            "patternProperties":{"type":{"type":"BOOLEAN"}},
+            "dependentSchemas":{"default":{"properties":{"enum":{"type":"NUMBER"}}}},
+            "default":literal, "const":literal, "enum":[literal], "examples":[literal], "example":literal,
+            "x-data":literal});
+        let mut expected = schema.clone();
+        expected["type"] = json!("object");
+        for (name, kind) in [
+            ("type", "string"),
+            ("example", "integer"),
+            ("enum", "boolean"),
+            ("default", "array"),
+            ("examples", "object"),
+        ] {
+            expected["properties"][name]["type"] = json!(kind);
+        }
+        expected["properties"]["default"]["items"]["type"] = json!("number");
+        expected["properties"]["examples"]["additionalProperties"]["type"] = json!("string");
+        expected["properties"]["nullable"] = json!({"type":["string","null"]});
+        expected["$defs"]["example"]["type"] = json!("string");
+        expected["definitions"]["nullable"]["type"] = json!("integer");
+        expected["patternProperties"]["type"]["type"] = json!("boolean");
+        expected["dependentSchemas"]["default"]["properties"]["enum"]["type"] = json!("number");
+        let request = json!({"contents":[{"role":"user","parts":[{"text":"fill"}]}],
+            "tools":[{"functionDeclarations":[{"name":"fill","parameters":schema}]}],
+            "generationConfig":{"responseMimeType":"application/json","responseSchema":schema}});
+        let converted = crate::formats::registry::convert_request(
+            "gemini:generate_content",
+            "openai:chat",
+            &request,
+            &crate::formats::context::FormatContext::default(),
+        )
+        .unwrap();
+        assert_eq!(converted["tools"][0]["function"]["parameters"], expected);
+        assert_eq!(
+            converted["response_format"]["json_schema"]["schema"],
+            expected
+        );
+        assert_eq!(
+            super::gemini_openapi_schema_to_json_schema(&expected),
+            expected
+        );
+    }
+
+    #[test]
+    fn gemini_openapi_nullable_is_json_schema_and_json_schema_inputs_stay_exact() {
+        let schema = json!({"properties":{
+            "scalar":{"type":"STRING","nullable":true},
+            "list":{"type":["ARRAY","NULL"],"nullable":true,"items":{"type":"INTEGER"}},
+            "branch":{"anyOf":[{"type":"STRING"},{"type":"NUMBER"}],"nullable":true},
+            "already":{"anyOf":[{"type":"STRING"},{"type":"NULL"}],"nullable":true},
+            "nonnullable":{"type":"BOOLEAN","nullable":false},
+            "nothing":{"type":"NULL","nullable":true},
+            "enum":{"type":"STRING","enum":["STRING","NULL"],"nullable":true},
+            "free":{"description":"anything","nullable":true}}});
+        let normalized = super::gemini_openapi_schema_to_json_schema(&schema);
+        assert_eq!(
+            normalized["properties"]["scalar"],
+            json!({"type":["string","null"]})
+        );
+        assert_eq!(
+            normalized["properties"]["list"],
+            json!({"type":["array","null"],"items":{"type":"integer"}})
+        );
+        assert_eq!(
+            normalized["properties"]["branch"],
+            json!({"anyOf":[{"type":"string"},{"type":"number"},{"type":"null"}]})
+        );
+        assert_eq!(
+            normalized["properties"]["already"],
+            json!({"anyOf":[{"type":"string"},{"type":"null"}]})
+        );
+        assert_eq!(
+            normalized["properties"]["nonnullable"],
+            json!({"type":"boolean"})
+        );
+        assert_eq!(normalized["properties"]["nothing"], json!({"type":"null"}));
+        assert_eq!(
+            normalized["properties"]["enum"],
+            json!({"anyOf":[{"type":"string","enum":["STRING","NULL"]},{"type":"null"}]})
+        );
+        assert_eq!(
+            normalized["properties"]["free"],
+            json!({"description":"anything"})
+        );
+        let request = json!({"contents":[{"role":"user","parts":[{"text":"fill"}]}],
+            "tools":[{"functionDeclarations":[{"name":"fill","parametersJsonSchema":schema}]}],
+            "generationConfig":{"responseMimeType":"application/json","responseJsonSchema":schema}});
+        let converted = crate::formats::registry::convert_request(
+            "gemini:generate_content",
+            "openai:chat",
+            &request,
+            &crate::formats::context::FormatContext::default(),
+        )
+        .unwrap();
+        assert_eq!(converted["tools"][0]["function"]["parameters"], schema);
+        assert_eq!(
+            converted["response_format"]["json_schema"]["schema"],
+            schema
+        );
+    }
+
+    #[test]
+    fn gemini_openapi_nullable_enum_preserves_literals_without_excluding_null() {
+        let schema = json!({"type":"STRING", "format":"enum", "enum":["a","b"], "nullable":true});
+        let converted = super::gemini_openapi_schema_to_json_schema(&schema);
+        assert_eq!(
+            converted,
+            json!({"anyOf":[
+                {"type":"string","format":"enum","enum":["a","b"]}, {"type":"null"}
+            ]})
+        );
+        // Combining a type and anyOf must permit null through both restrictions.
+        let typed_union =
+            json!({"type":"STRING", "anyOf":[{"type":"STRING","enum":["a"]}], "nullable":true});
+        assert_eq!(
+            super::gemini_openapi_schema_to_json_schema(&typed_union),
+            json!({
+                "type":["string","null"], "anyOf":[{"type":"string","enum":["a"]},{"type":"null"}]
+            })
+        );
+    }
+
+    #[test]
+    fn gemini_json_value_requirement_survives_foreign_targets_without_object_narrowing() {
+        let body = json!({"contents":[{"role":"user","parts":[{"text":"Return [1,2]"}]}],
+            "systemInstruction":{"parts":[{"text":"Keep this instruction"}]},
+            "generationConfig":{"responseMimeType":"application/json"}});
+        let canonical =
+            from_gemini_to_canonical_request(&body, "/v1beta/models/gemini:generateContent")
+                .unwrap();
+        assert_eq!(
+            canonical.response_format.as_ref().unwrap().format_type,
+            "json_value"
+        );
+        for target in ["openai:chat", "openai:responses", "claude:messages"] {
+            let output = crate::formats::registry::convert_request(
+                "gemini:generate_content",
+                target,
+                &body,
+                &crate::formats::context::FormatContext::default(),
+            )
+            .unwrap();
+            let serialized = format!("{output}");
+            assert!(
+                serialized.contains("Keep this instruction"),
+                "{target}: {output}"
+            );
+            assert_eq!(
+                serialized.matches("Return only a JSON value").count(),
+                1,
+                "{target}: {output}"
+            );
+            assert!(
+                !serialized.contains("json_object") && !serialized.contains("that is an object"),
+                "{target}: {output}"
+            );
+            assert!(output.get("response_format").is_none());
+            assert!(output.pointer("/text/format").is_none());
+            assert!(output.pointer("/output_config/format").is_none());
+            let report =
+                crate::formats::request_report::request_conversion_report_for_emitted_body(
+                    "gemini:generate_content",
+                    target,
+                    &body,
+                    &output,
+                )
+                .unwrap();
+            assert!(report.actions.iter().any(|action| action.rule
+                == crate::RequestConversionRule::JsonValueAsInstruction
+                && action.lossy));
+            let strict = crate::formats::context::FormatContext::default()
+                .with_strict_format_conversion(true);
+            assert!(matches!(
+                crate::formats::registry::convert_request(
+                    "gemini:generate_content",
+                    target,
+                    &body,
+                    &strict
+                ),
+                Err(crate::FormatError::LossyConversionBlocked { .. })
+            ));
+            assert!(matches!(
+                crate::formats::registry::emit_request(target, &canonical, &strict),
+                Err(crate::FormatError::LossyConversionBlocked { .. })
+            ));
+            let prepared = |strict| {
+                crate::formats::shared::standard_normalize::build_cross_format_request_body_with_provider_context(
+                &body, "target-model", "gemini:generate_content", "custom", target,
+                false, false, None, strict, None)
+            };
+            let actual = prepared(false).expect("production direct conversion");
+            assert_eq!(
+                format!("{actual}")
+                    .matches("Return only a JSON value")
+                    .count(),
+                1
+            );
+            assert!(
+                prepared(true).is_none(),
+                "production strict conversion must refuse instruction fallback"
+            );
+        }
+        let rebuilt = canonical_to_gemini_request(&canonical, "gemini", false).unwrap();
+        assert_eq!(
+            rebuilt["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert!(rebuilt["generationConfig"]
+            .get("responseJsonSchema")
+            .is_none());
+        assert!(!format!("{rebuilt}").contains("Return only a JSON value"));
+        let mut already_told = canonical.clone();
+        already_told.instructions.push(super::CanonicalInstruction {
+            role: super::CanonicalRole::System,
+            text: super::canonical_response_format_instruction(
+                already_told.response_format.as_ref().unwrap(),
+            )
+            .unwrap(),
+            extensions: Default::default(),
+        });
+        let output = canonical_to_openai_chat_request(&already_told).unwrap();
+        assert_eq!(
+            format!("{output}")
+                .matches("Return only a JSON value")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn gemini_request_adapter_normalizes_google_search_grounding_aliases() {
         let cases = [
             (
@@ -9861,7 +11762,7 @@ mod tests {
         );
         assert_eq!(
             rebuilt["candidates"][0]["content"]["parts"][3]["functionResponse"]["response"],
-            json!({"ok": true})
+            json!({"result": {"ok": true}})
         );
         assert_eq!(rebuilt["usageMetadata"]["promptTokenCount"], 10);
         assert_eq!(rebuilt["usageMetadata"]["cachedContentTokenCount"], 4);

@@ -7,7 +7,6 @@ use crate::ai_serving::transport::{
 use crate::ai_serving::{
     apply_codex_openai_responses_chat_body_edits,
     apply_openai_responses_compact_special_body_edits,
-    build_cross_format_openai_chat_request_body_with_provider_context as surface_build_cross_format_openai_chat_request_body,
     build_local_openai_chat_request_body_with_model_directives as surface_build_local_openai_chat_request_body,
     is_claude_messages_shaped_body_on_openai_chat_endpoint, normalize_api_format_alias,
     GatewayProviderTransportSnapshot,
@@ -75,16 +74,19 @@ pub(crate) fn build_cross_format_openai_chat_request_body_with_cache_rule_tracki
     enable_model_directives: bool,
     strict_format_conversion: bool,
 ) -> Option<(Value, bool)> {
-    let provider_request_body = surface_build_cross_format_openai_chat_request_body(
-        body_json,
-        mapped_model,
-        provider_type,
-        provider_api_format,
-        upstream_is_stream,
-        enable_model_directives,
-        user_api_key_id,
-        strict_format_conversion,
-    )?;
+    let provider_request_body =
+        aether_ai_formats::api::build_cross_format_request_body_with_provider_context_deferring_claude_cache(
+            body_json,
+            mapped_model,
+            "openai:chat",
+            provider_type,
+            provider_api_format,
+            upstream_is_stream,
+            enable_model_directives,
+            user_api_key_id,
+            strict_format_conversion,
+            body_rules,
+        )?;
     let (mut provider_request_body, body_rules_handled_cache_control) =
         apply_standard_provider_request_body_rules_with_request_headers_and_track_key(
             provider_request_body,

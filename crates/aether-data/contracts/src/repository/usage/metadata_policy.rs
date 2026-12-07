@@ -24,6 +24,167 @@ use super::{
 const UPSTREAM_IS_STREAM_KEY: &str = "upstream_is_stream";
 const PLAN_USAGE_RESERVATION_TOKEN_KEY: &str = "plan_usage_reservation_token";
 const BODY_SIZE_BASIS: &str = "serialized gateway request bodies after normalization";
+
+fn project_protocol_adaptation(value: &Value) -> Option<Value> {
+    use aether_ai_formats::provider_compat::request_repair::RequestRepair;
+    if value.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let actions = value
+        .get("repairs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut projected = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for action in actions
+        .iter()
+        .take(aether_ai_formats::provider_compat::request_repair::MAX_REQUEST_REPAIR_ACTIONS)
+    {
+        let action = match action.as_object() {
+            Some(action) => action,
+            None => continue,
+        };
+        let rule: RequestRepair = match action
+            .get("rule")
+            .cloned()
+            .and_then(|rule| serde_json::from_value(rule).ok())
+        {
+            Some(rule) => rule,
+            None => continue,
+        };
+        if !rule.is_valid() {
+            continue;
+        }
+        let source = match action.get("source").and_then(Value::as_str) {
+            Some(source @ ("refusal" | "learned")) => source,
+            _ => continue,
+        };
+        let mut item = Map::new();
+        item.insert("rule".into(), serde_json::to_value(&rule).ok()?);
+        item.insert("budget_key".into(), Value::String(rule.budget_key().into()));
+        item.insert("lossy".into(), Value::Bool(rule.is_lossy()));
+        item.insert("source".into(), Value::String(source.into()));
+        insert_uuid(action, &mut item, "parent_attempt_id");
+        insert_uuid(action, &mut item, "wire_attempt_id");
+        if let Some(status @ (400 | 413 | 422 | 500 | 502)) =
+            action.get("status_code").and_then(Value::as_u64)
+        {
+            item.insert("status_code".into(), Value::from(status));
+        }
+        let identity = (
+            item.get("wire_attempt_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            rule,
+        );
+        if seen.insert(identity) {
+            projected.push(Value::Object(item));
+        }
+    }
+    let mut output = Map::new();
+    if !projected.is_empty() {
+        output.insert("repairs".into(), Value::Array(projected));
+    }
+    if let Some(request) = value
+        .get("request")
+        .and_then(project_request_conversion_report)
+    {
+        output.insert("request".into(), request);
+    }
+    if let Some(response) = value
+        .get("response")
+        .and_then(project_response_conversion_report)
+    {
+        output.insert("response".into(), response);
+    }
+    if output.is_empty() {
+        return None;
+    }
+    output.insert("schema_version".into(), Value::from(1));
+    Some(Value::Object(output))
+}
+
+fn project_request_conversion_report(value: &Value) -> Option<Value> {
+    use aether_ai_formats::{FormatId, RequestConversionRule};
+    fn format(value: &Value, key: &str) -> Option<&'static str> {
+        FormatId::parse(value.get(key)?.as_str()?)
+            .filter(|format| {
+                matches!(
+                    format,
+                    FormatId::OpenAiChat
+                        | FormatId::OpenAiResponses
+                        | FormatId::OpenAiResponsesCompact
+                        | FormatId::ClaudeMessages
+                        | FormatId::GeminiGenerateContent
+                )
+            })
+            .map(FormatId::as_str)
+    }
+    let source = format(value, "source_format")?;
+    let target = format(value, "target_format")?;
+    let mut seen = std::collections::HashSet::new();
+    let actions = value
+        .get("actions")?
+        .as_array()?
+        .iter()
+        .take(aether_ai_formats::formats::request_report::MAX_REQUEST_CONVERSION_ACTIONS)
+        .filter_map(|action| {
+            let rule: RequestConversionRule =
+                serde_json::from_value(action.get("rule")?.clone()).ok()?;
+            let count = action
+                .get("count")?
+                .as_u64()
+                .filter(|count| (1..=65_535).contains(count))?;
+            if !seen.insert(rule) {
+                return None;
+            }
+            let lossy = rule != RequestConversionRule::ToolSchemaRequiredFilled;
+            Some(serde_json::json!({"rule":rule,"count":count,"lossy":lossy}))
+        })
+        .collect::<Vec<_>>();
+    (!actions.is_empty()).then(
+        || serde_json::json!({"source_format":source,"target_format":target,"actions":actions}),
+    )
+}
+
+fn project_response_conversion_report(value: &Value) -> Option<Value> {
+    if value.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let mut counts = std::collections::BTreeMap::<&str, u64>::new();
+    for action in value.get("actions")?.as_array()?.iter().take(16) {
+        let Some(
+            rule @ ("glm_flash_tool_args_cr"
+            | "refusal_as_text"
+            | "json_fence_removed"
+            | "gemini_free_object_restored"
+            | "chat_stream_shape"
+            | "thinking_signature_shape"),
+        ) = action.get("rule").and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let Some(count) = action
+            .get("count")
+            .and_then(Value::as_u64)
+            .filter(|count| (1..=65_535).contains(count))
+        else {
+            continue;
+        };
+        counts
+            .entry(rule)
+            .and_modify(|current| *current = (*current).max(count))
+            .or_insert(count);
+    }
+    (!counts.is_empty()).then(|| {
+        serde_json::json!({"schema_version":1, "actions":counts.into_iter().map(|(rule,count)| {
+        serde_json::json!({"rule":rule,"count":count,"lossy":matches!(rule, "glm_flash_tool_args_cr" | "refusal_as_text")})
+    }).collect::<Vec<_>>()})
+    })
+}
+
 pub const CANCELLED_REQUEST_FEE_METADATA_KEY: &str = "cancelled_request_fee";
 
 pub fn cancelled_request_fee_is_billable(metadata: Option<&Value>) -> bool {
@@ -117,6 +278,12 @@ pub fn preserve_usage_routing_group_snapshot(
 
 pub fn sanitize_usage_request_metadata_object(source: &Map<String, Value>) -> Option<Value> {
     let mut target = Map::new();
+    if let Some(adaptation) = source
+        .get("protocol_adaptation")
+        .and_then(project_protocol_adaptation)
+    {
+        target.insert("protocol_adaptation".into(), adaptation);
+    }
     if let Some(usage) = source
         .get(super::REPORTED_USAGE_METADATA_KEY)
         .and_then(|value| serde_json::from_value::<super::ReportedUsage>(value.clone()).ok())
@@ -2256,5 +2423,208 @@ mod tests {
             .expect("trace_id alone should keep the object");
             assert!(projected.get("chat_pii_redaction").is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod protocol_adaptation_tests {
+    #[test]
+    fn custom_function_wrapper_action_is_persisted_as_lossy_without_tool_content() {
+        let input = serde_json::json!({"protocol_adaptation":{"schema_version":1,"request":{
+            "source_format":"openai:responses","target_format":"claude:messages",
+            "actions":[{"rule":"custom_tools_as_functions","count":2,"lossy":false,"grammar":"private"}]
+        }}});
+        let output = super::sanitize_usage_request_metadata(Some(input)).unwrap();
+        assert_eq!(
+            output["protocol_adaptation"]["request"]["actions"],
+            serde_json::json!([
+                {"rule":"custom_tools_as_functions","count":2,"lossy":true}
+            ])
+        );
+    }
+
+    #[test]
+    fn json_value_instruction_action_is_audited_as_lossy_without_prompt_content() {
+        let persisted = super::sanitize_usage_request_metadata(Some(serde_json::json!({
+            "protocol_adaptation":{"schema_version":1,"request":{
+                "source_format":"gemini:generate_content","target_format":"claude:messages",
+                "actions":[{"rule":"json_value_as_instruction","count":1,"lossy":false,"prompt":"private text"}]
+            }}
+        }))).unwrap();
+        assert_eq!(
+            persisted["protocol_adaptation"]["request"]["actions"],
+            serde_json::json!([
+                {"rule":"json_value_as_instruction","count":1,"lossy":true}
+            ])
+        );
+    }
+
+    #[test]
+    fn semantic_completion_actions_remain_nonlossy_and_private_scope_is_not_persisted() {
+        let value = serde_json::json!({
+            "reasoning_carry_scope":"private-owner-digest",
+            "protocol_adaptation":{"schema_version":1,
+                "request":{"source_format":"openai:chat","target_format":"openai:chat","actions":[
+                    {"rule":"tool_schema_required_filled","count":1,"lossy":false}
+                ]},
+                "response":{"schema_version":1,"actions":[
+                    {"rule":"thinking_signature_shape","count":1,"lossy":false}
+                ]}
+            }
+        });
+        let persisted = super::sanitize_usage_request_metadata(Some(value)).unwrap();
+        assert!(persisted.get("reasoning_carry_scope").is_none());
+        assert_eq!(
+            persisted["protocol_adaptation"]["request"]["actions"][0]["lossy"],
+            false
+        );
+        assert_eq!(
+            persisted["protocol_adaptation"]["response"]["actions"][0]["rule"],
+            "thinking_signature_shape"
+        );
+        assert_eq!(
+            persisted["protocol_adaptation"]["response"]["actions"][0]["lossy"],
+            false
+        );
+    }
+
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_chat_shape_actions_survive_without_private_repair_proof() {
+        let raw = json!({
+            "protocol_repair_converted_root_fields":{"source_format":"openai:chat","target_format":"claude:messages","fields":["private_field"]},
+            "protocol_adaptation":{"schema_version":1,"response":{"schema_version":1,"actions":[
+                {"rule":"chat_stream_shape","count":2,"lossy":true,"body":"private content"}
+            ]}}
+        });
+        let output = sanitize_usage_request_metadata(Some(raw)).unwrap();
+        assert!(output
+            .get("protocol_repair_converted_root_fields")
+            .is_none());
+        assert_eq!(
+            output["protocol_adaptation"]["response"]["actions"],
+            json!([{"rule":"chat_stream_shape","count":2,"lossy":false}])
+        );
+        assert!(!format!("{output}").contains("private content"));
+    }
+
+    #[test]
+    fn response_actions_are_idempotent_bounded_and_content_free() {
+        let raw = json!({"protocol_adaptation":{"schema_version":1,"response":{"schema_version":1,"actions":[
+            {"rule":"glm_flash_tool_args_cr","count":2,"lossy":false,"input":"secret"},
+            {"rule":"glm_flash_tool_args_cr","count":2},
+            {"rule":"json_fence_removed","count":1,"lossy":true},
+            {"rule":"invented","count":1}, {"rule":"gemini_free_object_restored","count":999999}
+        ]}}});
+        let output = sanitize_usage_request_metadata(Some(raw)).unwrap();
+        let actions = output["protocol_adaptation"]["response"]["actions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(
+            actions[0],
+            json!({"rule":"glm_flash_tool_args_cr","count":2,"lossy":true})
+        );
+        assert_eq!(actions[1]["lossy"], false);
+        assert!(!output.to_string().contains("secret"));
+        assert_eq!(
+            sanitize_usage_request_metadata(Some(output.clone())),
+            Some(output)
+        );
+    }
+
+    #[test]
+    fn round13_refusal_request_and_response_actions_remain_lossy_and_content_free() {
+        let raw = json!({"protocol_adaptation":{"schema_version":1,
+            "request":{"source_format":"openai:chat","target_format":"claude:messages","actions":[
+                {"rule":"refusal_as_text","count":1,"lossy":false,"text":"private refusal"}
+            ]},"response":{"schema_version":1,"actions":[
+                {"rule":"refusal_as_text","count":2,"lossy":false,"text":"private refusal"},
+                {"rule":"refusal_as_text","count":1},
+                {"rule":"refusal_as_text","count":999999},
+                {"rule":"invented","count":1}
+            ]}
+        }});
+        let output = sanitize_usage_request_metadata(Some(raw)).unwrap();
+        assert_eq!(
+            output["protocol_adaptation"]["response"]["actions"],
+            json!([{"rule":"refusal_as_text","count":2,"lossy":true}])
+        );
+        assert_eq!(
+            output["protocol_adaptation"]["request"]["actions"],
+            json!([{"rule":"refusal_as_text","count":1,"lossy":true}])
+        );
+        assert!(!output.to_string().contains("private refusal"));
+        assert_eq!(
+            sanitize_usage_request_metadata(Some(output.clone())),
+            Some(output)
+        );
+    }
+
+    #[test]
+    fn precommit_inferred_error_status_survives_without_private_refusal_text() {
+        for status in [500, 502] {
+            let raw = json!({"protocol_adaptation":{"schema_version":1,"repairs":[{
+                "rule":{"use_minimum_reasoning_effort":{"effort":"low"}},
+                "source":"refusal", "status_code":status,
+                "error":"private refusal evidence", "body":{"reasoning":{"effort":"none"}}
+            }]}});
+            let output = sanitize_usage_request_metadata(Some(raw)).unwrap();
+            let action = &output["protocol_adaptation"]["repairs"][0];
+            assert_eq!(action["status_code"], status);
+            assert_eq!(action["budget_key"], "minimum_reasoning_effort");
+            assert_eq!(action["lossy"], true);
+            assert!(action.get("error").is_none());
+            assert!(action.get("body").is_none());
+        }
+    }
+
+    #[test]
+    fn protocol_repairs_survive_projection_without_request_or_error_contents() {
+        let action = json!({
+            "rule":"omit_tool_strict","source":"refusal","lossy":false,
+            "wire_attempt_id":"019b9c04-6d00-7000-8000-000000000001",
+            "status_code":400, "error":"private upstream message",
+            "body":{"secret":"must not persist"}, "affected_paths":["tools.customer_private_name"]
+        });
+        let raw =
+            json!({"protocol_adaptation":{"schema_version":1,"repairs":[action.clone(),action]}});
+        let output = sanitize_usage_request_metadata(Some(raw)).unwrap();
+        let actions = output["protocol_adaptation"]["repairs"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["lossy"], true);
+        assert_eq!(actions[0]["status_code"], 400);
+        assert!(actions[0].get("body").is_none());
+        assert!(actions[0].get("error").is_none());
+        assert!(actions[0].get("affected_paths").is_none());
+        assert_eq!(
+            sanitize_usage_request_metadata(Some(output.clone())),
+            Some(output)
+        );
+        assert!(sanitize_usage_request_metadata(Some(json!({
+            "protocol_adaptation":{"schema_version":9,"repairs":[]}
+        })))
+        .is_none());
+    }
+    #[test]
+    fn request_conversion_projection_is_bounded_content_free_and_survives_without_repairs() {
+        let action =
+            serde_json::json!({"rule":"single_answer","count":1,"lossy":false,"body":"secret"});
+        let raw = serde_json::json!({"protocol_adaptation":{"schema_version":1,"request":{
+            "source_format":"openai:chat","target_format":"claude:messages",
+            "fields":[{"field":"secret field"}],"actions":[action.clone(),action,
+                {"rule":"invented","count":1},{"rule":"sampling_omitted","count":0}]
+        }}});
+        let output = super::sanitize_usage_request_metadata(Some(raw)).unwrap();
+        let request = &output["protocol_adaptation"]["request"];
+        assert_eq!(request["actions"].as_array().unwrap().len(), 1);
+        assert_eq!(request["actions"][0]["lossy"], true);
+        assert!(!output.to_string().contains("secret"));
+        assert_eq!(
+            super::sanitize_usage_request_metadata(Some(output.clone())),
+            Some(output)
+        );
     }
 }

@@ -87,7 +87,9 @@ fn classify(v: &Value, typ: &str) -> Kind {
             if let Some(cs) = v["choices"].as_array() {
                 for c in cs {
                     let d = &c["delta"];
-                    k.reasoning |= filled(&d["reasoning_content"]) || filled(&d["reasoning"]);
+                    k.reasoning |= filled(&d["reasoning_content"])
+                        || filled(&d["reasoning"])
+                        || filled(&d["reasoning_text"]);
                     if filled(&d["content"]) || filled(&d["refusal"]) {
                         k.text = true;
                         k.content = true;
@@ -133,6 +135,15 @@ fn millis(start: Instant, end: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reasoning_text_uses_existing_reasoning_delivery_classification() {
+        let payload = serde_json::json!({"choices":[{"delta":{"reasoning_text":"thinking"}}]});
+        let kind = super::classify(&payload, "");
+        assert!(kind.reasoning);
+        assert!(kind.content);
+        assert!(!kind.text);
+    }
+
     use super::*;
     use std::time::Duration;
 

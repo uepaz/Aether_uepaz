@@ -28,7 +28,7 @@ use crate::ai_serving::planner::standard::{
     apply_codex_openai_special_headers, apply_deepseek_tool_call_thinking_compat,
     codex_model_capabilities_for_transport, is_deepseek_provider,
     openai_provider_request_contract_failure_extra_data, openai_responses_reasoning_replay_policy,
-    request_body_build_failure_extra_data, request_conversion_failure_extra_data,
+    request_body_build_failure_extra_data, request_conversion_failure_extra_data_with_context,
 };
 use crate::ai_serving::transport::antigravity::is_antigravity_provider_transport;
 use crate::ai_serving::transport::kiro::{
@@ -645,13 +645,19 @@ pub(crate) async fn resolve_local_standard_candidate_payload_parts(
                     attempt.candidate_index,
                     &attempt.candidate_id,
                     "provider_request_body_build_failed",
-                    request_conversion_failure_extra_data(
+                    request_conversion_failure_extra_data_with_context(
                         body_json,
                         spec_metadata.api_format,
                         provider_api_format,
-                        Some(prepared_candidate.mapped_model.as_str()),
-                        Some(parts.uri.path()),
-                        upstream_is_stream,
+                        &aether_ai_formats::FormatContext {
+                            preserve_gemini_tool_schemas: transport.provider.provider_type.eq_ignore_ascii_case("antigravity")
+                                && provider_api_format == "gemini:generate_content",
+                            ..Default::default()
+                        }.with_strict_format_conversion(input.strict_format_conversion())
+                            .with_mapped_model(&prepared_candidate.mapped_model)
+                            .with_request_path(parts.uri.path())
+                            .with_upstream_stream(upstream_is_stream)
+                            .with_history_scope(input.auth_context.api_key_id.as_str()),
                         "standard_family_request_conversion",
                     ),
                 )

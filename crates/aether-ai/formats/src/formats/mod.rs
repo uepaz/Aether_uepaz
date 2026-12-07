@@ -9,6 +9,7 @@ pub mod jina;
 pub mod matrix;
 pub mod openai;
 pub mod registry;
+pub mod request_report;
 pub mod shared;
 
 pub use context::{FormatContext, FormatError};

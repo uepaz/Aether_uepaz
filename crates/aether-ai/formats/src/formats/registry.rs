@@ -17,7 +17,12 @@ use crate::protocol::canonical::{
 
 pub use crate::formats::context::{
     ConversionFieldStatus, ConversionReport, Converted, FormatContext, FormatError,
+    ResponseConversionAction, ResponseConversionRule,
 };
+
+#[cfg(test)]
+#[path = "request_compat_tests.rs"]
+mod request_compat_tests;
 
 pub fn parse_request(
     source_format: &str,
@@ -63,6 +68,10 @@ fn emit_request_inner(
     ctx: &FormatContext,
 ) -> Result<Value, FormatError> {
     let target = parse_format(target_format)?;
+    validate_request_video_target(target, target, request)?;
+    if ctx.strict_format_conversion {
+        validate_json_value_target("canonical", target, request)?;
+    }
     match target {
         FormatId::OpenAiChat => openai_chat::request::to(request, ctx),
         FormatId::OpenAiResponses => openai_responses::request::to(request, ctx),
@@ -145,7 +154,15 @@ pub fn convert_request(
 ) -> Result<Value, FormatError> {
     let source = parse_format(source_format)?;
     let target = parse_format(target_format)?;
-    let expanded_body = if source == FormatId::OpenAiResponses && target == FormatId::OpenAiChat {
+    let direct_target = matches!(
+        target,
+        FormatId::OpenAiChat | FormatId::ClaudeMessages | FormatId::GeminiGenerateContent
+    );
+    let expanded_body = if matches!(
+        source,
+        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) && direct_target
+    {
         Some(
             openai_responses::history::expand_previous_response_for_chat(
                 body,
@@ -161,7 +178,49 @@ pub fn convert_request(
         None
     };
     let body = expanded_body.as_ref().unwrap_or(body);
-    let normalized_body = normalize_openai_responses_to_chat_body(source, target, body)?;
+    let loaded_body = if !ctx.strict_format_conversion
+        && direct_target
+        && matches!(
+            source,
+            FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+        ) {
+        crate::provider_compat::tool_search::lift_additional_tools(body)
+    } else {
+        body.clone()
+    };
+    let loaded_body = if matches!(
+        source,
+        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) && !matches!(
+        target,
+        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) {
+        crate::provider_compat::codex_backend::prepare_cross_format_responses(
+            &loaded_body,
+            ctx.strict_format_conversion,
+        )
+        .map_err(|reason| FormatError::LossyConversionBlocked {
+            source_format: source.as_str().into(),
+            target_format: target.as_str().into(),
+            field: "input".into(),
+            reason: reason.into(),
+        })?
+    } else {
+        loaded_body
+    };
+    let normalized_body = normalize_openai_responses_to_chat_body(source, target, &loaded_body)?;
+    let normalized_body = crate::provider_compat::custom_tools::prepare_cross_format_custom(
+        source.as_str(),
+        target.as_str(),
+        &normalized_body,
+        ctx.strict_format_conversion,
+    )
+    .map_err(|reason| FormatError::LossyConversionBlocked {
+        source_format: source.as_str().into(),
+        target_format: target.as_str().into(),
+        field: "tools".into(),
+        reason: reason.into(),
+    })?;
     validate_openai_responses_target_contract(target_format, &normalized_body)?;
     let mut request = parse_request(source_format, &normalized_body, ctx)?;
     validate_runtime_request_conversion(
@@ -173,6 +232,28 @@ pub fn convert_request(
         ctx.strict_format_conversion,
     )?;
     if ctx.strict_format_conversion {
+        // Runtime transport planning is authoritative for Claude's stream flag.
+        // Audit only the source's root boolean here, after parsing, so pure
+        // conversion and malformed or nested extensions retain their checks.
+        if target == FormatId::ClaudeMessages
+            && matches!(source, FormatId::OpenAiChat | FormatId::OpenAiResponses)
+            && normalized_body.get("stream").is_some_and(Value::is_boolean)
+        {
+            let namespace = if source == FormatId::OpenAiChat {
+                "openai"
+            } else {
+                "openai_responses"
+            };
+            if let Some(fields) = request
+                .extensions
+                .get_mut(namespace)
+                .and_then(Value::as_object_mut)
+            {
+                if fields.get("stream") == normalized_body.get("stream") {
+                    fields.remove("stream");
+                }
+            }
+        }
         validate_request_conversion(
             source_format,
             target_format,
@@ -181,6 +262,32 @@ pub fn convert_request(
             ctx.mapped_model.as_deref(),
         )?;
     }
+    if refusal_projection_target(source_format, target_format, ctx.strict_format_conversion) {
+        for message in &mut request.messages {
+            if message.role == crate::protocol::canonical::CanonicalRole::Assistant {
+                project_known_refusal_blocks(&mut message.content);
+            }
+        }
+    }
+    if matches!(
+        source,
+        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) && matches!(
+        target,
+        FormatId::ClaudeMessages | FormatId::GeminiGenerateContent
+    ) {
+        openai_chat::request::project_namespace_tools_for_direct_target(&mut request)
+            .ok_or_else(|| FormatError::LossyConversionBlocked {
+                source_format: source.as_str().to_string(), target_format: target.as_str().to_string(),
+                field: "tools".to_string(), reason: "Responses namespace declarations, history and tool choice must have an unambiguous function mapping".to_string(),
+            })?;
+    }
+    if source != target
+        && !ctx.strict_format_conversion
+        && request.generation.n.is_some_and(|n| n > 1)
+    {
+        request.generation.n = Some(1);
+    }
     if let Some(mapped_model) = ctx
         .mapped_model
         .as_deref()
@@ -188,9 +295,44 @@ pub fn convert_request(
     {
         request.model = mapped_model.to_string();
     }
+    let openai_to_claude = matches!(
+        source,
+        FormatId::OpenAiChat | FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) && target == FormatId::ClaudeMessages;
+    if openai_to_claude && !ctx.strict_format_conversion {
+        crate::provider_compat::prompt_cache::preserve_explicit_cache_controls(
+            &normalized_body,
+            &mut request,
+        );
+    }
     let mut value = emit_request_inner(target_format, &request, ctx)?;
+    if openai_to_claude && !ctx.strict_format_conversion {
+        if !crate::provider_compat::prompt_cache::explicit_cache_controls_preserved(body, &value) {
+            return Err(FormatError::UnsupportedField {
+                format: source_format.into(),
+                field: "cache_control".into(),
+                reason: "An explicit cache_control declaration cannot be mapped to a Claude cacheable position without losing its boundary".into(),
+            });
+        }
+        crate::provider_compat::prompt_cache::validate_converted_cache_layout(
+            &normalized_body,
+            &value,
+        )
+        .map_err(|reason| FormatError::UnsupportedField {
+            format: source_format.into(),
+            field: "cache_control".into(),
+            reason: reason.into(),
+        })?;
+        if !ctx.skip_automatic_claude_cache {
+            crate::provider_compat::prompt_cache::apply_claude_cache_controls(
+                source_format,
+                body,
+                &mut value,
+            );
+        }
+    }
     if !ctx.strict_format_conversion && source != target {
-        if let (Some(input), Some(output)) = (body.as_object(), value.as_object_mut()) {
+        if let (Some(input), Some(output)) = (normalized_body.as_object(), value.as_object_mut()) {
             for (key, extension) in input {
                 // The converter owns destination fields, including fields it omitted.
                 if !standard_request_root_field_is_audited(source, key)
@@ -202,6 +344,27 @@ pub fn convert_request(
         }
     }
     Ok(value)
+}
+
+/// Runtime conversion plus observations of the body actually emitted. Unlike the
+/// pure audit API this retains compatible runtime edits and their action record.
+pub fn convert_request_with_report(
+    source_format: &str,
+    target_format: &str,
+    body: &Value,
+    ctx: &FormatContext,
+) -> Result<Converted<Value>, FormatError> {
+    let value = convert_request(source_format, target_format, body, ctx)?;
+    let mut report = build_request_conversion_report(source_format, target_format, body, &value);
+    if let Some(observed) = super::request_report::request_conversion_report_for_emitted_body(
+        source_format,
+        target_format,
+        body,
+        &value,
+    ) {
+        report.actions = observed.actions;
+    }
+    Ok(Converted { value, report })
 }
 
 fn normalize_openai_responses_to_chat_body(
@@ -265,18 +428,113 @@ fn normalize_openai_responses_to_chat_body(
 }
 
 pub(super) fn is_openai_responses_additional_tools_item(value: &Value) -> bool {
-    let Some(object) = value.as_object() else {
-        return false;
+    crate::provider_compat::tool_search::is_additional_tools_item(value)
+}
+
+fn validate_claude_thinking_target(
+    source: FormatId,
+    target: FormatId,
+    request: &CanonicalRequest,
+    mapped_model: Option<&str>,
+) -> Result<(), FormatError> {
+    if target != FormatId::ClaudeMessages {
+        return Ok(());
+    }
+    let Some(thinking) = request.thinking.as_ref() else {
+        return Ok(());
     };
-    object
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|item_type| item_type.eq_ignore_ascii_case("additional_tools"))
-        && object.get("role").and_then(Value::as_str) == Some("developer")
-        && object.get("tools").is_some_and(Value::is_array)
-        && object
-            .keys()
-            .all(|key| matches!(key.as_str(), "type" | "role" | "tools"))
+    let effort = crate::protocol::canonical::canonical_openai_reasoning_effort(thinking);
+    if effort == Some("none")
+        || !thinking.enabled && thinking.budget_tokens.is_none_or(|budget| budget == 0)
+    {
+        return Ok(());
+    }
+    let target_model = mapped_model
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or(&request.model);
+    if !crate::formats::shared::model_directives::claude_model_uses_adaptive_effort(target_model) {
+        if let Some(cap) = request.generation.max_tokens {
+            let budget = thinking.budget_tokens.or_else(|| effort.and_then(crate::formats::openai::shared::map_openai_reasoning_effort_to_thinking_budget)).unwrap_or(1024).max(1024);
+            if cap <= 2048 || budget > cap.saturating_sub(1024) {
+                return Err(FormatError::LossyConversionBlocked {
+                    source_format: source.as_str().to_string(), target_format: target.as_str().to_string(),
+                    field: "thinking.budget_tokens".to_string(),
+                    reason: "Claude thinking must be reduced or disabled to fit the explicit output token limit; strict conversion forbids that adjustment".to_string(),
+                });
+            }
+        }
+    }
+    if request.generation.temperature.is_some()
+        || request.generation.top_p.is_some()
+        || request.generation.top_k.is_some()
+    {
+        return Err(FormatError::LossyConversionBlocked {
+            source_format: source.as_str().to_string(), target_format: target.as_str().to_string(),
+            field: "temperature/top_p/top_k".to_string(),
+            reason: "Claude thinking requires omitting incompatible sampling controls; strict conversion forbids that adjustment".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_request_video_target(
+    source: FormatId,
+    target: FormatId,
+    request: &CanonicalRequest,
+) -> Result<(), FormatError> {
+    if matches!(
+        target,
+        FormatId::GeminiGenerateContent | FormatId::OpenAiChat
+    ) {
+        return Ok(());
+    }
+    if request.messages.iter().flat_map(|message| &message.content).any(|block| matches!(block,
+        CanonicalContentBlock::File { media_type: Some(mime), .. } if mime.starts_with("video/")
+    )) {
+        return Err(FormatError::UnsupportedField {
+            format: source.as_str().to_string(),
+            field: "messages[].content[].video_url".to_string(),
+            reason: format!("{} has no supported video input mapping; select a video-capable endpoint", target.as_str()),
+        });
+    }
+    Ok(())
+}
+
+fn validate_gemini_minimum_thinking_target(
+    source: FormatId,
+    target: FormatId,
+    request: &CanonicalRequest,
+    mapped_model: Option<&str>,
+) -> Result<(), FormatError> {
+    if source == target || target != FormatId::GeminiGenerateContent {
+        return Ok(());
+    }
+    let Some(thinking) = request.thinking.as_ref() else {
+        return Ok(());
+    };
+    let model = mapped_model
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or(&request.model);
+    let effort = crate::protocol::canonical::canonical_openai_reasoning_effort(thinking);
+    let budget = thinking.budget_tokens.or_else(|| {
+        effort
+            .and_then(crate::formats::openai::shared::map_openai_reasoning_effort_to_gemini_budget)
+    });
+    let cannot_disable = budget == Some(0)
+        && crate::formats::shared::model_directives::gemini_model_uses_thinking_level(model);
+    let budget_raised = budget.is_some_and(|budget| {
+        crate::formats::shared::model_directives::gemini_minimum_thinking_budget(model, budget)
+            > budget
+    });
+    if cannot_disable || budget_raised {
+        return lossy_generation_field(
+            source,
+            target,
+            "thinking",
+            "The target Gemini model has a minimum thinking level or budget; strict conversion forbids raising the requested thinking allowance",
+        );
+    }
+    Ok(())
 }
 
 fn validate_runtime_request_conversion(
@@ -293,7 +551,9 @@ fn validate_runtime_request_conversion(
     if source != target && (is_rerank_format(source) || is_rerank_format(target)) {
         return validate_rerank_request_conversion(source, target, request, strict);
     }
-    if request.generation.n.is_some_and(|count| count > 1)
+    validate_request_video_target(source, target, request)?;
+    if strict
+        && request.generation.n.is_some_and(|count| count > 1)
         && matches!(
             target,
             FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact | FormatId::ClaudeMessages
@@ -313,6 +573,8 @@ fn validate_runtime_request_conversion(
     validate_openai_reasoning_effort(source, target, body, mapped_model)?;
     validate_openai_responses_cross_format_input(source, target, body, strict)?;
     if strict {
+        validate_claude_thinking_target(source, target, request, mapped_model)?;
+        validate_gemini_minimum_thinking_target(source, target, request, mapped_model)?;
         validate_openai_responses_runtime_reasoning(source, target, body)?;
     }
     validate_openai_responses_namespace_tools_to_chat(source, target, request, strict)?;
@@ -422,7 +684,7 @@ pub fn parse_response(
     ctx: &FormatContext,
 ) -> Result<CanonicalResponse, FormatError> {
     let source = parse_format(source_format)?;
-    match source {
+    let mut response = match source {
         FormatId::OpenAiChat => openai_chat::response::from(body, ctx),
         FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact => {
             openai_responses::response::from(body, ctx)
@@ -443,7 +705,40 @@ pub fn parse_response(
     }
     .ok_or_else(|| FormatError::ResponseParseFailed {
         format: source.as_str().to_string(),
-    })
+    })?;
+    if source == FormatId::GeminiGenerateContent {
+        let report_context = ctx.report_context_value();
+        for block in response.content.iter_mut().chain(
+            response
+                .outputs
+                .iter_mut()
+                .flat_map(|output| output.content.iter_mut()),
+        ) {
+            match block {
+                CanonicalContentBlock::ToolUse { name, input, .. } => {
+                    *name = crate::formats::openai::namespace::gemini_original_tool_name(
+                        name,
+                        &report_context,
+                    );
+                    crate::provider_compat::gemini_free_objects::restore_gemini_tool_input(
+                        name,
+                        input,
+                        &report_context,
+                    );
+                }
+                CanonicalContentBlock::ToolResult {
+                    name: Some(name), ..
+                } => {
+                    *name = crate::formats::openai::namespace::gemini_original_tool_name(
+                        name,
+                        &report_context,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(response)
 }
 
 pub fn emit_response(
@@ -519,6 +814,16 @@ pub fn convert_response(
     body: &Value,
     ctx: &FormatContext,
 ) -> Result<Value, FormatError> {
+    convert_response_with_report(source_format, target_format, body, ctx)
+        .map(|converted| converted.value)
+}
+
+pub fn convert_response_with_report(
+    source_format: &str,
+    target_format: &str,
+    body: &Value,
+    ctx: &FormatContext,
+) -> Result<Converted<Value>, FormatError> {
     let mut response = parse_response(source_format, body, ctx)?;
     validate_response_conversion(
         source_format,
@@ -527,6 +832,7 @@ pub fn convert_response(
         &response,
         ctx.strict_format_conversion,
     )?;
+    let actions = adapt_canonical_response(source_format, target_format, &mut response, ctx);
     if response.model.trim().is_empty() || response.model == "unknown" {
         if let Some(mapped_model) = ctx
             .mapped_model
@@ -536,7 +842,181 @@ pub fn convert_response(
             response.model = mapped_model.to_string();
         }
     }
-    emit_response_inner(target_format, &response, ctx)
+    let value = emit_response_inner(target_format, &response, ctx)?;
+    let mut report = build_response_conversion_report(source_format, target_format, body, &value);
+    report.response_actions = actions;
+    Ok(Converted { value, report })
+}
+
+pub(crate) fn adapt_canonical_response(
+    source_format: &str,
+    target_format: &str,
+    response: &mut CanonicalResponse,
+    ctx: &FormatContext,
+) -> Vec<ResponseConversionAction> {
+    let mut actions = Vec::new();
+    let report_context = ctx.report_context.as_ref().unwrap_or(&Value::Null);
+    // Bridges may use Responses as an intermediate representation even when
+    // the actual client and provider are native. That is not a conversion opt-in.
+    let actual_native = report_context
+        .get("provider_api_format")
+        .and_then(Value::as_str)
+        .zip(
+            report_context
+                .get("client_api_format")
+                .and_then(Value::as_str),
+        )
+        .is_some_and(|(source, target)| {
+            normalize_known_format(source) == normalize_known_format(target)
+        });
+    if !actual_native
+        && normalize_known_format(source_format) != normalize_known_format(target_format)
+    {
+        if refusal_projection_target(source_format, target_format, ctx.strict_format_conversion) {
+            let first_count = project_known_refusal_blocks(&mut response.content);
+            if first_count > 0 {
+                response.stop_reason = Some(CanonicalStopReason::Refusal);
+            }
+            let mut output_count = 0_u32;
+            for output in &mut response.outputs {
+                let count = project_known_refusal_blocks(&mut output.content);
+                if count > 0 {
+                    output.stop_reason = Some(CanonicalStopReason::Refusal);
+                }
+                output_count = output_count.saturating_add(count);
+            }
+            let count = if response.outputs.is_empty() {
+                first_count
+            } else {
+                output_count
+            };
+            if count > 0 {
+                actions.push(ResponseConversionAction {
+                    rule: ResponseConversionRule::RefusalAsText,
+                    count: count.min(65_535),
+                    lossy: true,
+                });
+            }
+        }
+        if !ctx.strict_format_conversion {
+            crate::provider_compat::reasoning_carry::carry_response(
+                source_format,
+                target_format,
+                response,
+                report_context,
+            );
+            crate::provider_compat::gemini_signature::carry_response(
+                source_format,
+                target_format,
+                response,
+                report_context,
+            );
+        }
+        if crate::provider_compat::tool_args_cr::enabled(
+            &response.model,
+            report_context,
+            ctx.strict_format_conversion,
+        ) {
+            let count = crate::provider_compat::tool_args_cr::repair_response(response);
+            if count > 0 {
+                actions.push(ResponseConversionAction {
+                    rule: ResponseConversionRule::GlmFlashToolArgsCr,
+                    count: count.min(65_535),
+                    lossy: true,
+                });
+            }
+        }
+        if crate::formats::shared::json_fence::requests_json(report_context) {
+            let count = crate::formats::shared::json_fence::unfence_response(response);
+            if count > 0 {
+                actions.push(ResponseConversionAction {
+                    rule: ResponseConversionRule::JsonFenceRemoved,
+                    count: count.min(65_535),
+                    lossy: false,
+                });
+            }
+        }
+    }
+    if !actions.is_empty() {
+        // The source snapshot is only authoritative until canonical content is
+        // adapted. Bridges may emit Responses as their intermediate format.
+        if let Some(aether) = response
+            .extensions
+            .get_mut("aether")
+            .and_then(Value::as_object_mut)
+        {
+            aether.remove("openai_responses_raw_output");
+        }
+    }
+    actions
+}
+
+fn refusal_projection_target(source: &str, target: &str, strict: bool) -> bool {
+    !strict
+        && matches!(
+            FormatId::parse(source),
+            Some(
+                FormatId::OpenAiChat | FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+            )
+        )
+        && matches!(
+            FormatId::parse(target),
+            Some(FormatId::ClaudeMessages | FormatId::GeminiGenerateContent)
+        )
+}
+
+fn project_known_refusal_blocks(blocks: &mut [CanonicalContentBlock]) -> u32 {
+    let mut count = 0_u32;
+    for block in blocks {
+        if let Some(text) =
+            crate::protocol::canonical::canonical_refusal_text(block).map(str::to_owned)
+        {
+            *block = CanonicalContentBlock::Text {
+                text,
+                extensions: Default::default(),
+            };
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Observe the exact converted body; an additional downstream rewrite cannot
+/// be attributed to these rules. The report contains fixed rules/counts only.
+pub fn response_adaptation_report_for_converted_body(
+    source_format: &str,
+    target_format: &str,
+    provider_body: &Value,
+    client_body: &Value,
+    ctx: &FormatContext,
+) -> Option<Value> {
+    let context = ctx.report_context.as_ref().unwrap_or(&Value::Null);
+    let model = provider_body
+        .get("model")
+        .or_else(|| provider_body.get("modelVersion"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if normalize_known_format(source_format) == normalize_known_format(target_format)
+        || (!crate::formats::shared::json_fence::requests_json(context)
+            && !refusal_projection_target(
+                source_format,
+                target_format,
+                ctx.strict_format_conversion,
+            )
+            && !crate::provider_compat::tool_args_cr::enabled(
+                model,
+                context,
+                ctx.strict_format_conversion,
+            ))
+    {
+        return None;
+    }
+    let converted =
+        convert_response_with_report(source_format, target_format, provider_body, ctx).ok()?;
+    if converted.value != *client_body || converted.report.response_actions.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({"schema_version":1,"actions":converted.report.response_actions}))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,6 +1040,26 @@ fn parse_format(format: &str) -> Result<FormatId, FormatError> {
     FormatId::parse(format).ok_or_else(|| FormatError::UnsupportedFormat(format.to_string()))
 }
 
+fn validate_json_value_target(
+    source_format: &str,
+    target: FormatId,
+    request: &CanonicalRequest,
+) -> Result<(), FormatError> {
+    if target != FormatId::GeminiGenerateContent
+        && request
+            .response_format
+            .as_ref()
+            .is_some_and(|format| format.format_type == "json_value")
+    {
+        return Err(FormatError::LossyConversionBlocked {
+            source_format: source_format.into(), target_format: target.as_str().into(),
+            field: "generationConfig.responseMimeType".into(),
+            reason: "The target cannot enforce arbitrary JSON values natively; strict conversion forbids replacing that requirement with an instruction".into(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_request_conversion(
     source_format: &str,
     target_format: &str,
@@ -569,6 +1069,34 @@ fn validate_request_conversion(
 ) -> Result<(), FormatError> {
     let source = parse_format(source_format)?;
     let target = parse_format(target_format)?;
+    validate_request_video_target(source, target, request)?;
+    validate_claude_thinking_target(source, target, request, mapped_model)?;
+    validate_gemini_minimum_thinking_target(source, target, request, mapped_model)?;
+    validate_json_value_target(source.as_str(), target, request)?;
+    if target == FormatId::ClaudeMessages && request.messages.iter().flat_map(|message| &message.content).any(|block| {
+        matches!(block, CanonicalContentBlock::ToolUse { name, .. } if name.trim().is_empty())
+    }) {
+        return Err(FormatError::LossyConversionBlocked {
+            source_format: source.as_str().into(), target_format: target.as_str().into(),
+            field: "messages[].tool_calls[].name".into(),
+            reason: "Claude requires removing nameless historical calls and their results; strict conversion forbids that repair".into(),
+        });
+    }
+    if target == FormatId::ClaudeMessages
+        && request.tools.iter().any(|tool| {
+            tool.parameters.as_ref().is_some_and(|schema| {
+                ["oneOf", "anyOf", "allOf"]
+                    .iter()
+                    .any(|key| schema.get(*key).is_some())
+            })
+        })
+    {
+        return Err(FormatError::LossyConversionBlocked {
+            source_format: source.as_str().into(), target_format: target.as_str().into(),
+            field: "tools[].parameters".into(),
+            reason: "Claude requires folding root unions to an object; strict conversion forbids relaxing the schema".into(),
+        });
+    }
     validate_gemini_mixed_tool_model(source, target, request, mapped_model)?;
     validate_openai_prompt_cache_contract(source, body, mapped_model)?;
     validate_openai_reasoning_effort(source, target, body, mapped_model)?;
@@ -645,6 +1173,11 @@ fn validate_openai_responses_cross_format_input(
         FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
     ) {
         return Ok(());
+    }
+    if let Some((field, reason)) =
+        crate::provider_compat::tool_search::unsupported_cross_format_field(body)
+    {
+        return openai_responses_lossy_input(source, target, field, reason);
     }
     if body
         .get("multi_agent")
@@ -785,9 +1318,78 @@ fn validate_response_conversion(
         return Ok(());
     }
 
+    if matches!(
+        source,
+        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) && !matches!(
+        target,
+        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+    ) {
+        for (index, item) in body
+            .get("output")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(kind) =
+                crate::provider_compat::tool_search::unsupported_response_item(item, true)
+            {
+                return openai_responses_lossy_response(
+                    source,
+                    target,
+                    &format!("output[{index}].type"),
+                    &format!(
+                        "target format cannot represent native {kind} requiring client execution or unfinished search semantics"
+                    ),
+                );
+            }
+        }
+    }
     validate_source_response_stop_enums(source, target, body, strict)?;
     if !strict {
         return Ok(());
+    }
+    for block in response.content.iter().chain(
+        response
+            .outputs
+            .iter()
+            .flat_map(|output| output.content.iter()),
+    ) {
+        if target == FormatId::ClaudeMessages && matches!(block,
+            CanonicalContentBlock::Text { extensions, .. } if extensions.get("aether")
+                .and_then(|value| value.get("synthetic_claude_citations")).and_then(Value::as_bool) == Some(true)) {
+            return Err(FormatError::LossyConversionBlocked {
+                source_format: source.as_str().into(), target_format: target.as_str().into(),
+                field: "citations.encrypted_index".into(),
+                reason: "A foreign citation has no native Claude sealed pointer; strict conversion forbids an empty compatibility placeholder".into(),
+            });
+        }
+        let cannot_preserve_signature = match block {
+            CanonicalContentBlock::Text { extensions, .. } => {
+                target != FormatId::GeminiGenerateContent
+                    && crate::provider_compat::gemini_signature::extension_signature(extensions)
+                        .is_some()
+            }
+            CanonicalContentBlock::ToolUse { extensions, .. } => {
+                target == FormatId::ClaudeMessages
+                    && crate::provider_compat::gemini_signature::extension_signature(extensions)
+                        .is_some()
+            }
+            CanonicalContentBlock::Thinking {
+                signature,
+                extensions,
+                ..
+            } => {
+                target == FormatId::ClaudeMessages
+                    && extensions.contains_key("gemini")
+                    && signature.as_ref().is_some_and(|s| !s.is_empty())
+            }
+            _ => false,
+        };
+        if cannot_preserve_signature {
+            return Err(FormatError::LossyConversionBlocked { source_format:source.as_str().into(), target_format:target.as_str().into(), field:"thoughtSignature".into(), reason:"The target cannot preserve this Gemini signature natively; strict conversion forbids an opaque reference or signature omission".into() });
+        }
     }
     validate_response_content_has_no_unknown_blocks(source, target, response)?;
     validate_openai_responses_cross_format_response_extensions(source, target, response)?;
@@ -1088,6 +1690,7 @@ fn validate_response_content_has_no_unknown_blocks(
     ) {
         if let CanonicalContentBlock::Unknown { raw_type, .. } = block {
             if raw_type == "refusal"
+                && crate::protocol::canonical::canonical_refusal_text(block).is_some()
                 && matches!(
                     target,
                     FormatId::OpenAiChat
@@ -1132,7 +1735,7 @@ fn validate_known_standard_request_root_fields(
     Ok(())
 }
 
-fn standard_request_root_field_is_audited(source: FormatId, key: &str) -> bool {
+pub(crate) fn standard_request_root_field_is_audited(source: FormatId, key: &str) -> bool {
     match source {
         FormatId::OpenAiChat => matches!(
             key,
@@ -1660,6 +2263,15 @@ fn validate_request_content_has_no_unknown_blocks(
     for message in &request.messages {
         for block in &message.content {
             if let CanonicalContentBlock::Unknown { raw_type, .. } = block {
+                if source == FormatId::OpenAiChat
+                    && matches!(
+                        target,
+                        FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact
+                    )
+                    && crate::protocol::canonical::canonical_refusal_text(block).is_some()
+                {
+                    continue;
+                }
                 return Err(FormatError::LossyConversionBlocked {
                     source_format: source.as_str().to_string(),
                     target_format: target.as_str().to_string(),
@@ -2079,6 +2691,7 @@ fn validate_claude_response_stop_reason(body: &Value, strict: bool) -> Result<()
             raw,
             "end_turn"
                 | "max_tokens"
+                | "model_context_window_exceeded"
                 | "stop_sequence"
                 | "tool_use"
                 | "pause_turn"
@@ -3408,6 +4021,55 @@ fn build_request_conversion_report(
     let target = output.as_object();
     if let Some(source) = source {
         for key in source.keys() {
+            if key == "prompt_cache_key"
+                && normalize_known_format(target_format) == Some(FormatId::ClaudeMessages)
+                && matches!(
+                    normalize_known_format(source_format),
+                    Some(
+                        FormatId::OpenAiChat
+                            | FormatId::OpenAiResponses
+                            | FormatId::OpenAiResponsesCompact
+                    )
+                )
+                && !target.is_some_and(|target| target.contains_key(key))
+            {
+                report.record(
+                    key.clone(),
+                    ConversionFieldStatus::Dropped,
+                    Some("OpenAI prompt_cache_key is a routing key, not a Claude cache_control declaration".into()),
+                );
+                continue;
+            }
+            if key == "include"
+                && matches!(
+                    normalize_known_format(source_format),
+                    Some(FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact)
+                )
+                && normalize_known_format(target_format) == Some(FormatId::OpenAiChat)
+                && !target.is_some_and(|target| target.contains_key(key))
+            {
+                report.record(key.clone(), ConversionFieldStatus::Dropped,
+                    Some("Responses include has no Chat request equivalent; omitted during conversion".to_string()));
+                continue;
+            }
+            if matches!(
+                key.as_str(),
+                "access_programs" | "include" | "stream_options"
+            ) && matches!(
+                normalize_known_format(source_format),
+                Some(FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact)
+            ) && !target.is_some_and(|target| target.contains_key(key))
+            {
+                report.record(
+                    key.clone(),
+                    ConversionFieldStatus::Dropped,
+                    Some(
+                        "Responses backend or transport field is absent from the emitted request"
+                            .into(),
+                    ),
+                );
+                continue;
+            }
             let status = if target.is_some_and(|target| target.contains_key(key)) {
                 ConversionFieldStatus::Native
             } else if request_field_has_known_mapping(source_format, target_format, key.as_str()) {
@@ -3646,10 +4308,1064 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        convert_request, convert_request_pure, convert_request_pure_with_context, convert_response,
-        convert_response_pure, FormatContext, FormatError,
+        FormatContext, FormatError, convert_request, convert_request_pure,
+        convert_request_pure_with_context, convert_response, convert_response_pure,
     };
     use crate::formats::id::FormatId;
+
+    #[test]
+    fn round13_chat_refusal_response_has_native_or_explicit_lossy_projection() {
+        let body = json!({"id":"r","model":"m","choices":[{"index":0,
+            "message":{"role":"assistant","content":"prefix","refusal":"cannot comply"},"finish_reason":"stop"}]});
+        for strict in [false, true] {
+            let ctx = FormatContext {
+                strict_format_conversion: strict,
+                ..Default::default()
+            };
+            let result = convert_response("openai:chat", "openai:responses", &body, &ctx).unwrap();
+            assert!(
+                result["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|item| item["content"].as_array())
+                    .flatten()
+                    .any(|part| part["type"] == "refusal" && part["refusal"] == "cannot comply")
+            );
+        }
+        for target in ["claude:messages", "gemini:generate_content"] {
+            let result = super::convert_response_with_report(
+                "openai:chat",
+                target,
+                &body,
+                &FormatContext::default(),
+            )
+            .unwrap();
+            let report = serde_json::to_value(&result.report).unwrap();
+            assert!(
+                report["response_actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|action| action["rule"] == "refusal_as_text" && action["lossy"] == true)
+            );
+            if target == "claude:messages" {
+                assert_eq!(result.value["stop_reason"], "refusal");
+                assert_eq!(
+                    result.value["content"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<String>(),
+                    "prefixcannot comply"
+                );
+            } else {
+                assert_eq!(result.value["candidates"][0]["finishReason"], "SAFETY");
+                assert_eq!(
+                    result.value["candidates"][0]["content"]["parts"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<String>(),
+                    "prefixcannot comply"
+                );
+            }
+            assert!(convert_response_pure("openai:chat", target, &body).is_err());
+            assert!(
+                convert_response(
+                    "openai:chat",
+                    target,
+                    &body,
+                    &FormatContext {
+                        strict_format_conversion: true,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn round13_chat_refusal_history_projects_only_at_runtime_with_loss_report() {
+        let body = json!({"model":"m","messages":[{"role":"assistant","content":null,"refusal":"cannot comply"},{"role":"user","content":"next"}]});
+        let responses = convert_request_pure("openai:chat", "openai:responses", &body)
+            .unwrap()
+            .value;
+        assert_eq!(responses["input"][0]["content"][0]["type"], "refusal");
+        assert_eq!(
+            responses["input"][0]["content"][0]["refusal"],
+            "cannot comply"
+        );
+        for target in ["claude:messages", "gemini:generate_content"] {
+            let result = super::convert_request_with_report(
+                "openai:chat",
+                target,
+                &body,
+                &FormatContext::default(),
+            )
+            .unwrap();
+            let report = serde_json::to_value(&result.report).unwrap();
+            assert!(
+                report["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|action| action["rule"] == "refusal_as_text" && action["lossy"] == true)
+            );
+            let parsed = super::parse_request_pure(target, &result.value).unwrap();
+            let assistants = parsed
+                .messages
+                .iter()
+                .filter(|message| message.role == crate::CanonicalRole::Assistant)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                assistants.len(),
+                1,
+                "{target}: preserve the source assistant turn"
+            );
+            let actual = assistants[0]
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    crate::CanonicalContentBlock::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(actual, "cannot comply");
+            assert!(convert_request_pure("openai:chat", target, &body).is_err());
+            assert!(
+                convert_request(
+                    "openai:chat",
+                    target,
+                    &body,
+                    &FormatContext {
+                        strict_format_conversion: true,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+
+    fn round12_transport_request(source: &str) -> serde_json::Value {
+        if source == "openai:chat" {
+            json!({"model":"source-model","messages":[{"role":"user","content":"hello"}],"max_tokens":32})
+        } else {
+            json!({"model":"source-model","input":[{"role":"user","content":"hello"}],"max_output_tokens":32})
+        }
+    }
+
+    #[test]
+    fn round12_runtime_boolean_stream_uses_explicit_transport_context_in_strict_conversion() {
+        for source in ["openai:chat", "openai:responses"] {
+            for client_stream in [false, true] {
+                for upstream_stream in [false, true] {
+                    let mut request = round12_transport_request(source);
+                    request["stream"] = json!(client_stream);
+                    let context = FormatContext::default()
+                        .with_mapped_model("claude-target")
+                        .with_upstream_stream(upstream_stream);
+                    let loose =
+                        convert_request(source, "claude:messages", &request, &context).unwrap();
+                    let strict = convert_request(source, "claude:messages", &request,
+                        &context.with_strict_format_conversion(true))
+                        .expect("a boolean transport control already handled by the explicit upstream plan is not a model capability loss");
+                    // Permissive conversion can add native prompt-cache
+                    // breakpoints. Compare transport and message semantics,
+                    // not that intentionally different cache representation.
+                    for (mode, converted) in [("strict", &strict), ("loose", &loose)] {
+                        assert_eq!(
+                            converted.get("stream"),
+                            upstream_stream.then_some(&json!(true)),
+                            "{source}/{mode}: client={client_stream}, upstream={upstream_stream}"
+                        );
+                        assert_eq!(converted["model"], "claude-target");
+                        assert_eq!(converted["max_tokens"], 32);
+                        let messages = converted["messages"].as_array().unwrap();
+                        assert_eq!(messages.len(), 1);
+                        assert_eq!(messages[0]["role"], "user");
+                        let content = &messages[0]["content"];
+                        let text = if let Some(text) = content.as_str() {
+                            text.to_owned()
+                        } else {
+                            let parts = content.as_array().unwrap();
+                            assert!(parts.iter().all(|part| part["type"] == "text"));
+                            parts
+                                .iter()
+                                .map(|part| part["text"].as_str().unwrap())
+                                .collect::<String>()
+                        };
+                        assert_eq!(text, "hello");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round12_stream_audit_keeps_invalid_fields_and_pure_conversion_protected() {
+        let strict = FormatContext::default()
+            .with_upstream_stream(true)
+            .with_strict_format_conversion(true);
+        for source in ["openai:chat", "openai:responses"] {
+            for invalid in [
+                json!("true"),
+                json!(1),
+                json!({"enabled":true}),
+                json!([]),
+                json!(null),
+            ] {
+                let mut request = round12_transport_request(source);
+                request["stream"] = invalid;
+                assert!(
+                    convert_request(source, "claude:messages", &request, &strict).is_err(),
+                    "a non-boolean source stream must not be admitted by a key-only allowlist"
+                );
+            }
+            let mut unknown = round12_transport_request(source);
+            unknown["unknown_transport_field"] = json!(true);
+            assert!(
+                matches!(convert_request(source, "claude:messages", &unknown, &strict),
+                Err(FormatError::UnauditedField { field, .. }) if field == "unknown_transport_field")
+            );
+            let mut nested = round12_transport_request(source);
+            nested["stream"] = json!(true);
+            nested[if source == "openai:chat" {
+                "messages"
+            } else {
+                "input"
+            }][0]["stream"] = json!(true);
+            assert!(
+                convert_request(source, "claude:messages", &nested, &strict).is_err(),
+                "a nested field with the same name is not the root transport control"
+            );
+            let mut native_stream = round12_transport_request(source);
+            native_stream["stream"] = json!(true);
+            assert!(
+                convert_request_pure_with_context(
+                    source,
+                    "claude:messages",
+                    &native_stream,
+                    &strict
+                )
+                .is_err(),
+                "the pure converter clears runtime transport edits and cannot silently drop a true stream flag"
+            );
+        }
+    }
+
+    #[test]
+    fn round12_claude_context_window_is_known_without_relaxing_unknown_stop_policy() {
+        let body = json!({"id":"round12","type":"message","role":"assistant","model":"claude",
+            "content":[{"type":"text","text":"partial"}],"stop_reason":"model_context_window_exceeded",
+            "usage":{"input_tokens":7,"output_tokens":3}});
+        for strict in [false, true] {
+            super::validate_claude_response_stop_reason(&body, strict)
+                .expect("the native context-window limit is a known Claude stop reason");
+            let ctx = FormatContext::default().with_strict_format_conversion(strict);
+            let chat = convert_response("claude:messages", "openai:chat", &body, &ctx).unwrap();
+            assert_eq!(chat["choices"][0]["finish_reason"], "length");
+            assert_eq!(chat["choices"][0]["message"]["content"], "partial");
+            let mut unknown = body.clone();
+            unknown["stop_reason"] = json!("future_stop_reason");
+            let result = convert_response("claude:messages", "openai:chat", &unknown, &ctx);
+            if strict {
+                assert!(
+                    matches!(result, Err(FormatError::InvalidEnumValue { field, .. }) if field == "stop_reason")
+                );
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "keep the existing permissive unknown-stop policy"
+                );
+            }
+            let mut malformed = body.clone();
+            malformed["stop_reason"] = json!(17);
+            assert!(
+                matches!(super::validate_claude_response_stop_reason(&malformed, strict),
+                Err(FormatError::InvalidTargetField { field, .. }) if field == "stop_reason")
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_responses_loads_additional_tools_from_history_for_direct_targets() {
+        let body = json!({"input":[
+            {"role":"user","content":"find a tool"},
+            {"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}]},
+            {"type":"function_call","call_id":"c","name":"lookup","arguments":"{\"q\":\"x\"}"},
+            {"type":"function_call_output","call_id":"c","output":"found"}
+        ]});
+        for source in ["openai:responses", "openai:responses:compact"] {
+            for target in ["openai:chat", "claude:messages", "gemini:generate_content"] {
+                let converted =
+                    convert_request(source, target, &body, &FormatContext::default()).unwrap();
+                let schema = match target {
+                    "openai:chat" => &converted["tools"][0]["function"]["parameters"],
+                    "claude:messages" => &converted["tools"][0]["input_schema"],
+                    _ => &converted["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"],
+                };
+                assert_eq!(
+                    schema["properties"]["q"]["type"], "string",
+                    "{target}: {converted}"
+                );
+                assert_eq!(schema["required"], json!(["q"]));
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_responses_history_namespaces_reach_direct_targets_and_restore_calls() {
+        let body = json!({"input":[
+            {"role":"user","content":"find a tool"},
+            {"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"library","description":"Library tools","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}]},
+            {"type":"function_call","call_id":"c","namespace":"library","name":"lookup","arguments":"{\"q\":\"x\"}"},
+            {"type":"function_call_output","call_id":"c","output":"found"}
+        ],"tool_choice":{"type":"function","namespace":"library","name":"lookup"}});
+        let ctx =
+            FormatContext::default().with_report_context(json!({"original_request_body":body}));
+        for target in ["claude:messages", "gemini:generate_content"] {
+            let converted = convert_request("openai:responses", target, &body, &ctx).unwrap();
+            let (declared, choice, called) = if target == "claude:messages" {
+                (
+                    &converted["tools"][0]["name"],
+                    &converted["tool_choice"]["name"],
+                    &converted["messages"][1]["content"][0]["name"],
+                )
+            } else {
+                (
+                    &converted["tools"][0]["functionDeclarations"][0]["name"],
+                    &converted["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0],
+                    &converted["contents"][1]["parts"][0]["functionCall"]["name"],
+                )
+            };
+            assert!(declared.as_str().is_some_and(|name| name != "library"));
+            assert_eq!(choice, declared, "{target}: {converted}");
+            assert_eq!(called, declared, "{target}: {converted}");
+            let response = if target == "claude:messages" {
+                json!({"id":"reply","type":"message","role":"assistant","model":"m","content":[{"type":"tool_use","id":"c2","name":declared,"input":{"q":"y"}}],"stop_reason":"tool_use"})
+            } else {
+                json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"c2","name":declared,"args":{"q":"y"}}}]},"finishReason":"STOP"}]})
+            };
+            let restored = convert_response(target, "openai:responses", &response, &ctx).unwrap();
+            let call = restored["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "function_call")
+                .unwrap();
+            assert_eq!(call["name"], "lookup");
+            assert_eq!(call["namespace"], "library");
+        }
+    }
+
+    #[test]
+    fn gemini_tool_followup_projects_json_results_as_chat_text_and_preserves_responses_history() {
+        let result =
+            json!({"value":"echo-live-927","nested":{"list":[1,true,null,{"quoted":"a\"b"}]}});
+        let body = json!({
+            "contents":[
+                {"role":"model","parts":[{"functionCall":{"id":"call_echo","name":"echo","args":{"value":"echo-live-927"}}}]},
+                {"role":"user","parts":[{"functionResponse":{"id":"call_echo","name":"echo","response":result}}]}
+            ]
+        });
+        let ctx = FormatContext::default();
+        let chat = convert_request("gemini:generate_content", "openai:chat", &body, &ctx).unwrap();
+        let tool = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        assert_eq!(tool["tool_call_id"], "call_echo");
+        let text = tool["content"]
+            .as_str()
+            .expect("Gemini JSON tool result must be Chat text, not an object");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(text).unwrap(),
+            result
+        );
+        for response in [
+            convert_request("gemini:generate_content", "openai:responses", &body, &ctx).unwrap(),
+            convert_request("openai:chat", "openai:responses", &chat, &ctx).unwrap(),
+        ] {
+            let item = response["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "function_call_output")
+                .unwrap();
+            assert_eq!(item["call_id"], "call_echo");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(item["output"].as_str().unwrap())
+                    .unwrap(),
+                result
+            );
+        }
+        for result in [
+            json!([1, true, {"value":2}]),
+            json!([{"type":"text","text":"JSON data, not content parts"}]),
+            json!(42),
+            json!(false),
+        ] {
+            let mut structured = body.clone();
+            structured["contents"][1]["parts"][0]["functionResponse"]["response"] =
+                json!({"result":result});
+            let chat = convert_request("gemini:generate_content", "openai:chat", &structured, &ctx)
+                .unwrap();
+            let tool = chat["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "tool")
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(tool["content"].as_str().unwrap())
+                    .unwrap(),
+                result
+            );
+            let projections = vec![
+                convert_request("openai:chat", "openai:responses", &chat, &ctx).unwrap(),
+                convert_request(
+                    "gemini:generate_content",
+                    "openai:responses",
+                    &structured,
+                    &ctx,
+                )
+                .unwrap(),
+            ];
+            for responses in projections {
+                let output = responses["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "function_call_output")
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(output["output"].as_str().unwrap())
+                        .unwrap(),
+                    result
+                );
+            }
+        }
+        for content in [
+            json!("literal text"),
+            json!([{"type":"text","text":"part text"}]),
+            json!({"ok":true}),
+        ] {
+            let native = json!({"model":"m","messages":[
+                {"role":"assistant","content":null,"tool_calls":[{"id":"call_echo","type":"function","function":{"name":"echo","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call_echo","content":content}
+            ]});
+            let projected = convert_request("openai:chat", "openai:chat", &native, &ctx).unwrap();
+            assert_eq!(projected["messages"][1]["content"], content);
+        }
+    }
+
+    fn round9_gemini_tool_history(function_response: serde_json::Value) -> serde_json::Value {
+        json!({"tools":[{"functionDeclarations":[{"name":"plot","parameters":{"type":"OBJECT","properties":{}}}]}],"contents":[
+            {"role":"model","parts":[{"functionCall":{"id":"call_plot","name":"plot","args":{}}}]},
+            {"role":"user","parts":[{"functionResponse":function_response}]}
+        ]})
+    }
+
+    fn round9_claude_tool_result(body: &serde_json::Value) -> &serde_json::Value {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .find(|block| block["type"] == "tool_result")
+            .expect("a user tool result must retain the original call association")
+    }
+
+    #[test]
+    fn round9_gemini_tool_result_keeps_result_siblings_for_every_text_target() {
+        let result = json!({"result":{"count":1},"warnings":["partial"],"cursor":"next"});
+        let source =
+            round9_gemini_tool_history(json!({"id":"call_plot","name":"plot","response":result}));
+        for target in ["openai:chat", "openai:responses", "claude:messages"] {
+            let converted = convert_request(
+                "gemini:generate_content",
+                target,
+                &source,
+                &FormatContext::default(),
+            )
+            .unwrap();
+            let text = if target == "openai:chat" {
+                let tool = converted["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["role"] == "tool")
+                    .unwrap();
+                assert_eq!(tool["tool_call_id"], "call_plot");
+                tool["content"].as_str().unwrap()
+            } else if target == "openai:responses" {
+                let tool = converted["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "function_call_output")
+                    .unwrap();
+                assert_eq!(tool["call_id"], "call_plot");
+                tool["output"].as_str().unwrap()
+            } else {
+                let tool = round9_claude_tool_result(&converted);
+                assert_eq!(tool["tool_use_id"], "call_plot");
+                tool["content"].as_str().unwrap()
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(text).unwrap(),
+                result,
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn round9_gemini_native_tool_result_media_stays_inside_the_associated_result() {
+        let result = json!({"result":{"image":{"$ref":"plot"}},"warnings":["partial"]});
+        let source = round9_gemini_tool_history(
+            json!({"id":"call_plot","name":"plot","response":result,
+            "parts":[{"inlineData":{"mimeType":"image/png","data":"aW1hZ2U=","displayName":"plot"}}]}),
+        );
+        let converted = convert_request(
+            "gemini:generate_content",
+            "claude:messages",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        let tool = round9_claude_tool_result(&converted);
+        assert_eq!(tool["tool_use_id"], "call_plot");
+        let content = tool["content"]
+            .as_array()
+            .expect("native media belongs in the tool result content, not JSON text");
+        let business_texts = content
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .collect::<Vec<_>>();
+        assert!(business_texts.contains(&result));
+        let images = content
+            .iter()
+            .filter(|block| block["type"] == "image")
+            .collect::<Vec<_>>();
+        assert_eq!(images.len(), 1);
+        assert_eq!(
+            images[0],
+            &json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2U="}})
+        );
+    }
+
+    #[test]
+    fn round9_claude_tool_result_media_uses_gemini_native_function_response_parts() {
+        let source = json!({"model":"claude","max_tokens":64,"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"call_plot","name":"plot","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_plot","content":[
+                {"type":"text","text":"A chart was produced."},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2U="}}
+            ]}]}
+        ]});
+        let converted = convert_request(
+            "claude:messages",
+            "gemini:generate_content",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        let result = converted["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|content| content["parts"].as_array().unwrap())
+            .find_map(|part| part.get("functionResponse"))
+            .unwrap();
+        assert_eq!(result["id"], "call_plot");
+        assert_eq!(result["name"], "plot");
+        assert_eq!(
+            result["response"],
+            json!({"result":"A chart was produced."})
+        );
+        assert_eq!(
+            result["parts"],
+            json!([{"inlineData":{"mimeType":"image/png","data":"aW1hZ2U="}}])
+        );
+    }
+
+    #[test]
+    fn round9_gemini_tool_result_wrapper_and_business_media_names_are_not_confused() {
+        for (response, expected, is_error) in [
+            (
+                json!({"result":"legacy result"}),
+                json!("legacy result"),
+                false,
+            ),
+            (json!({"output":"CLI output"}), json!("CLI output"), false),
+            (json!({"error":"failed"}), json!("failed"), true),
+            (
+                json!({"error":"field value","other":1}),
+                json!({"error":"field value","other":1}),
+                false,
+            ),
+            (
+                json!({"result":1,"inlineData":{"data":"business"},"parts":[{"fileData":"business"}]}),
+                json!({"result":1,"inlineData":{"data":"business"},"parts":[{"fileData":"business"}]}),
+                false,
+            ),
+            (
+                json!({"result":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"business"}}]}),
+                json!([{"type":"image","source":{"type":"base64","media_type":"image/png","data":"business"}}]),
+                false,
+            ),
+        ] {
+            let source = round9_gemini_tool_history(
+                json!({"id":"call_plot","name":"plot","response":response}),
+            );
+            let converted = convert_request(
+                "gemini:generate_content",
+                "claude:messages",
+                &source,
+                &FormatContext::default(),
+            )
+            .unwrap();
+            let tool = round9_claude_tool_result(&converted);
+            assert_eq!(
+                tool["is_error"].as_bool().unwrap_or(false),
+                is_error,
+                "{response}"
+            );
+            let text = tool["content"]
+                .as_str()
+                .expect("business JSON must never become native image content");
+            let actual = if expected.is_string() {
+                json!(text)
+            } else {
+                serde_json::from_str(text).unwrap()
+            };
+            assert_eq!(actual, expected, "{response}");
+        }
+    }
+
+    #[test]
+    fn round9_gemini_model_function_response_splits_only_the_result_role() {
+        let source = json!({"contents":[
+            {"role":"user","parts":[{"text":"start"}]},
+            {"role":"model","parts":[{"functionCall":{"id":"call_plot","name":"plot","args":{}}}]},
+            {"role":"model","parts":[{"text":"before"},{"functionResponse":{"id":"call_plot","name":"plot","response":{"result":"done"}}},{"text":"after"}]}
+        ]});
+        let converted = convert_request(
+            "gemini:generate_content",
+            "claude:messages",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        let roles = messages
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
+        assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+        assert_eq!(messages[1]["content"][0]["id"], "call_plot");
+        assert_eq!(
+            messages[1]["content"][1],
+            json!({"type":"text","text":"before"})
+        );
+        assert_eq!(round9_claude_tool_result(&converted)["content"], "done");
+        assert_eq!(
+            round9_claude_tool_result(&converted)["tool_use_id"],
+            "call_plot"
+        );
+        assert_eq!(messages[3]["content"], "after");
+
+        let native = convert_request(
+            "gemini:generate_content",
+            "gemini:generate_content",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        let content = native["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|content| {
+                content["parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|part| part.get("functionResponse").is_some())
+            })
+            .unwrap();
+        assert_eq!(content["role"], "model");
+        let parts = content["parts"].as_array().unwrap();
+        let result_index = parts
+            .iter()
+            .position(|part| part.get("functionResponse").is_some())
+            .unwrap();
+        assert_eq!(parts[result_index - 1]["text"], "before");
+        assert_eq!(parts[result_index + 1]["text"], "after");
+    }
+
+    #[test]
+    fn round9_named_tool_media_keeps_reference_labels_and_native_payload() {
+        let response =
+            json!({"first":{"$ref":"plot"},"second":{"$ref":"remote"},"parts":"business"});
+        let native_result = json!({"id":"call_plot","name":"plot","response":response,"parts":[
+            {"inlineData":{"mimeType":"image/png","data":"aW1hZ2U=","displayName":"plot"}},
+            {"fileData":{"mimeType":"image/jpeg","fileUri":"https://example.invalid/remote.jpg","displayName":"remote"}}
+        ]});
+        let source = round9_gemini_tool_history(native_result.clone());
+        for strict in [false, true] {
+            let context = FormatContext::default().with_strict_format_conversion(strict);
+            let native = convert_request(
+                "gemini:generate_content",
+                "gemini:generate_content",
+                &source,
+                &context,
+            )
+            .unwrap();
+            let actual = native["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|content| content["parts"].as_array().unwrap())
+                .find_map(|part| part.get("functionResponse"))
+                .unwrap();
+            assert_eq!(actual, &native_result);
+            for target in ["claude:messages", "openai:chat", "openai:responses"] {
+                let converted =
+                    convert_request("gemini:generate_content", target, &source, &context)
+                        .unwrap_or_else(|error| panic!("{target}; strict={strict}: {error}"));
+                let (parts, image_type) = if target == "claude:messages" {
+                    let tool = round9_claude_tool_result(&converted);
+                    assert_eq!(tool["tool_use_id"], "call_plot");
+                    (tool["content"].as_array().unwrap(), "image")
+                } else if target == "openai:chat" {
+                    let tool = converted["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| item["role"] == "tool")
+                        .unwrap();
+                    assert_eq!(tool["tool_call_id"], "call_plot");
+                    (tool["content"].as_array().unwrap(), "image_url")
+                } else {
+                    let tool = converted["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| item["type"] == "function_call_output")
+                        .unwrap();
+                    assert_eq!(tool["call_id"], "call_plot");
+                    (tool["output"].as_array().unwrap(), "input_image")
+                };
+                assert!(
+                    parts
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .any(|text| serde_json::from_str::<serde_json::Value>(text)
+                            .ok()
+                            .as_ref()
+                            == Some(&response))
+                );
+                let media = parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, part)| part["type"] == image_type)
+                    .collect::<Vec<_>>();
+                assert_eq!(media.len(), 2, "{target}; strict={strict}");
+                for ((index, _), name) in media.iter().zip(["plot", "remote"]) {
+                    assert!(*index > 0);
+                    assert_eq!(parts[*index - 1]["text"], format!("[Attachment: {name}]"));
+                }
+                let encoded = serde_json::to_string(parts).unwrap();
+                assert!(encoded.contains("aW1hZ2U="));
+                assert!(encoded.contains("https://example.invalid/remote.jpg"));
+            }
+        }
+    }
+
+    #[test]
+    fn round9_tool_media_rejects_unsupported_audio_and_invalid_containers() {
+        for strict in [false, true] {
+            let context = FormatContext::default().with_strict_format_conversion(strict);
+            let source = round9_gemini_tool_history(
+                json!({"id":"call_plot","name":"plot","response":{"result":"audio"},
+                "parts":[{"inlineData":{"mimeType":"audio/wav","data":"AQID"}}]}),
+            );
+            for target in ["claude:messages", "openai:responses"] {
+                assert!(
+                    convert_request("gemini:generate_content", target, &source, &context).is_err(),
+                    "unsupported audio cannot silently become JSON text: {target}; strict={strict}"
+                );
+            }
+            let native = convert_request(
+                "gemini:generate_content",
+                "gemini:generate_content",
+                &source,
+                &context,
+            )
+            .unwrap();
+            assert!(
+                serde_json::to_string(&native)
+                    .unwrap()
+                    .contains("audio/wav")
+            );
+            for invalid in [
+                json!({"inlineData":{"mimeType":"image/png","data":"AQID"},"text":"not a FunctionResponsePart"}),
+                json!({"inlineData":{"mimeType":"image/png","data":"AQID"},"fileData":{"mimeType":"image/png","fileUri":"https://example.invalid/image.png"}}),
+                json!({"text":"not a native function response media part"}),
+            ] {
+                let invalid = round9_gemini_tool_history(
+                    json!({"id":"call_plot","name":"plot","response":{"result":"bad"},"parts":[invalid]}),
+                );
+                for target in ["openai:chat", "claude:messages", "openai:responses"] {
+                    assert!(
+                        convert_request("gemini:generate_content", target, &invalid, &context)
+                            .is_err(),
+                        "{target}"
+                    );
+                }
+            }
+        }
+        let invalid_claude = json!({"model":"claude","max_tokens":32,"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"call_plot","name":"plot","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_plot","content":[{"type":"image","source":{"type":"unsupported","data":"AQID"}}]}]}
+        ]});
+        assert!(
+            convert_request(
+                "claude:messages",
+                "gemini:generate_content",
+                &invalid_claude,
+                &FormatContext::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn round9_native_pdf_tool_result_uses_target_document_and_file_blocks() {
+        let source = round9_gemini_tool_history(
+            json!({"id":"call_plot","name":"plot","response":{"result":"PDF"},
+            "parts":[{"inlineData":{"mimeType":"application/pdf","data":"JVBERg==","displayName":"report"}}]}),
+        );
+        let claude = convert_request(
+            "gemini:generate_content",
+            "claude:messages",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        let content = round9_claude_tool_result(&claude)["content"]
+            .as_array()
+            .unwrap();
+        let document = content
+            .iter()
+            .find(|part| part["type"] == "document")
+            .unwrap();
+        assert_eq!(
+            document["source"],
+            json!({"type":"base64","media_type":"application/pdf","data":"JVBERg=="})
+        );
+        let responses = convert_request(
+            "gemini:generate_content",
+            "openai:responses",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        let output = responses["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap();
+        let file = output["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["type"] == "input_file")
+            .unwrap();
+        assert_eq!(file["file_data"], "data:application/pdf;base64,JVBERg==");
+    }
+
+    #[test]
+    fn round9_gemini_tool_media_processing_metadata_stays_native_or_refuses_conversion() {
+        for (key, value) in [
+            ("videoMetadata", json!({"startOffset":"1s"})),
+            ("documentMetadata", json!({"startPage":1})),
+            ("spreadsheetMetadata", json!({"sheetName":"first"})),
+            ("audioMetadata", json!({"startOffset":"1s"})),
+            ("mediaProcessing", json!("MEDIA_PROCESSING_AUTO")),
+            ("mediaResolution", json!({"level":"MEDIA_RESOLUTION_HIGH"})),
+        ] {
+            let mut part = json!({"inlineData":{"mimeType":"image/png","data":"AQID"}});
+            part[key] = value;
+            let result = json!({"id":"call_plot","name":"plot","response":{"result":"keep metadata"},"parts":[part]});
+            let source = round9_gemini_tool_history(result.clone());
+            for strict in [false, true] {
+                let context = FormatContext::default().with_strict_format_conversion(strict);
+                let native = convert_request(
+                    "gemini:generate_content",
+                    "gemini:generate_content",
+                    &source,
+                    &context,
+                )
+                .unwrap();
+                let actual = native["contents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|content| content["parts"].as_array().unwrap())
+                    .find_map(|part| part.get("functionResponse"))
+                    .unwrap();
+                assert_eq!(actual, &result);
+                for target in ["openai:chat", "openai:responses", "claude:messages"] {
+                    assert!(
+                        convert_request("gemini:generate_content", target, &source, &context)
+                            .is_err(),
+                        "{target} cannot silently ignore {key}; strict={strict}"
+                    );
+                }
+            }
+        }
+        let audio_url = round9_gemini_tool_history(
+            json!({"id":"call_plot","name":"plot","response":{"result":"audio"},
+            "parts":[{"fileData":{"mimeType":"audio/wav","fileUri":"https://example.invalid/audio.wav"}}]}),
+        );
+        for target in ["claude:messages", "openai:responses"] {
+            assert!(
+                convert_request(
+                    "gemini:generate_content",
+                    target,
+                    &audio_url,
+                    &FormatContext::default()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn structured_json_fence_conversion_keeps_tools_usage_and_native_text() {
+        let fenced = "```json\n{\"ok\":true}\n```";
+        let body = json!({"id":"r","model":"m","choices":[{"index":0,
+            "message":{"role":"assistant","content":fenced,"tool_calls":[
+                {"id":"call1","type":"function","function":{"name":"f","arguments":"{}"}}
+            ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}});
+        let ctx = FormatContext::default().with_report_context(json!({
+            "original_request_body":{"response_format":{"type":"json_object"}}
+        }));
+        let converted = convert_response("openai:chat", "claude:messages", &body, &ctx).unwrap();
+        assert_eq!(converted["content"][0]["text"], "{\"ok\":true}");
+        assert_eq!(converted["content"][1]["type"], "tool_use");
+        assert_eq!(converted["usage"]["input_tokens"], 7);
+        assert_eq!(converted["usage"]["output_tokens"], 3);
+        let ordinary = convert_response(
+            "openai:chat",
+            "claude:messages",
+            &body,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        assert_eq!(ordinary["content"][0]["text"], fenced);
+        let native = convert_response("openai:chat", "openai:chat", &body, &ctx).unwrap();
+        assert_eq!(native["choices"][0]["message"]["content"], fenced);
+    }
+
+    #[test]
+    fn gemini_json_response_restores_adapted_free_object_tool_input() {
+        let name = "invalid tool/name";
+        let alias = crate::formats::openai::namespace::gemini_tool_name(name);
+        let body = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":alias,"args":{"payload":"{\"x\":1}"}}}]},"finishReason":"STOP"}]});
+        for enabled in [false, true] {
+            let ctx = FormatContext::default().with_report_context(json!({
+                "gemini_free_object_schema":enabled,
+                "original_request_body":{"tools":[{"type":"function","function":{"name":name,
+                    "parameters":{"type":"object","properties":{"payload":{"type":"object"}}}
+                }}]}
+            }));
+            let response = super::parse_response("gemini:generate_content", &body, &ctx).unwrap();
+            let input = response
+                .content
+                .iter()
+                .find_map(|block| match block {
+                    crate::protocol::canonical::CanonicalContentBlock::ToolUse {
+                        name: decoded,
+                        input,
+                        ..
+                    } if decoded == name => Some(input),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                input["payload"],
+                if enabled {
+                    json!({"x":1})
+                } else {
+                    json!("{\"x\":1}")
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn glm_tool_cr_json_repair_is_model_scoped_lossy_and_leaves_native_text() {
+        for (model, strict, repaired) in [
+            ("vendor/GLM-5.3-FLASH", false, true),
+            ("glm-5.3-flash", true, false),
+            ("ordinary", false, false),
+        ] {
+            let input = json!({"s":"a\rb\r\nc\\r","list":["d\re"]});
+            let body = json!({"model":model,"choices":[{"index":0,"message":{"role":"assistant","content":"text\rkeep","tool_calls":[
+                {"id":"c","type":"function","function":{"name":"f","arguments":input.to_string()}}
+            ]},"finish_reason":"tool_calls"}]});
+            let ctx = FormatContext::default().with_strict_format_conversion(strict);
+            let converted =
+                convert_response("openai:chat", "claude:messages", &body, &ctx).unwrap();
+            assert_eq!(converted["content"][0]["text"], "text\rkeep");
+            assert_eq!(
+                converted["content"][1]["input"],
+                if repaired {
+                    json!({"s":"ab\r\nc\\r","list":["de"]})
+                } else {
+                    input.clone()
+                }
+            );
+            let report = super::response_adaptation_report_for_converted_body(
+                "openai:chat",
+                "claude:messages",
+                &body,
+                &converted,
+                &ctx,
+            );
+            assert_eq!(report, repaired.then(|| json!({"schema_version":1,"actions":[{"rule":"glm_flash_tool_args_cr","count":2,"lossy":true}]})));
+            assert!(
+                super::response_adaptation_report_for_converted_body(
+                    "openai:chat",
+                    "claude:messages",
+                    &body,
+                    &json!({"unrelated":true}),
+                    &ctx
+                )
+                .is_none()
+            );
+            let native = convert_response("openai:chat", "openai:chat", &body, &ctx).unwrap();
+            assert_eq!(
+                native["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+                input.to_string()
+            );
+        }
+    }
 
     #[test]
     fn openai_cli_alias_is_not_a_primary_format() {
@@ -3707,11 +5423,13 @@ mod tests {
 
         assert_eq!(converted.value["model"], "gpt-source");
         assert!(converted.value.get("stream").is_none());
-        assert!(converted
-            .report
-            .fields
-            .iter()
-            .any(|field| field.field == "messages"));
+        assert!(
+            converted
+                .report
+                .fields
+                .iter()
+                .any(|field| field.field == "messages")
+        );
     }
 
     /// Gemini runs `googleSearch` server-side, so the only trace of the search
@@ -3727,24 +5445,27 @@ mod tests {
             let body = serde_json::to_string(&converted.value).expect("serialize");
             let annotations = find_first_array(&converted.value, "annotations")
                 .unwrap_or_else(|| panic!("{target} dropped the grounding metadata: {body}"));
-            assert_eq!(
-                annotations,
-                &json!([{
+            let annotation = json!({
                     "type": "url_citation",
                     "url": "https://time.gov/",
                     "title": "time.gov",
                     "start_index": 0,
                     "end_index": 9,
-                }]),
+                });
+            assert_eq!(
+                annotations,
+                &json!([if target == "openai:chat" {
+                    crate::formats::shared::citations::responses_annotation_to_chat(&annotation).unwrap()
+                } else { annotation }]),
                 "{target} annotations"
             );
         }
 
         let converted =
-            convert_response_pure("gemini:generate_content", "claude:messages", &gemini)
+            convert_response("gemini:generate_content", "claude:messages", &gemini, &FormatContext::default())
                 .expect("claude:messages");
-        let body = serde_json::to_string(&converted.value).expect("serialize");
-        let citations = find_first_array(&converted.value, "citations")
+        let body = serde_json::to_string(&converted).expect("serialize");
+        let citations = find_first_array(&converted, "citations")
             .unwrap_or_else(|| panic!("claude:messages dropped the grounding metadata: {body}"));
         assert_eq!(
             citations,
@@ -3752,9 +5473,132 @@ mod tests {
                 "type": "web_search_result_location",
                 "url": "https://time.gov/",
                 "title": "time.gov",
-                "cited_text": "今天是 2026",
+                "cited_text": "今天是 2026 ",
+                "encrypted_index": "",
             }])
         );
+    }
+
+    #[test]
+    fn round16_url_citations_use_each_openai_target_wire_shape() {
+        let source = grounded_gemini_response();
+        let expected = json!({"url":"https://time.gov/","title":"time.gov","start_index":0,"end_index":9});
+        for target in ["openai:chat", "openai:responses"] {
+            let converted = convert_response("gemini:generate_content", target, &source, &FormatContext::default()).unwrap();
+            let annotations = find_first_array(&converted, "annotations").unwrap();
+            if target == "openai:chat" {
+                assert_eq!(annotations[0], json!({"type":"url_citation","url_citation":expected}));
+            } else {
+                assert_eq!(annotations[0], json!({"type":"url_citation","url":"https://time.gov/","title":"time.gov","start_index":0,"end_index":9}));
+            }
+            let report = json!({"provider_api_format":"gemini:generate_content","client_api_format":target,"needs_conversion":true});
+            let mut rewriter = crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(Some(&report)).unwrap();
+            let mut bytes = rewriter.push_chunk(format!("data: {source}\n\n").as_bytes()).unwrap();
+            bytes.extend(rewriter.finish().unwrap());
+            let events = crate::formats::shared::sse_framing::parse_sse_events(&bytes).unwrap();
+            let annotations = events.iter().filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok())
+                .find_map(|event| find_first_array(&event, "annotations").cloned());
+            if target == "openai:chat" {
+                assert_eq!(annotations.unwrap()[0], json!({"type":"url_citation","url_citation":expected}));
+            }
+        }
+    }
+
+    #[test]
+    fn round16_generated_claude_citation_has_required_fields_without_forging_seal() {
+        let converted = convert_response("gemini:generate_content", "claude:messages", &grounded_gemini_response(), &FormatContext::default()).unwrap();
+        let citation = &find_first_array(&converted, "citations").unwrap()[0];
+        assert_eq!(citation["type"], "web_search_result_location");
+        assert_eq!(citation["encrypted_index"], "");
+        assert!(citation.get("title").is_some_and(|title| title.is_string() || title.is_null()));
+        assert!(citation.get("cited_text").is_some_and(serde_json::Value::is_string));
+        assert!(convert_response_pure("gemini:generate_content", "claude:messages", &grounded_gemini_response()).is_err());
+    }
+
+    #[test]
+    fn round16_native_chat_annotation_source_and_sync_aggregation_preserve_contract() {
+        let annotation = json!({"type":"url_citation","url_citation":{"url":"https://example.com/","title":"source","start_index":0,"end_index":2}});
+        let source = json!({"id":"cited","model":"model","choices":[{"index":0,"message":{"role":"assistant","content":"答案","annotations":[annotation]},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}});
+        let converted = convert_response("openai:chat", "openai:responses", &source, &FormatContext::default()).unwrap();
+        assert_eq!(converted["output"][0]["content"][0]["annotations"][0], json!({"type":"url_citation","url":"https://example.com/","title":"source","start_index":0,"end_index":2}));
+        let stream = format!("data: {}\n\ndata: [DONE]\n\n", json!({"id":"cited","model":"model","choices":[{"index":0,"delta":{"role":"assistant","content":"答案","annotations":[annotation]},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}));
+        let aggregated = crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response(stream.as_bytes()).unwrap();
+        assert_eq!(aggregated["choices"][0]["message"]["annotations"], json!([annotation]));
+    }
+
+    #[test]
+    fn round16_url_citation_text_whitespace_and_claude_strict_boundary() {
+        let source = json!({"id":"cited","model":"model","choices":[{"index":0,"message":{"role":"assistant","content":" 原文 ","annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com/","title":" title ","start_index":0,"end_index":4}}]},"finish_reason":"stop"}]});
+        let claude = convert_response("openai:chat", "claude:messages", &source, &FormatContext::default()).unwrap();
+        let citation = &claude["content"][0]["citations"][0];
+        assert_eq!(citation["title"], " title ");
+        assert_eq!(citation["cited_text"], " 原文 ");
+        assert_eq!(citation["encrypted_index"], "");
+        assert!(convert_response_pure("openai:chat", "claude:messages", &source).is_err());
+        let responses = convert_response("openai:chat", "openai:responses", &source, &FormatContext::default()).unwrap();
+        assert_eq!(responses["output"][0]["content"][0]["annotations"][0]["title"], " title ");
+        let claude = convert_response("openai:responses", "claude:messages", &responses, &FormatContext::default()).unwrap();
+        assert_eq!(claude["content"][0]["citations"][0]["cited_text"], " 原文 ");
+    }
+
+    #[test]
+    fn round16_responses_file_annotation_stays_native_and_is_not_forged_as_url() {
+        let citation = json!({"type":"file_citation","file_id":"file-1","filename":"source.txt","index":0});
+        let source = json!({"id":"cited","model":"model","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"答案","annotations":[citation]}]}]});
+        for target in ["openai:chat", "claude:messages", "gemini:generate_content"] {
+            assert!(convert_response("openai:responses", target, &source, &FormatContext::default()).is_err(), "{target} must reject a file citation it cannot represent");
+        }
+        let native = convert_response("openai:responses", "openai:responses", &source, &FormatContext::default()).unwrap();
+        assert_eq!(native["output"][0]["content"][0]["annotations"][0], citation);
+        let stream = format!("data: {}\n\n", json!({"type":"response.completed","response":source}));
+        let native = crate::formats::shared::sync_products::aggregate_openai_responses_stream_sync_response(stream.as_bytes()).unwrap();
+        assert_eq!(native["output"][0]["content"][0]["annotations"][0], citation);
+    }
+
+    #[test]
+    fn round16_openai_stream_annotation_sources_reach_other_openai_client() {
+        for source in ["openai:chat", "openai:responses"] {
+            let target = if source == "openai:chat" {"openai:responses"} else {"openai:chat"};
+            let flat = json!({"type":"url_citation","url":"https://example.com/","title":"source","start_index":0,"end_index":2});
+            let nested = json!({"type":"url_citation","url_citation":{"url":"https://example.com/","title":"source","start_index":0,"end_index":2}});
+            let frames = if source == "openai:chat" {vec![
+                json!({"id":"cited","model":"model","choices":[{"index":0,"delta":{"role":"assistant","content":"答案"},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{"annotations":[nested]},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+            ]} else {vec![
+                json!({"type":"response.created","response":{"id":"cited","model":"model","status":"in_progress","output":[]}}),
+                json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"前"}),
+                json!({"type":"response.output_text.delta","output_index":0,"content_index":1,"delta":"答案"}),
+                json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":1,"annotation_index":0,"annotation":flat}),
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"前","annotations":[]},{"type":"output_text","text":"答案","annotations":[flat]}]}}),
+                json!({"type":"response.completed","response":{"id":"cited","model":"model","status":"completed","output":[]}})
+            ]};
+            let mut input = frames.iter().map(|v| format!("data: {v}\n\n")).collect::<String>();
+            if source == "openai:chat" {input.push_str("data: [DONE]\n\n");}
+            let report = json!({"provider_api_format":source,"client_api_format":target,"needs_conversion":true});
+            let mut rewriter = crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(Some(&report)).unwrap();
+            let mut bytes = rewriter.push_chunk(input.as_bytes()).unwrap();
+            bytes.extend(rewriter.finish().unwrap());
+            let events = crate::formats::shared::sse_framing::parse_sse_events(&bytes).unwrap();
+            let found = events.iter().filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok()).any(|event| {
+                if target == "openai:chat" { event["choices"][0]["delta"]["annotations"][0] == json!({"type":"url_citation","url_citation":{"url":"https://example.com/","title":"source","start_index":1,"end_index":3}}) }
+                else { event["type"] == "response.output_text.annotation.added" && event["annotation"] == flat }
+            });
+            assert!(found, "{source} citations absent from {target}: {}", String::from_utf8_lossy(&bytes));
+        }
+    }
+
+    #[test]
+    fn round16_changed_responses_text_after_emitted_citation_is_rejected() {
+        let report = json!({"provider_api_format":"openai:responses","client_api_format":"openai:chat","needs_conversion":true});
+        let mut rewriter = crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(Some(&report)).unwrap();
+        let initial = [
+            json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"abc"}),
+            json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"annotation_index":0,"annotation":{"type":"url_citation","url":"https://example.com/","title":"source","start_index":0,"end_index":3}})
+        ].iter().map(|value| format!("data: {value}\n\n")).collect::<String>();
+        rewriter.push_chunk(initial.as_bytes()).unwrap();
+        let changed = json!({"type":"response.output_text.done","output_index":0,"content_index":0,"text":"XYZ"});
+        assert!(rewriter.push_chunk(format!("data: {changed}\n\n").as_bytes()).is_err());
     }
 
     /// The grounded span is reported in UTF-8 bytes but every target counts
@@ -3771,7 +5615,7 @@ mod tests {
             &find_first_array(&converted.value, "annotations").expect("annotations")[0];
 
         // "今天是 2026 " is 15 bytes but 9 characters.
-        assert_eq!(annotation["end_index"], json!(9));
+        assert_eq!(annotation["url_citation"]["end_index"], json!(9));
     }
 
     fn grounded_gemini_response() -> serde_json::Value {
@@ -4027,13 +5871,15 @@ mod tests {
         });
 
         assert!(convert_request_pure("openai:responses", "openai:chat", &body).is_err());
-        assert!(convert_request(
-            "openai:responses",
-            "openai:chat",
-            &body,
-            &FormatContext::default(),
-        )
-        .is_err());
+        assert!(
+            convert_request(
+                "openai:responses",
+                "openai:chat",
+                &body,
+                &FormatContext::default(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -4267,9 +6113,20 @@ mod tests {
         assert_eq!(lite["output"][0], *item);
         completion["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
             Value::String("{}".to_string());
-        assert!(
-            convert_response("openai:chat", "openai:responses", &completion, &context).is_err()
-        );
+        let fallback =
+            convert_response("openai:chat", "openai:responses", &completion, &context).unwrap();
+        assert_eq!(fallback["output"][0]["input"], "{}");
+        let extra = r#"{"input":"patch text","extra":true}"#;
+        completion["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
+            json!(extra);
+        let preferred =
+            convert_response("openai:chat", "openai:responses", &completion, &context).unwrap();
+        assert_eq!(preferred["output"][0]["input"], "patch text");
+        completion["choices"][0]["message"]["tool_calls"][0]["function"]["name"] = json!("patch");
+        let ordinary =
+            convert_response("openai:chat", "openai:responses", &completion, &context).unwrap();
+        assert_eq!(ordinary["output"][0]["type"], "function_call");
+        assert_eq!(ordinary["output"][0]["arguments"], extra);
     }
 
     #[test]
@@ -4280,10 +6137,12 @@ mod tests {
         }]});
         let ctx = FormatContext::default();
         let chat = convert_request("openai:responses", "openai:chat", &request, &ctx).unwrap();
-        assert!(chat["tools"][0]["function"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("start: WORD"));
+        assert!(
+            chat["tools"][0]["function"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("start: WORD")
+        );
         assert!(
             matches!(convert_request("openai:responses","openai:chat",&request,&ctx.with_strict_format_conversion(true)), Err(FormatError::LossyConversionBlocked{field,..}) if field == "tools[0]")
         );
@@ -4315,13 +6174,15 @@ mod tests {
         });
 
         assert!(convert_request_pure("openai:responses", "openai:chat", &body).is_err());
-        assert!(convert_request(
-            "openai:responses",
-            "openai:chat",
-            &body,
-            &FormatContext::default(),
-        )
-        .is_err());
+        assert!(
+            convert_request(
+                "openai:responses",
+                "openai:chat",
+                &body,
+                &FormatContext::default(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -4351,13 +6212,15 @@ mod tests {
         });
 
         assert!(convert_request_pure("openai:responses", "openai:chat", &body).is_err());
-        assert!(convert_request(
-            "openai:responses",
-            "openai:chat",
-            &body,
-            &FormatContext::default(),
-        )
-        .is_err());
+        assert!(
+            convert_request(
+                "openai:responses",
+                "openai:chat",
+                &body,
+                &FormatContext::default(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -5676,7 +7539,7 @@ mod tests {
         assert!(matches!(
             error,
             super::FormatError::LossyConversionBlocked { ref field, .. }
-                if field == "tools"
+                if field == "tools[0]"
         ));
     }
 
@@ -5748,7 +7611,11 @@ mod tests {
             &FormatContext::default(),
         )
         .expect("the ordinary message can be converted alongside an unknown block");
-        assert_eq!(converted["messages"][0]["content"], "hello");
+        assert_eq!(converted["messages"][0]["content"][0]["text"], "hello");
+        assert_eq!(
+            converted["messages"][0]["content"][0]["cache_control"],
+            json!({"type":"ephemeral"})
+        );
         assert_eq!(converted["future_vendor_option"], json!({"enabled": true}));
 
         let error = convert_request(
@@ -5913,9 +7780,11 @@ mod tests {
             .as_array()
             .expect("chat content should remain structured");
         assert_eq!(parts.len(), 3);
-        assert!(parts
-            .iter()
-            .all(|part| { part["prompt_cache_breakpoint"] == json!({"mode": "explicit"}) }));
+        assert!(
+            parts
+                .iter()
+                .all(|part| { part["prompt_cache_breakpoint"] == json!({"mode": "explicit"}) })
+        );
     }
 
     #[test]
@@ -5961,9 +7830,11 @@ mod tests {
             .as_array()
             .expect("Responses content should remain structured");
         assert_eq!(parts.len(), 3);
-        assert!(parts
-            .iter()
-            .all(|part| { part["prompt_cache_breakpoint"] == json!({"mode": "explicit"}) }));
+        assert!(
+            parts
+                .iter()
+                .all(|part| { part["prompt_cache_breakpoint"] == json!({"mode": "explicit"}) })
+        );
     }
 
     #[test]
@@ -7513,13 +9384,15 @@ mod tests {
             "input": [1, 2, 3]
         });
 
-        assert!(convert_request(
-            "openai:embedding",
-            "aliyun:multimodal_embedding",
-            &body,
-            &FormatContext::default().with_mapped_model("qwen3-vl-embedding"),
-        )
-        .is_err());
+        assert!(
+            convert_request(
+                "openai:embedding",
+                "aliyun:multimodal_embedding",
+                &body,
+                &FormatContext::default().with_mapped_model("qwen3-vl-embedding"),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -7537,13 +9410,15 @@ mod tests {
         assert!(convert_request("openai:embedding", "jina:embedding", &body, &ctx).is_err());
         assert!(convert_request("openai:embedding", "gemini:embedding", &body, &ctx).is_err());
         assert!(convert_request("openai:embedding", "doubao:embedding", &body, &ctx).is_err());
-        assert!(convert_request(
-            "openai:embedding",
-            "aliyun:multimodal_embedding",
-            &body,
-            &ctx
-        )
-        .is_ok());
+        assert!(
+            convert_request(
+                "openai:embedding",
+                "aliyun:multimodal_embedding",
+                &body,
+                &ctx
+            )
+            .is_ok()
+        );
     }
 
     #[test]

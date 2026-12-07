@@ -16,7 +16,8 @@ pub use contracts::{ApiOperation, ClientSurface};
 
 pub use formats::context::{
     ConversionFieldRecord, ConversionFieldStatus, ConversionReport, Converted, FormatContext,
-    FormatError,
+    FormatError, RequestConversionAction, RequestConversionRule, ResponseConversionAction,
+    ResponseConversionRule,
 };
 pub use formats::gemini::generate_content::request::ensure_server_side_tool_invocations_for_mixed_tools;
 pub use formats::id::{
@@ -74,9 +75,11 @@ pub use formats::openai::responses::{
 };
 pub use formats::registry::{
     build_stream_transcoder, convert_request, convert_request_pure,
-    convert_request_pure_with_context, convert_response, convert_response_pure, emit_request_pure,
-    emit_response_pure, parse_request_pure, parse_response_pure,
+    convert_request_pure_with_context, convert_request_with_report, convert_response,
+    convert_response_pure, convert_response_with_report, emit_request_pure, emit_response_pure,
+    parse_request_pure, parse_response_pure, response_adaptation_report_for_converted_body,
 };
+pub use formats::request_report::request_conversion_report_for_emitted_body;
 pub use formats::shared::model_directives::{
     apply_model_directive_mapping_patch, apply_model_directive_overrides_from_model,
     apply_model_directive_overrides_from_request, claude_model_uses_adaptive_effort,

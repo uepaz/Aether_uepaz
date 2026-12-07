@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use aether_ai_formats::formats::gemini::generate_content::response::gemini_prompt_block_reason_from_response;
 use serde_json::Value;
 
 use crate::execution_runtime::MAX_STREAM_PREFETCH_BYTES;
@@ -58,8 +59,11 @@ impl StreamCommitPolicy {
             if provider_api_format.eq_ignore_ascii_case("claude:messages")
                 && provider_api_format.eq_ignore_ascii_case(client_api_format)
                 && !has_private_stream_normalizer
-                && !has_local_stream_rewriter
             {
+                // Same-protocol field repairs (thinking signature, display
+                // model, text shape) do not change Messages terminal semantics.
+                // Keep its precommit error gate, message_stop cutoff and bounded
+                // tail drain even when a local response rewriter is present.
                 return Self::FirstAnthropicSemanticEvent {
                     max_bytes: MAX_STREAM_PREFETCH_BYTES,
                     max_wait: ANTHROPIC_PRECOMMIT_MAX_WAIT,
@@ -579,6 +583,12 @@ fn classify_gemini_sse_record(record: &[u8]) -> SemanticSseObservation {
     let Ok(body_json) = serde_json::from_str::<Value>(data.trim()) else {
         return SemanticSseObservation::Pending;
     };
+    // A documented prompt block is a complete refusal even without model
+    // content. Commit that response, without inventing first-token progress or
+    // treating it as a retryable provider failure.
+    if gemini_prompt_block_reason_from_response(&body_json).is_some() {
+        return SemanticSseObservation::SemanticEvent;
+    }
     let response = body_json.get("response").unwrap_or(&body_json);
     let Some(candidates) = response.get("candidates").and_then(Value::as_array) else {
         return SemanticSseObservation::Pending;
@@ -848,7 +858,7 @@ mod tests {
             false,
         )
         .requires_bounded_frame_wait());
-        assert!(StreamCommitPolicy::for_response(
+        let repaired_native = StreamCommitPolicy::for_response(
             true,
             Some("text/event-stream"),
             "claude:messages",
@@ -856,8 +866,23 @@ mod tests {
             false,
             true,
             false,
-        )
-        .requires_bounded_frame_wait());
+        );
+        assert!(repaired_native.is_native_anthropic());
+        assert_eq!(
+            repaired_native.max_precommit_wait(),
+            Some(Duration::from_millis(750))
+        );
+        let private_envelope = StreamCommitPolicy::for_response(
+            true,
+            Some("text/event-stream"),
+            "claude:messages",
+            "claude:messages",
+            true,
+            true,
+            false,
+        );
+        assert!(!private_envelope.is_native_anthropic());
+        assert!(private_envelope.requires_bounded_frame_wait());
     }
 
     #[test]
@@ -890,6 +915,46 @@ mod tests {
             StreamPrecommitObservation::Commit
         );
         assert_eq!(gate.state(), StreamCommitState::Committed);
+    }
+
+    #[test]
+    fn round14_gemini_gate_commits_explicit_prompt_blocks_without_content() {
+        for body in [
+            serde_json::json!({"promptFeedback":{"blockReason":"SAFETY"}}),
+            serde_json::json!({"candidates":[],"prompt_feedback":{"block_reason":"OTHER"}}),
+            serde_json::json!({"response":{"prompt_feedback":{"block_reason":"PROHIBITED_CONTENT"}}}),
+        ] {
+            let wire = format!("data: {body}\n\n");
+            let mut gate = StreamCommitGate::new(gemini_policy());
+            assert_eq!(
+                gate.observe_provider_bytes(&wire.as_bytes()[..8]),
+                StreamPrecommitObservation::Pending
+            );
+            assert_eq!(
+                gate.observe_provider_bytes(&wire.as_bytes()[8..]),
+                StreamPrecommitObservation::Commit
+            );
+            assert_eq!(gate.state(), StreamCommitState::Committed);
+        }
+    }
+
+    #[test]
+    fn round14_gemini_gate_does_not_commit_nonterminal_feedback() {
+        for body in [
+            serde_json::json!({"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"}}),
+            serde_json::json!({"promptFeedback":{"blockReason":"NEW_UNAUDITED_REASON"}}),
+            serde_json::json!({"promptFeedback":{"safetyRatings":[]}}),
+            serde_json::json!({"promptFeedback":null,"prompt_feedback":{"block_reason":"SAFETY"}}),
+            serde_json::json!({"arguments":{"promptFeedback":{"blockReason":"SAFETY"}}}),
+        ] {
+            let wire = format!("data: {body}\n\n");
+            let mut gate = StreamCommitGate::new(gemini_policy());
+            assert_eq!(
+                gate.observe_provider_bytes(wire.as_bytes()),
+                StreamPrecommitObservation::Pending
+            );
+            assert_eq!(gate.state(), StreamCommitState::Uncommitted);
+        }
     }
 
     #[test]

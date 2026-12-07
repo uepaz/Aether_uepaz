@@ -326,6 +326,37 @@ fn chat_delayed_tool_identity_and_usage_only_preserve_summaries() {
 }
 
 #[test]
+fn round8_chat_incomplete_tool_eof_observation_does_not_complete_conversion() {
+    for strict in [false, true] {
+        let ctx = json!({"provider_api_format":"openai:chat", "client_api_format":"openai:responses",
+            "needs_conversion":true,"strict_format_conversion":strict,
+            "original_request_body":{"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}});
+        let line = format!(
+            "data: {}\n",
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"function":{"arguments":"{"}}
+            ]}}]})
+        )
+        .into_bytes();
+        let mut compact = StreamingStandardTerminalObserver::default();
+        let mut full = full_observer(&ctx);
+        compact.push_line(&ctx, line.clone()).unwrap();
+        full.push_line(&ctx, line.clone()).unwrap();
+        let observed = full.finish(&ctx).unwrap();
+        assert_eq!(compact.finish(&ctx).unwrap(), observed);
+        assert!(observed.as_ref().unwrap().parser_error.is_none());
+
+        let mut conversion = super::StreamingStandardFormatMatrix::default();
+        let output = conversion.transform_line(&ctx, line).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("response.output_item.added"));
+        assert!(!output.contains("response.completed"));
+        let error = conversion.finish(&ctx).unwrap_err();
+        assert!(format!("{error}").contains("tool call ended without a complete valid name"));
+    }
+}
+
+#[test]
 fn gemini_content_tools_and_errors_preserve_summaries() {
     let ctx = context("gemini:generate_content");
     let parts = vec![

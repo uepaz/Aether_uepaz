@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use aether_ai_formats::convert_request;
-use aether_ai_formats::{request_conversion_kind, FormatContext, RequestConversionKind};
+use aether_ai_formats::{request_conversion_kind, FormatContext};
 use serde_json::{json, Value};
 
 use crate::formats::shared::model_directives::apply_model_directive_overrides_from_request;
@@ -62,30 +62,6 @@ fn chat_compatible_body_for_openai_chat_endpoint<'a>(
             .map(Cow::Owned);
     }
     Some(Cow::Borrowed(body_json))
-}
-
-pub(crate) fn chat_compatible_body_for_standard_source<'a>(
-    body_json: &'a Value,
-    client_api_format: &str,
-    context: &FormatContext,
-) -> Option<Cow<'a, Value>> {
-    match aether_ai_formats::normalize_api_format_alias(client_api_format).as_str() {
-        "openai:chat" => chat_compatible_body_for_openai_chat_endpoint(body_json, context),
-        "openai:responses" | "openai:responses:compact" => {
-            convert_request("openai:responses", "openai:chat", body_json, context)
-                .ok()
-                .map(Cow::Owned)
-        }
-        "claude:messages" => convert_request("claude:messages", "openai:chat", body_json, context)
-            .ok()
-            .map(Cow::Owned),
-        "gemini:generate_content" => {
-            convert_request("gemini:generate_content", "openai:chat", body_json, context)
-                .ok()
-                .map(Cow::Owned)
-        }
-        _ => None,
-    }
 }
 
 pub fn build_local_openai_chat_request_body(
@@ -180,30 +156,17 @@ pub fn build_cross_format_openai_chat_request_body_with_provider_context(
     history_scope: Option<&str>,
     strict_format_conversion: bool,
 ) -> Option<Value> {
-    if super::standard_matrix::preserves_gemini_tool_schemas(provider_type, provider_api_format) {
-        return super::standard_matrix::build_standard_request_body_with_model_directives_and_request_headers_and_reasoning_replay_policy(
-            body_json,
-            "openai:chat",
-            mapped_model,
-            provider_type,
-            provider_api_format,
-            "",
-            upstream_is_stream,
-            None,
-            history_scope,
-            None,
-            enable_model_directives,
-            crate::OpenAiResponsesReasoningReplayPolicy::OpenAiItemIds,
-            strict_format_conversion,
-        );
-    }
-    build_chat_cross_format_body(
+    build_cross_format_request_body_with_provider_context(
         body_json,
         mapped_model,
+        "openai:chat",
+        provider_type,
         provider_api_format,
         upstream_is_stream,
         enable_model_directives,
+        history_scope,
         strict_format_conversion,
+        None,
     )
 }
 
@@ -232,57 +195,18 @@ fn build_chat_cross_format_body(
     enable_model_directives: bool,
     strict_format_conversion: bool,
 ) -> Option<Value> {
-    let ctx = FormatContext::default()
-        .with_strict_format_conversion(strict_format_conversion)
-        .with_mapped_model(mapped_model)
-        .with_upstream_stream(upstream_is_stream);
-    let conversion_kind = request_conversion_kind("openai:chat", provider_api_format)?;
-    let provider_request_body = match conversion_kind {
-        RequestConversionKind::ToClaudeStandard => {
-            if is_claude_messages_shaped_body_on_openai_chat_endpoint(body_json) {
-                convert_request("claude:messages", provider_api_format, body_json, &ctx).ok()?
-            } else {
-                let chat_body = chat_compatible_body_for_openai_chat_endpoint(body_json, &ctx)?;
-                convert_request("openai:chat", provider_api_format, chat_body.as_ref(), &ctx)
-                    .ok()?
-            }
-        }
-        RequestConversionKind::ToGeminiStandard => {
-            let chat_body = chat_compatible_body_for_openai_chat_endpoint(body_json, &ctx)?;
-            convert_request("openai:chat", provider_api_format, chat_body.as_ref(), &ctx).ok()?
-        }
-        RequestConversionKind::ToOpenAiResponses => {
-            if is_responses_shaped_body_on_chat_endpoint(body_json) {
-                build_local_openai_responses_request_body_with_model_directives(
-                    body_json,
-                    mapped_model,
-                    upstream_is_stream,
-                    enable_model_directives,
-                )?
-            } else {
-                convert_request("openai:chat", "openai:responses", body_json, &ctx).ok()?
-            }
-        }
-        _ => return None,
-    };
-    let mut provider_request_body = with_model_directive_overrides(
-        provider_request_body,
-        provider_api_format,
-        mapped_model,
+    build_cross_format_request_body_with_provider_context(
         body_json,
-        None,
-        enable_model_directives,
-    );
-    let require_body_stream_field = body_json
-        .as_object()
-        .is_some_and(|object| object.contains_key("stream"));
-    crate::formats::shared::request::enforce_request_body_stream_field(
-        &mut provider_request_body,
+        mapped_model,
+        "openai:chat",
+        "",
         provider_api_format,
         upstream_is_stream,
-        require_body_stream_field,
-    );
-    Some(provider_request_body)
+        enable_model_directives,
+        None,
+        strict_format_conversion,
+        None,
+    )
 }
 
 pub fn build_local_openai_responses_request_body(
@@ -384,32 +308,17 @@ pub fn build_cross_format_openai_responses_request_body_with_provider_context(
     history_scope: Option<&str>,
     strict_format_conversion: bool,
 ) -> Option<Value> {
-    if super::standard_matrix::preserves_gemini_tool_schemas(provider_type, provider_api_format) {
-        return super::standard_matrix::build_standard_request_body_with_model_directives_and_request_headers_and_reasoning_replay_policy(
-            body_json,
-            client_api_format,
-            mapped_model,
-            provider_type,
-            provider_api_format,
-            "",
-            upstream_is_stream,
-            None,
-            history_scope,
-            None,
-            enable_model_directives,
-            crate::OpenAiResponsesReasoningReplayPolicy::OpenAiItemIds,
-            strict_format_conversion,
-        );
-    }
-    build_responses_cross_format_body(
+    build_cross_format_request_body_with_provider_context(
         body_json,
         mapped_model,
         client_api_format,
+        provider_type,
         provider_api_format,
         upstream_is_stream,
         enable_model_directives,
         history_scope,
         strict_format_conversion,
+        None,
     )
 }
 
@@ -445,42 +354,118 @@ fn build_responses_cross_format_body(
     history_scope: Option<&str>,
     strict_format_conversion: bool,
 ) -> Option<Value> {
+    build_cross_format_request_body_with_provider_context(
+        body_json,
+        mapped_model,
+        client_api_format,
+        "",
+        provider_api_format,
+        upstream_is_stream,
+        enable_model_directives,
+        history_scope,
+        strict_format_conversion,
+        None,
+    )
+}
+
+/// Convert once with the provider profile. Body rules are only inspected to
+/// avoid automatic schema lowering on administrator-owned paths; the caller
+/// still executes its rules and provider finalization exactly once.
+#[allow(clippy::too_many_arguments)]
+pub fn build_cross_format_request_body_with_provider_context(
+    body_json: &Value,
+    mapped_model: &str,
+    client_api_format: &str,
+    provider_type: &str,
+    provider_api_format: &str,
+    upstream_is_stream: bool,
+    enable_model_directives: bool,
+    history_scope: Option<&str>,
+    strict_format_conversion: bool,
+    body_rules: Option<&Value>,
+) -> Option<Value> {
+    build_cross_format_request_body_with_provider_context_inner(
+        body_json,
+        mapped_model,
+        client_api_format,
+        provider_type,
+        provider_api_format,
+        upstream_is_stream,
+        enable_model_directives,
+        history_scope,
+        strict_format_conversion,
+        body_rules,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_cross_format_request_body_with_provider_context_deferring_claude_cache(
+    body_json: &Value,
+    mapped_model: &str,
+    client_api_format: &str,
+    provider_type: &str,
+    provider_api_format: &str,
+    upstream_is_stream: bool,
+    enable_model_directives: bool,
+    history_scope: Option<&str>,
+    strict_format_conversion: bool,
+    body_rules: Option<&Value>,
+) -> Option<Value> {
+    build_cross_format_request_body_with_provider_context_inner(
+        body_json,
+        mapped_model,
+        client_api_format,
+        provider_type,
+        provider_api_format,
+        upstream_is_stream,
+        enable_model_directives,
+        history_scope,
+        strict_format_conversion,
+        body_rules,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cross_format_request_body_with_provider_context_inner(
+    body_json: &Value,
+    mapped_model: &str,
+    client_api_format: &str,
+    provider_type: &str,
+    provider_api_format: &str,
+    upstream_is_stream: bool,
+    enable_model_directives: bool,
+    history_scope: Option<&str>,
+    strict_format_conversion: bool,
+    body_rules: Option<&Value>,
+    skip_automatic_claude_cache: bool,
+) -> Option<Value> {
+    request_conversion_kind(client_api_format, provider_api_format)?;
     let mut ctx = FormatContext::default().with_strict_format_conversion(strict_format_conversion);
     if let Some(scope) = history_scope {
         ctx = ctx.with_history_scope(scope);
     }
-    let chat_like_request =
-        chat_compatible_body_for_standard_source(body_json, client_api_format, &ctx)?;
     let ctx = ctx
         .with_mapped_model(mapped_model)
-        .with_upstream_stream(upstream_is_stream);
-    let conversion_kind = request_conversion_kind(client_api_format, provider_api_format)?;
-    let provider_request_body = match conversion_kind {
-        RequestConversionKind::ToOpenAIChat => {
-            build_local_openai_chat_request_body_with_model_directives(
-                chat_like_request.as_ref(),
-                mapped_model,
-                upstream_is_stream,
-                enable_model_directives,
-            )?
-        }
-        RequestConversionKind::ToOpenAiResponses => convert_request(
-            "openai:chat",
-            "openai:responses",
-            chat_like_request.as_ref(),
-            &ctx,
-        )
-        .ok()?,
-        RequestConversionKind::ToClaudeStandard | RequestConversionKind::ToGeminiStandard => {
-            convert_request(
-                "openai:chat",
-                provider_api_format,
-                chat_like_request.as_ref(),
-                &ctx,
-            )
-            .ok()?
-        }
-    };
+        .with_upstream_stream(upstream_is_stream)
+        .with_skip_automatic_claude_cache(skip_automatic_claude_cache);
+    let mut provider_request_body = super::standard_matrix::convert_standard_request_body(
+        body_json,
+        client_api_format,
+        provider_type,
+        provider_api_format,
+        &ctx,
+        crate::OpenAiResponsesReasoningReplayPolicy::OpenAiItemIds,
+    )?;
+    super::standard_matrix::apply_restricted_gemini_tool_schema_policy(
+        &mut provider_request_body,
+        provider_type,
+        provider_api_format,
+        mapped_model,
+        strict_format_conversion,
+        body_rules,
+    )?;
     let mut provider_request_body = with_model_directive_overrides(
         provider_request_body,
         provider_api_format,
@@ -531,6 +516,210 @@ mod tests {
         build_local_openai_responses_request_body_with_model_directives,
     };
     use serde_json::{json, Value};
+
+    #[test]
+    fn responses_planner_entry_matches_direct_standard_conversion() {
+        let fixtures = [
+            (
+                "openai:responses",
+                "claude:messages",
+                "claude-sonnet-4",
+                json!({
+                    "model":"source", "input":[{"role":"user","content":"first question"},{"role":"developer","content":"later instruction"}]
+                }),
+            ),
+            (
+                "openai:responses",
+                "claude:messages",
+                "claude-sonnet-4",
+                json!({
+                    "model":"source", "input":[{"role":"user","content":"hi"}],
+                    "max_output_tokens":3000, "reasoning":{"effort":"high"},
+                    "text":{"format":{"type":"json_schema","name":"answer","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}
+                }),
+            ),
+            (
+                "claude:messages",
+                "openai:responses",
+                "gpt-5",
+                json!({
+                    "model":"source", "system":"Keep instructions", "messages":[{"role":"user","content":"hi"}],
+                    "max_tokens":100
+                }),
+            ),
+            (
+                "gemini:generate_content",
+                "openai:responses",
+                "gpt-5",
+                json!({
+                    "contents":[{"role":"user","parts":[{"text":"hi"}]}],
+                    "generationConfig":{"maxOutputTokens":3000,"thinkingConfig":{"thinkingBudget":1536}}
+                }),
+            ),
+        ];
+        for (source, target, model, input) in fixtures {
+            let actual =
+                super::build_cross_format_openai_responses_request_body_with_provider_context(
+                    &input,
+                    model,
+                    source,
+                    "custom",
+                    target,
+                    false,
+                    false,
+                    Some("direct-response-seam"),
+                    false,
+                )
+                .expect("planner entry should convert");
+            let expected = super::super::standard_matrix::build_standard_request_body(
+                &input,
+                source,
+                model,
+                "custom",
+                target,
+                "",
+                false,
+                None,
+                Some("direct-response-seam"),
+            )
+            .expect("standard conversion should convert");
+            assert_eq!(actual, expected, "{source} -> {target}");
+        }
+    }
+
+    #[test]
+    fn provider_context_keeps_later_responses_instructions_in_message_order() {
+        let input = json!({"model":"client","input":[
+            {"role":"user","content":"first question"},
+            {"role":"developer","content":"later instruction"}
+        ]});
+        for provider in ["custom", "gemini", "antigravity"] {
+            for target in ["claude:messages", "gemini:generate_content"] {
+                let converted =
+                    super::build_cross_format_openai_responses_request_body_with_provider_context(
+                        &input,
+                        "claude-test",
+                        "openai:responses",
+                        provider,
+                        target,
+                        false,
+                        false,
+                        None,
+                        false,
+                    )
+                    .unwrap();
+                assert!(converted.get("system").is_none());
+                assert!(converted.get("systemInstruction").is_none());
+                let text = converted.to_string();
+                assert!(
+                    text.find("first question").unwrap() < text.find("later instruction").unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_context_schema_policy_honors_nested_rules_before_strict_lowering() {
+        let input = json!({"model":"client","input":"hi","tools":[{"type":"function","name":"echo",
+            "parameters":{"type":"object","properties":{"payload":{"type":"object","additionalProperties":true}}}}]});
+        let rule = json!([{"action":"set","path":"tools[0].functionDeclarations[0].parameters.properties.payload",
+            "value":{"type":"string","description":"administrator"}}]);
+        let build = |provider, strict, rules| {
+            super::build_cross_format_request_body_with_provider_context(
+                &input,
+                "gemini-2.5-pro",
+                "openai:responses",
+                provider,
+                "gemini:generate_content",
+                false,
+                false,
+                None,
+                strict,
+                rules,
+            )
+        };
+        let lowered = build("antigravity", false, None).unwrap();
+        assert_eq!(
+            lowered["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["payload"]
+                ["type"],
+            "string"
+        );
+        assert!(build("antigravity", true, None).is_none());
+        let managed = build("antigravity", true, Some(&rule)).unwrap();
+        // Preparation observes administrator ownership; the gateway executes the rule later.
+        assert_eq!(
+            managed["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["payload"]
+                ["type"],
+            "object"
+        );
+        let ordinary = build("gemini", true, None).unwrap();
+        assert_eq!(
+            ordinary["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"],
+            input["tools"][0]["parameters"]
+        );
+    }
+
+    #[test]
+    fn direct_provider_context_preserves_namespace_choice_and_history_pairing() {
+        let input = json!({"model":"client", "input":[
+            {"role":"user","content":"lookup"},
+            {"type":"function_call","call_id":"call_lookup","namespace":"ops","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_lookup","output":"found"}
+        ],"tools":[
+            {"type":"namespace","name":"ops","description":"Operations","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}}}}]},
+            {"type":"namespace","name":"net","description":"Network","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}}}}]}
+        ],"tool_choice":{"type":"function","namespace":"ops","name":"lookup"}});
+        for source in ["openai:responses"] {
+            for (provider, target, model) in [
+                ("custom", "claude:messages", "claude-sonnet-4"),
+                ("gemini", "gemini:generate_content", "gemini-2.5-pro"),
+                ("antigravity", "gemini:generate_content", "gemini-2.5-pro"),
+            ] {
+                let converted =
+                    super::build_cross_format_openai_responses_request_body_with_provider_context(
+                        &input,
+                        model,
+                        source,
+                        provider,
+                        target,
+                        false,
+                        false,
+                        Some("namespace-direct-seam"),
+                        false,
+                    )
+                    .unwrap_or_else(|| panic!("namespaced history must remain representable: {source} -> {target} ({provider})"));
+                if target == "claude:messages" {
+                    assert_eq!(converted["tool_choice"]["name"], "ops__lookup");
+                    assert_eq!(converted["tools"][0]["name"], "ops__lookup");
+                    assert_eq!(
+                        converted["messages"][1]["content"][0]["name"],
+                        "ops__lookup"
+                    );
+                    assert_eq!(
+                        converted["messages"][1]["content"][0]["id"],
+                        converted["messages"][2]["content"][0]["tool_use_id"]
+                    );
+                } else {
+                    assert_eq!(
+                        converted["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0],
+                        "ops__lookup"
+                    );
+                    assert_eq!(
+                        converted["tools"][0]["functionDeclarations"][0]["name"],
+                        "ops__lookup"
+                    );
+                    assert_eq!(
+                        converted["contents"][1]["parts"][0]["functionCall"]["name"],
+                        "ops__lookup"
+                    );
+                    assert_eq!(
+                        converted["contents"][1]["parts"][0]["functionCall"]["id"],
+                        converted["contents"][2]["parts"][0]["functionResponse"]["id"]
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn provider_context_builders_preserve_private_schemas_and_legacy_routes() {
@@ -661,12 +850,6 @@ mod tests {
                     )
                 }
             };
-            if use_chat {
-                // The legacy Chat alternate-shape path does not hydrate scoped
-                // Responses history. Preserve that behavior during this refactor.
-                assert!(build(Some(scope)).is_none());
-                continue;
-            }
             let output = build(Some(scope)).expect("expand scoped history");
             assert_eq!(output["contents"][0]["parts"][0]["text"], "first");
             assert_eq!(output["contents"][1]["parts"][0]["text"], "remembered");

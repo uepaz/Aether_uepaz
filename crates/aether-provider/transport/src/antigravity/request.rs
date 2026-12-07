@@ -632,7 +632,7 @@ mod tests {
                 assert_eq!(parameters["properties"]["name"]["minLength"], 1);
                 assert_eq!(envelope["model"], model);
             }
-            // The default public Gemini policy must remain unchanged.
+            // Public Gemini keeps full JSON Schema; only the private transport lowers it.
             let public = build_standard_request_body(
                 &original,
                 source,
@@ -645,13 +645,13 @@ mod tests {
                 None,
             )
             .unwrap();
-            let parameters = &public["tools"][0]["functionDeclarations"][0]["parameters"];
-            if source == "gemini:generate_content" {
-                assert_eq!(parameters, &schema);
+            let declaration = &public["tools"][0]["functionDeclarations"][0];
+            let parameters = if source == "gemini:generate_content" {
+                &declaration["parameters"]
             } else {
-                assert!(parameters["properties"]["mode"].get("const").is_none());
-                assert_eq!(parameters["properties"]["name"]["minLength"], "1");
-            }
+                &declaration["parametersJsonSchema"]
+            };
+            assert_eq!(parameters, &schema);
         }
     }
 

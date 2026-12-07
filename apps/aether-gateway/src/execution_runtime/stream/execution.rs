@@ -1315,6 +1315,7 @@ fn merge_stream_terminal_summary(
     let Some(current_summary) = current.as_mut() else {
         return Some(observed);
     };
+    let observed_has_execution_error = observed.has_execution_error();
 
     if should_replace_stream_usage(
         current_summary.standardized_usage.as_ref(),
@@ -1338,8 +1339,11 @@ fn merge_stream_terminal_summary(
     current_summary.unknown_event_count = current_summary
         .unknown_event_count
         .saturating_add(observed.unknown_event_count);
-    if current_summary.parser_error.is_none() {
+    if current_summary.parser_error.is_none()
+        || (observed_has_execution_error && !current_summary.has_execution_error())
+    {
         current_summary.parser_error = observed.parser_error;
+        current_summary.parser_error_kind = observed.parser_error_kind;
     }
 
     current
@@ -1363,7 +1367,8 @@ fn stream_terminal_summary_missing_observed_finish(
     summary: Option<&ExecutionStreamTerminalSummary>,
 ) -> bool {
     summary.is_some_and(|summary| {
-        !summary.observed_finish
+        !summary.observation_failed()
+            && !summary.observed_finish
             && !summary
                 .standardized_usage
                 .as_ref()
@@ -1406,7 +1411,7 @@ fn stream_terminal_summary_missing_observed_finish_with_requirement(
         return stream_terminal_summary_missing_observed_finish(summary);
     }
 
-    summary.is_some_and(|summary| !summary.observed_finish)
+    summary.is_some_and(|summary| !summary.observation_failed() && !summary.observed_finish)
 }
 
 fn ensure_stream_terminal_summary_for_missing_observed_finish(
@@ -1421,6 +1426,8 @@ fn ensure_stream_terminal_summary_for_missing_observed_finish(
     if !summary.observed_finish && summary.parser_error.is_none() {
         summary.parser_error =
             Some("execution runtime stream ended before provider terminal event".to_string());
+        summary.parser_error_kind =
+            Some(aether_contracts::ExecutionStreamErrorKind::ExecutionFailure);
     }
 }
 
@@ -1429,7 +1436,7 @@ fn stream_terminal_summary_represents_failure_with_requirement(
     requires_observed_terminal_event: bool,
 ) -> bool {
     summary.is_some_and(|summary| {
-        summary.parser_error.is_some()
+        summary.has_execution_error()
             || stream_terminal_summary_missing_observed_finish_with_requirement(
                 Some(summary),
                 requires_observed_terminal_event,
@@ -2586,7 +2593,7 @@ impl DirectPassthroughFinalizerCore {
         );
         let stream_terminal_error_message = stream_terminal_summary
             .as_ref()
-            .and_then(|summary| summary.parser_error.clone())
+            .and_then(|summary| summary.execution_error_message().map(ToOwned::to_owned))
             .or_else(|| {
                 missing_observed_finish.then(|| {
                     "execution runtime stream ended before provider terminal event".to_string()
@@ -2640,6 +2647,10 @@ impl DirectPassthroughFinalizerCore {
                 "gateway direct passthrough stream ended with a failed terminal state"
             );
         } else {
+            crate::execution_runtime::protocol_repair::remember_successful_stream_repairs(
+                &plan,
+                &usage_payload,
+            );
             apply_local_execution_effect(
                 &state,
                 LocalExecutionEffectContext {
@@ -3794,7 +3805,7 @@ async fn execute_stream_from_direct_passthrough(
         );
         let stream_terminal_error_message = stream_terminal_summary
             .as_ref()
-            .and_then(|summary| summary.parser_error.clone())
+            .and_then(|summary| summary.execution_error_message().map(ToOwned::to_owned))
             .or_else(|| {
                 missing_observed_finish.then(|| {
                     "execution runtime stream ended before provider terminal event".to_string()
@@ -3848,6 +3859,10 @@ async fn execute_stream_from_direct_passthrough(
                 "gateway direct passthrough stream ended with a failed terminal state"
             );
         } else {
+            crate::execution_runtime::protocol_repair::remember_successful_stream_repairs(
+                &plan_for_report,
+                &usage_payload,
+            );
             apply_local_execution_effect(
                 &state_for_report,
                 LocalExecutionEffectContext {
@@ -4005,6 +4020,26 @@ pub(crate) fn execute_execution_runtime_stream_with_retry_scope<'a>(
     >,
 > {
     Box::pin(async move {
+        let mut report_context = report_context;
+        let mut repair_lease = if crate::execution_runtime::protocol_repair::needs_repair_lease(
+            report_context.as_ref(),
+        ) {
+            match crate::execution_runtime::protocol_repair::acquire_repair_lease(
+                state,
+                &mut report_context,
+            )
+            .await?
+            {
+                Some(guard) => Some(guard),
+                None => {
+                    return Ok(AiAttemptExecutionOutcome::retry(
+                        AiAttemptRetryScope::Credential,
+                    ))
+                }
+            }
+        } else {
+            None
+        };
         let mut retry_scope = AiAttemptRetryScope::Candidate;
         let mut fallback_response = None;
         let mut cancellation_guard = AttemptCancellationGuard::disarmed(
@@ -4029,13 +4064,19 @@ pub(crate) fn execute_execution_runtime_stream_with_retry_scope<'a>(
         // stream finalizer that now lives in the response body.
         cancellation_guard.disarm();
         let response = result?;
-        Ok(match response {
-            Some(response) => AiAttemptExecutionOutcome::Responded(response),
-            None => AiAttemptExecutionOutcome::Retry {
-                scope: retry_scope,
-                fallback_response,
-            },
-        })
+        if response
+            .as_ref()
+            .is_some_and(|response| response.status().is_success())
+        {
+            if let Some(guard) = repair_lease.as_mut() {
+                guard.handoff();
+            }
+        }
+        Ok(crate::execution_runtime::protocol_repair::repair_outcome(
+            response,
+            retry_scope,
+            fallback_response,
+        ))
     })
 }
 
@@ -4093,6 +4134,10 @@ async fn execute_execution_runtime_stream_inner(
     }
     let mut stage_trace = RequestStageTrace::from_env();
     let candidate_slot_started_at = Instant::now();
+    crate::execution_runtime::protocol_repair::apply_verified_repairs(
+        &mut plan,
+        &mut report_context,
+    );
     ensure_execution_request_candidate_slot(state, &mut plan, &mut report_context).await;
     observe_gateway_stage_trace_ms(
         &mut stage_trace,
@@ -6296,6 +6341,88 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
             error_response_text.as_deref(),
         )
         .await;
+        if !stream_precommit_committed && retry_scope_out.is_some() {
+            if let Some(mut prepared) =
+                crate::execution_runtime::protocol_repair::prepare_refused_plan(
+                    &plan,
+                    report_context.as_ref(),
+                    status_code,
+                    error_response_text.as_deref(),
+                )
+            {
+                prepared.continue_failover = matches!(
+                    failover_analysis.decision,
+                    LocalFailoverDecision::RetryNextCandidate,
+                );
+                prepared.fallback_retry_scope = ai_attempt_retry_scope_from_failure_disposition(
+                    crate::orchestration::classify_failure_disposition(
+                        &plan.provider_api_format,
+                        failover_analysis.classification,
+                        status_code,
+                    ),
+                );
+                record_local_request_candidate_status(
+                    state,
+                    &plan,
+                    report_context.as_ref(),
+                    SchedulerRequestCandidateStatusUpdate {
+                        status: RequestCandidateStatus::Failed,
+                        status_code: Some(status_code),
+                        error_type: Some("protocol_field_refused".into()),
+                        error_message: Some(format!(
+                            "upstream refused protocol field; repair {}",
+                            prepared.rule.budget_key()
+                        )),
+                        latency_ms: Some(stream_elapsed_ms_since(stream_started_at)),
+                        started_at_unix_ms: Some(candidate_started_unix_secs),
+                        finished_at_unix_ms: Some(current_request_candidate_unix_ms()),
+                    },
+                )
+                .await;
+                crate::orchestration::release_local_pool_key_lease(
+                    state,
+                    LocalExecutionEffectContext {
+                        plan: &plan,
+                        report_context: report_context.as_ref(),
+                    },
+                )
+                .await;
+                let mut fallback_headers = headers.clone();
+                apply_endpoint_response_header_rules(
+                    state,
+                    &plan,
+                    &mut fallback_headers,
+                    client_body_json.as_ref(),
+                )
+                .await?;
+                let payload = GatewaySyncReportRequest {
+                    trace_id: trace_id.to_string(),
+                    report_kind: stream_error_finalize_kind
+                        .as_deref()
+                        .or(report_kind.as_deref())
+                        .unwrap_or_default()
+                        .to_string(),
+                    report_context: report_context.clone(),
+                    status_code,
+                    headers: fallback_headers,
+                    body_json: provider_body_json.clone(),
+                    client_body_json: None,
+                    body_base64: provider_body_base64.clone(),
+                    telemetry: None,
+                };
+                let mut response =
+                    crate::execution_runtime::submission::build_protocol_repair_fallback_response(
+                        trace_id,
+                        decision,
+                        &payload,
+                        &client_error_body,
+                        request_id,
+                        candidate_id,
+                    )?;
+                response.extensions_mut().insert(prepared);
+                return Ok(Some(response));
+            }
+        }
         apply_local_execution_effect(
             state,
             LocalExecutionEffectContext {
@@ -6734,6 +6861,7 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
     let mut prefetched_usage_telemetry: Option<ExecutionTelemetry> = None;
     let mut reached_eof = false;
     let mut sync_json_stream_bridge_active = false;
+    let mut bridge_response_adaptation_report = None;
     let precommit_started_at = Instant::now();
     if skip_direct_finalize_prefetch {
         debug!(
@@ -7136,6 +7264,8 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                                 report_context.as_ref(),
                             ) {
                                 Ok(Some(outcome)) => {
+                                    bridge_response_adaptation_report =
+                                        outcome.response_adaptation_report;
                                     if let Some(record) = outcome.response_history_record {
                                         crate::ai_serving::persist_response_history_record(
                                             state, record,
@@ -7458,7 +7588,11 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
     let trace_id_owned = trace_id.to_string();
     let headers_for_report = headers.clone();
     let report_kind_owned = report_kind;
-    let report_context_owned = report_context;
+    let mut report_context_owned = report_context;
+    crate::ai_serving::merge_response_adaptation_report(
+        &mut report_context_owned,
+        bridge_response_adaptation_report,
+    );
     let lifecycle_seed_for_report = lifecycle_seed;
     let provider_prefetched_body_for_report = provider_prefetched_body;
     let prefetched_body_for_report = prefetched_body;
@@ -8350,6 +8484,13 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
             }
         }
 
+        let mut report_context_owned = report_context_owned;
+        crate::ai_serving::merge_response_adaptation_report(
+            &mut report_context_owned,
+            local_stream_rewriter
+                .as_mut()
+                .and_then(|rewriter| rewriter.take_response_adaptation_report()),
+        );
         drop(tx);
         idle_monitor_done.store(true, Ordering::Relaxed);
         idle_monitor_handle.abort();
@@ -8526,7 +8667,7 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
         );
         let stream_terminal_error_message = stream_terminal_summary
             .as_ref()
-            .and_then(|summary| summary.parser_error.clone())
+            .and_then(|summary| summary.execution_error_message().map(ToOwned::to_owned))
             .or_else(|| {
                 missing_observed_finish.then(|| {
                     "execution runtime stream ended before provider terminal event".to_string()
@@ -8573,6 +8714,10 @@ async fn execute_stream_from_frame_stream_with_retry_scope(
                 "gateway stream ended with a failed terminal state"
             );
         } else {
+            crate::execution_runtime::protocol_repair::remember_successful_stream_repairs(
+                &plan_for_report,
+                &usage_payload,
+            );
             apply_local_execution_effect(
                 &state_for_report,
                 LocalExecutionEffectContext {
@@ -13148,6 +13293,39 @@ mod tests {
                 "provider_stream_event_api_format": "openai:responses"
             }))
         ));
+    }
+
+    #[test]
+    fn observation_failure_does_not_synthesize_provider_failure_and_real_error_wins() {
+        let observation = ExecutionStreamTerminalSummary {
+            parser_error: Some("stream usage parsing failed".into()),
+            parser_error_kind: Some(aether_contracts::ExecutionStreamErrorKind::ObservationFailure),
+            ..Default::default()
+        };
+        let mut summary = Some(observation.clone());
+        ensure_stream_terminal_summary_for_missing_observed_finish(&mut summary, true);
+        assert!(
+            !stream_terminal_summary_represents_failure_with_requirement(summary.as_ref(), true)
+        );
+        assert!(
+            !stream_terminal_summary_missing_observed_finish_with_requirement(
+                summary.as_ref(),
+                true
+            )
+        );
+        let failed = ExecutionStreamTerminalSummary {
+            parser_error: Some("upstream read failed".into()),
+            parser_error_kind: Some(aether_contracts::ExecutionStreamErrorKind::ExecutionFailure),
+            ..Default::default()
+        };
+        for (first, second) in [(observation.clone(), failed.clone()), (failed, observation)] {
+            let summary = super::merge_stream_terminal_summary(Some(first), Some(second)).unwrap();
+            assert!(summary.has_execution_error());
+            assert_eq!(
+                summary.execution_error_message(),
+                Some("upstream read failed")
+            );
+        }
     }
 
     #[test]

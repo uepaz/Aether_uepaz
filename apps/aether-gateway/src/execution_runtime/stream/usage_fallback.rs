@@ -306,6 +306,13 @@ struct UsageEnvelope {
         deserialize_with = "deserialize_present_usage"
     )]
     usage_metadata: Option<Value>,
+    // Keep a separate slot: serde aliases reject a response containing both
+    // spellings, whereas protobuf compatibility gives present camel priority.
+    #[serde(
+        rename = "usage_metadata",
+        deserialize_with = "deserialize_present_usage"
+    )]
+    usage_metadata_snake: Option<Value>,
     service_tier: Option<Value>,
     speed: Option<Value>,
     #[serde(deserialize_with = "deserialize_nested_usage")]
@@ -519,6 +526,7 @@ impl UsageEnvelope {
         self.event_type.is_none()
             && self.usage.is_none()
             && self.usage_metadata.is_none()
+            && self.usage_metadata_snake.is_none()
             && self.service_tier.is_none()
             && self.speed.is_none()
             && [&self.response, &self.message, &self.item]
@@ -538,7 +546,10 @@ impl UsageEnvelope {
         }
         for (key, value) in [
             ("usage", self.usage),
-            ("usageMetadata", self.usage_metadata),
+            (
+                "usageMetadata",
+                self.usage_metadata.or(self.usage_metadata_snake),
+            ),
             ("service_tier", self.service_tier),
             ("speed", self.speed),
         ] {
@@ -588,6 +599,59 @@ fn contains_explicit_usage(value: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn round16_gemini_usage_fallback_accepts_snake_without_overriding_camel() {
+        let context = json!({"provider_api_format":"gemini:generate_content"});
+        let native = json!({"prompt_token_count":7,"candidates_token_count":3,"thoughts_token_count":2,"cached_content_token_count":4,"total_token_count":12});
+        for original in [
+            json!({"usage_metadata":native}),
+            json!({"response":{"usage_metadata":native}}),
+        ] {
+            for wire in [
+                serde_json::to_vec(&original).unwrap(),
+                format!("data: {original}\n\n").into_bytes(),
+            ] {
+                let mut fallback = StreamUsageFallback::new(4096);
+                for chunk in wire.chunks(3) {
+                    fallback.observe(&context, chunk);
+                }
+                let usage = fallback.finish(&context).unwrap();
+                assert_eq!(
+                    (
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.reasoning_tokens,
+                        usage.cache_read_tokens
+                    ),
+                    (7, 5, 2, 4)
+                );
+                assert_eq!(usage.dimensions["total_tokens"], 12);
+            }
+        }
+        for authoritative in [
+            json!(null),
+            json!({}),
+            json!({"promptTokenCount":0,"prompt_token_count":99,"candidatesTokenCount":0,"candidates_token_count":99}),
+        ] {
+            let original = json!({"usageMetadata":authoritative,"usage_metadata":native});
+            let projected = serde_json::from_value::<UsageEnvelope>(original.clone())
+                .unwrap()
+                .into_value();
+            assert_eq!(projected, json!({"usageMetadata":authoritative}));
+            let mut fallback = StreamUsageFallback::new(4096);
+            fallback.observe(&context, format!("data: {original}\n\n").as_bytes());
+            assert!(
+                fallback
+                    .finish(&context)
+                    .is_none_or(|usage| !usage.has_token_signal())
+            );
+        }
+        let mut fallback = StreamUsageFallback::new(4096);
+        let business = json!({"metadata":{"usage_metadata":native},"candidates":[{"content":{"parts":[{"functionCall":{"args":{"usage_metadata":native}}}]}}]});
+        fallback.observe(&context, format!("data: {business}\n\n").as_bytes());
+        assert!(fallback.finish(&context).is_none());
+    }
 
     #[test]
     fn stream_capture_fallback_preserves_present_null_usage_lookup_barriers() {

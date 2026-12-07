@@ -54,7 +54,7 @@ use crate::execution_runtime::oauth_retry::refresh_oauth_plan_auth_for_retry;
 #[cfg(test)]
 use crate::execution_runtime::remote_compat::post_sync_plan_to_remote_execution_runtime;
 use crate::execution_runtime::submission::{
-    resolve_local_sync_error_status_code, submit_local_core_error_or_sync_finalize,
+    build_local_core_error_or_sync_finalize_outcome, resolve_local_sync_error_status_code,
 };
 use crate::execution_runtime::transport::{
     append_upstream_response_body_chunk_with_limit, build_execution_response_body,
@@ -1980,6 +1980,7 @@ async fn apply_sync_success_effects(
     report_context: Option<&serde_json::Value>,
     payload: &GatewaySyncReportRequest,
 ) {
+    crate::execution_runtime::protocol_repair::remember_successful_sync_repairs(plan, payload);
     // A conversion error still completes the upstream attempt and releases its key lease.
     // Only a successful client response can be used for conversation continuation.
     if let Some(report_context) = report_context.filter(|_| payload.status_code < 400) {
@@ -2068,6 +2069,25 @@ pub(crate) async fn execute_execution_runtime_sync_with_retry_scope(
     report_kind: Option<String>,
     report_context: Option<serde_json::Value>,
 ) -> Result<AiAttemptExecutionOutcome<Response<Body>>, GatewayError> {
+    let mut report_context = report_context;
+    let _repair_lease =
+        if crate::execution_runtime::protocol_repair::needs_repair_lease(report_context.as_ref()) {
+            match crate::execution_runtime::protocol_repair::acquire_repair_lease(
+                state,
+                &mut report_context,
+            )
+            .await?
+            {
+                Some(guard) => Some(guard),
+                None => {
+                    return Ok(AiAttemptExecutionOutcome::retry(
+                        AiAttemptRetryScope::Credential,
+                    ))
+                }
+            }
+        } else {
+            None
+        };
     let mut retry_scope = AiAttemptRetryScope::Candidate;
     let mut fallback_response = None;
     let response = execute_execution_runtime_sync_impl(
@@ -2085,13 +2105,11 @@ pub(crate) async fn execute_execution_runtime_sync_with_retry_scope(
         Some(&mut fallback_response),
     )
     .await?;
-    Ok(match response {
-        Some(response) => AiAttemptExecutionOutcome::Responded(response),
-        None => AiAttemptExecutionOutcome::Retry {
-            scope: retry_scope,
-            fallback_response,
-        },
-    })
+    Ok(crate::execution_runtime::protocol_repair::repair_outcome(
+        response,
+        retry_scope,
+        fallback_response,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)] // internal function, grouping would add unnecessary indirection
@@ -2125,6 +2143,10 @@ async fn execute_execution_runtime_sync_impl(
         .map(Some);
     }
 
+    crate::execution_runtime::protocol_repair::apply_verified_repairs(
+        &mut plan,
+        &mut report_context,
+    );
     ensure_execution_request_candidate_slot(state, &mut plan, &mut report_context).await;
     // The executor can pass the billing ID here. Use the original trace for logs.
     let report_trace_id =
@@ -2893,6 +2915,60 @@ async fn execute_execution_runtime_sync_impl(
             .is_some()
         });
     let candidate_failed = result.status_code >= 400 && !video_delete_already_absent;
+    if candidate_failed && retry_scope_out.is_some() {
+        if let Some(mut prepared) = crate::execution_runtime::protocol_repair::prepare_refused_plan(
+            &plan, report_context.as_ref(), result.status_code,
+            local_failover_response_text.as_deref(),
+        ) {
+            prepared.continue_failover = matches!(
+                local_failover_analysis.decision, LocalFailoverDecision::RetryNextCandidate,
+            );
+            prepared.fallback_retry_scope = ai_attempt_retry_scope_from_failure_disposition(
+                crate::orchestration::classify_failure_disposition(
+                    &plan.provider_api_format, local_failover_analysis.classification, result.status_code,
+                ),
+            );
+            if let Some(body) = body_json.as_ref() {
+                crate::request_diagnostics::remember_provider_response_usage(&plan, body);
+            }
+            record_local_request_candidate_status(
+                state, &plan, report_context.as_ref(),
+                SchedulerRequestCandidateStatusUpdate {
+                    status: RequestCandidateStatus::Failed,
+                    status_code: Some(result.status_code),
+                    error_type: Some("protocol_field_refused".into()),
+                    error_message: Some(format!("upstream refused protocol field; repair {}", prepared.rule.budget_key())),
+                    latency_ms: result_latency_ms,
+                    started_at_unix_ms: Some(candidate_started_unix_secs),
+                    finished_at_unix_ms: Some(current_request_candidate_unix_ms()),
+                },
+            ).await;
+            crate::orchestration::release_local_pool_key_lease(
+                state, LocalExecutionEffectContext { plan: &plan, report_context: report_context.as_ref() },
+            ).await;
+            let mut fallback_headers = headers.clone();
+            apply_endpoint_response_header_rules(
+                state, &plan, &mut fallback_headers, body_json.as_ref(),
+            ).await?;
+            let payload = build_sync_report_payload(
+                trace_id,
+                resolve_core_sync_error_finalize_report_kind(plan_kind, &result, body_json.as_ref())
+                    .or_else(|| report_kind.clone()).unwrap_or_default(),
+                report_context.clone(),
+                result.status_code,
+                fallback_headers,
+                body_json.clone(),
+                body_base64.clone(),
+                None,
+            );
+            let mut response = crate::execution_runtime::submission::build_protocol_repair_fallback_response(
+                trace_id, decision, &payload, &body_bytes,
+                plan.request_id.as_str(), plan.candidate_id.as_deref(),
+            )?;
+            response.extensions_mut().insert(prepared);
+            return Ok(Some(response));
+        }
+    }
     if candidate_failed {
         if let Some(body) = body_json.as_ref() {
             crate::request_diagnostics::remember_provider_response_usage(&plan, body);
@@ -3392,20 +3468,23 @@ async fn execute_execution_runtime_sync_impl(
                 candidate_id,
             )?));
         }
+        let outcome = build_local_core_error_or_sync_finalize_outcome(trace_id, decision, &payload)?;
+        let usage_payload = outcome.background_report.as_ref().unwrap_or(&payload);
         record_sync_terminal_usage_and_disarm_guard(
             state,
             &plan,
-            payload.report_context.as_ref(),
-            &payload,
+            usage_payload.report_context.as_ref(),
+            usage_payload,
             candidate_started_at,
             candidate_first_byte_elapsed_ms,
             &mut terminal_guard,
         )
         .await;
-        let response =
-            submit_local_core_error_or_sync_finalize(state, trace_id, decision, payload).await?;
+        if let Some(report) = outcome.background_report {
+            spawn_sync_report(state.clone(), report);
+        }
         return Ok(Some(attach_control_metadata_headers(
-            response,
+            outcome.response,
             request_id,
             candidate_id,
         )?));
@@ -3491,6 +3570,13 @@ fn maybe_build_implicit_sync_finalize_outcome(
     body_base64: &Option<String>,
     telemetry: &Option<ExecutionTelemetry>,
 ) -> Result<Option<ImplicitSyncFinalizeOutcome>, GatewayError> {
+    // Native PreserveBytes responses also issue opaque state. Observation must
+    // not depend on whether a downstream conversion or rewrite is necessary.
+    if (200..300).contains(&status_code) {
+        if let (Some(body), Some(context)) = (body_json.as_ref(), report_context.as_ref()) {
+            aether_ai_formats::provider_compat::response_observation::observe(body, context);
+        }
+    }
     let needs_conversion = report_context
         .as_ref()
         .and_then(|value| value.get("needs_conversion"))
@@ -3498,7 +3584,47 @@ fn maybe_build_implicit_sync_finalize_outcome(
         .unwrap_or(false);
     let has_captured_stream_body = body_json.is_none() && body_base64.is_some();
     let has_cross_format_sync_body = needs_conversion && body_json.is_some();
-    if status_code >= 400 || (!has_captured_stream_body && !has_cross_format_sync_body) {
+    let needs_native_tool_shape = if (200..300).contains(&status_code) && !needs_conversion {
+        match (body_json.as_ref(), report_context.as_ref()) {
+            (Some(body), Some(context)) => {
+                aether_ai_formats::provider_compat::custom_tools::restore_response(
+                    &mut body.clone(),
+                    context,
+                )
+                .map_err(|message| GatewayError::Internal(message.into()))?
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+    // Native JSON PreserveBytes captures contain both parsed JSON and raw
+    // bytes. Only an actual unsigned Messages thinking block needs to leave
+    // that transparent path; signed/opaque responses retain their wire bytes.
+    let needs_native_thinking_shape = (200..300).contains(&status_code)
+        && !needs_conversion
+        && report_context.as_ref().is_some_and(|context| {
+            ["provider_api_format", "client_api_format"]
+                .into_iter()
+                .all(|field| {
+                    context
+                        .get(field)
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|format| format.trim().eq_ignore_ascii_case("claude:messages"))
+                })
+        })
+        && body_json.as_ref().is_some_and(|body| {
+            body.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                && aether_ai_formats::provider_compat::thinking_signature::repair_response(
+                    &mut body.clone(),
+                ) > 0
+        });
+    if status_code >= 400
+        || (!has_captured_stream_body
+            && !has_cross_format_sync_body
+            && !needs_native_tool_shape
+            && !needs_native_thinking_shape)
+    {
         return Ok(None);
     }
 
@@ -3853,6 +3979,164 @@ mod tests {
         .expect("same-format sync JSON guard should not error");
 
         assert!(outcome.is_none());
+    }
+
+    #[tokio::test]
+    async fn native_json_custom_and_search_repairs_keep_original_provider_body() {
+        use base64::Engine as _;
+        let decision = GatewayControlDecision::synthetic(
+            "/v1/responses",
+            Some("ai_public".into()),
+            Some("openai".into()),
+            Some("responses".into()),
+            Some("openai:responses".into()),
+        );
+        let context = Some(
+            json!({"provider_api_format":"openai:responses","client_api_format":"openai:responses",
+            "needs_conversion":false,"original_request_body":{"tools":[{"type":"custom","name":"exec"}]}}),
+        );
+        for (item, field, expected) in [
+            (
+                json!({"type":"function_call","id":"fc","call_id":"call","name":"exec","arguments":"{\"input\":\"echo hi\"}"}),
+                "input",
+                json!("echo hi"),
+            ),
+            (
+                json!({"type":"tool_search_call","id":"ts","arguments":{"limit":8.0}}),
+                "arguments",
+                json!({"limit":8}),
+            ),
+        ] {
+            let body = json!({"id":"r","object":"response","status":"completed","output":[item],"usage":{"input_tokens":2,"output_tokens":3}});
+            let raw = Some(
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&body).unwrap()),
+            );
+            let result = maybe_build_implicit_sync_finalize_outcome(
+                "native-tools",
+                &decision,
+                "openai_responses_sync",
+                &context,
+                200,
+                &BTreeMap::new(),
+                &Some(body.clone()),
+                &raw,
+                &None,
+            )
+            .unwrap()
+            .expect("actual native repair");
+            let report = result.outcome.background_report.as_ref().unwrap();
+            assert_eq!(report.body_json.as_ref(), Some(&body));
+            assert_eq!(
+                report.client_body_json.as_ref().unwrap()["output"][0][field],
+                expected
+            );
+        }
+        let source = json!({"id":"r","object":"response","status":"completed","output":[
+            {"type":"reasoning","id":"rs","encrypted_content":"native-seal-round6","summary":[]}
+        ]});
+        let context = Some(
+            json!({"provider_api_format":"openai:responses","client_api_format":"openai:responses",
+            "needs_conversion":false,"reasoning_carry_scope":"native-observe-round6"}),
+        );
+        assert!(maybe_build_implicit_sync_finalize_outcome(
+            "native-seal",
+            &decision,
+            "openai_responses_sync",
+            &context,
+            200,
+            &BTreeMap::new(),
+            &Some(source),
+            &None,
+            &None
+        )
+        .unwrap()
+        .is_none());
+        // Opaque observation alone must retain the transparent response path.
+    }
+
+    #[tokio::test]
+    async fn implicit_sync_finalize_native_thinking_shape_report_handles_json_and_raw_capture() {
+        use base64::Engine as _;
+        let context = Some(json!({"provider_api_format":"claude:messages",
+            "client_api_format":"claude:messages","needs_conversion":false}));
+        let decision = GatewayControlDecision::synthetic(
+            "/v1/messages",
+            Some("ai_public".into()),
+            Some("claude".into()),
+            Some("messages".into()),
+            Some("claude:messages".into()),
+        );
+        for signature in [None, Some(json!(null))] {
+            let mut body = json!({"id":"msg_native","type":"message","role":"assistant",
+                "content":[{"type":"thinking","thinking":"reason"},{"type":"text","text":"hello"}],
+                "stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":3}});
+            if let Some(signature) = signature {
+                body["content"][0]["signature"] = signature;
+            }
+            let raw = Some(
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&body).unwrap()),
+            );
+            // PreserveBytes deliberately carries both representations for JSON.
+            let finalized = maybe_build_implicit_sync_finalize_outcome(
+                "trace-native-signature",
+                &decision,
+                "claude_chat_sync",
+                &context,
+                200,
+                &BTreeMap::new(),
+                &Some(body.clone()),
+                &raw,
+                &None,
+            )
+            .unwrap()
+            .expect("unsigned native JSON must reach shape finalization");
+            let report = finalized.outcome.background_report.as_ref().unwrap();
+            assert_eq!(report.body_json.as_ref(), Some(&body));
+            assert_eq!(
+                report.client_body_json.as_ref().unwrap()["content"][0]["signature"],
+                ""
+            );
+            assert_eq!(
+                report.report_context.as_ref().unwrap()["protocol_adaptation"]["response"]
+                    ["actions"][0],
+                json!({"rule":"thinking_signature_shape","count":1,"lossy":false})
+            );
+            let bytes = axum::body::to_bytes(finalized.outcome.response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let client: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(client["content"][0]["signature"], "");
+            assert_eq!(client["usage"], body["usage"]);
+        }
+        for (status, block) in [
+            (
+                200,
+                json!({"type":"thinking","thinking":"reason","signature":"opaque"}),
+            ),
+            (200, json!({"type":"redacted_thinking","data":"opaque"})),
+            (400, json!({"type":"thinking","thinking":"reason"})),
+        ] {
+            let body = json!({"type":"message","role":"assistant","content":[block]});
+            let raw = Some(
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&body).unwrap()),
+            );
+            assert!(maybe_build_implicit_sync_finalize_outcome(
+                "trace-native-unchanged",
+                &decision,
+                "claude_chat_sync",
+                &context,
+                status,
+                &BTreeMap::new(),
+                &Some(body),
+                &raw,
+                &None,
+            )
+            .unwrap()
+            .is_none());
+        }
     }
 
     #[tokio::test]

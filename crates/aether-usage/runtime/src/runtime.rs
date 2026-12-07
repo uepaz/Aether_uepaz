@@ -6943,6 +6943,7 @@ mod tests {
                 standardized_usage: None,
                 provider_actual_service_tier: Some("default".to_string()),
                 observed_stream_finish: Some(true),
+                observation_failed: false,
                 terminal_error_message: None,
                 capture_metadata: None,
             };
@@ -10542,10 +10543,11 @@ mod tests {
 
     #[tokio::test]
     async fn lifecycle_delay_worker_respects_each_item_due_time() {
+        const ENQUEUE_DELAY: Duration = Duration::from_secs(1);
         let config = UsageRuntimeConfig {
             enabled: true,
             queue_lifecycle_events: true,
-            lifecycle_enqueue_delay_ms: 60,
+            lifecycle_enqueue_delay_ms: ENQUEUE_DELAY.as_millis() as u64,
             stream_key: "usage:events:test:per-item-delay".to_string(),
             consumer_group: "usage_consumers_test_per_item_delay".to_string(),
             consumer_block_ms: 1,
@@ -10579,7 +10581,11 @@ mod tests {
                 ),
             )
             .await;
-        sleep(Duration::from_millis(40)).await;
+        // Separate the deadlines by enough time for Windows timer granularity.
+        // The first event is awaited below instead of assuming a short sleep
+        // leaves the original test's 10ms cancellation window intact.
+        sleep(ENQUEUE_DELAY / 2).await;
+        let earliest_second_due = tokio::time::Instant::now() + ENQUEUE_DELAY;
         runtime
             .enqueue_or_write_lifecycle(
                 &store,
@@ -10595,16 +10601,30 @@ mod tests {
             )
             .await;
 
-        sleep(Duration::from_millis(50)).await;
+        let latest_second_due = tokio::time::Instant::now() + ENQUEUE_DELAY;
+        let entries = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let entries = queue
+                    .read_group("usage-test-consumer-per-item-delay-first")
+                    .await
+                    .expect("queue read should succeed");
+                if !entries.is_empty() {
+                    break entries;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first lifecycle event should reach its own deadline");
+        assert!(
+            tokio::time::Instant::now() < earliest_second_due,
+            "first event must be observed while the second event is still cancellable"
+        );
         runtime
             .lifecycle_coalescer
             .cancel("req-per-item-delay-2")
             .await;
 
-        let entries = queue
-            .read_group("usage-test-consumer-per-item-delay-first")
-            .await
-            .expect("queue read should succeed");
         assert_eq!(
             entries.len(),
             1,
@@ -10623,7 +10643,7 @@ mod tests {
             "second lifecycle event should not be emitted before its own delay"
         );
 
-        sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep_until(latest_second_due + Duration::from_millis(100)).await;
         let entries = queue
             .read_group("usage-test-consumer-per-item-delay-second")
             .await

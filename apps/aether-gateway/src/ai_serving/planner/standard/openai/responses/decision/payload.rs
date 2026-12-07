@@ -93,9 +93,53 @@ pub(crate) async fn maybe_build_local_openai_responses_decision_payload_for_cand
         )
         .await?
     };
-    let Some(resolved) = resolved else {
+    let Some(mut resolved) = resolved else {
         return Ok(None);
     };
+    let reasoning_carry_scope =
+        crate::ai_serving::planner::report_context::build_reasoning_carry_scope(
+            spec_metadata.api_format,
+            &resolved.provider_api_format,
+            input.strict_format_conversion(),
+            &input.auth_context.api_key_id,
+            &resolved.transport,
+            &resolved.upstream_url,
+            &resolved.provider_request_headers,
+            &resolved.mapped_model,
+        );
+    if aether_ai_formats::provider_compat::request_profile::finalize_request_profile(
+        aether_ai_formats::provider_compat::request_profile::RequestProfileContext {
+            format: &resolved.provider_api_format,
+            source_format: Some(
+                crate::ai_serving::planner::report_context::request_body_source_format(
+                    spec_metadata.api_format,
+                    body_json,
+                ),
+            ),
+            provider_type: &resolved.transport.provider.provider_type,
+            upstream_url: &resolved.upstream_url,
+            strict: input.strict_format_conversion(),
+            body_rules: resolved.transport.endpoint.body_rules.as_ref(),
+            headers: &resolved.provider_request_headers,
+            header_rules: resolved.transport.endpoint.header_rules.as_ref(),
+            reasoning_carry_scope: reasoning_carry_scope.as_deref(),
+        },
+        &mut resolved.provider_request_body,
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    if input.strict_format_conversion()
+        && aether_ai_formats::provider_compat::gemini_free_objects::has_lowered_free_objects(
+            spec_metadata.api_format,
+            body_json,
+            &resolved.provider_api_format,
+            &resolved.provider_request_body,
+        )
+    {
+        return Ok(None);
+    }
     let candidate = &eligible.candidate;
     let original_request_body_json = if resolved.request_redacted {
         Some(&resolved.provider_request_body)
@@ -119,6 +163,20 @@ pub(crate) async fn maybe_build_local_openai_responses_decision_payload_for_cand
         .or_else(|| resolve_transport_profile(&resolved.transport));
     let timeouts = resolve_transport_execution_timeouts(&resolved.transport);
     let mut extra_fields = serde_json::Map::new();
+    if let Some(scope) = reasoning_carry_scope {
+        extra_fields.insert(
+            "reasoning_carry_scope".into(),
+            serde_json::Value::String(scope),
+        );
+    }
+
+    crate::ai_serving::planner::report_context::insert_request_conversion_report(
+        &mut extra_fields,
+        spec_metadata.api_format,
+        &resolved.provider_api_format,
+        body_json,
+        &resolved.provider_request_body,
+    );
     if let Some(proxy_value) =
         build_request_trace_proxy_value(Some(&resolved.transport), proxy.as_ref())
     {

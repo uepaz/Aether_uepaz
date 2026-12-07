@@ -24,6 +24,71 @@ pub(crate) struct LocalCoreSyncFinalizeOutcome {
     pub(crate) background_report: Option<GatewaySyncReportRequest>,
 }
 
+/// Repeated terminal reports retain the greatest observed count, not its sum.
+pub(crate) fn merge_response_adaptation_report(context: &mut Option<Value>, report: Option<Value>) {
+    let Some(report) = report.filter(|report| report["schema_version"].as_u64() == Some(1)) else {
+        return;
+    };
+    let mut counts = BTreeMap::<String, u64>::new();
+    for source in [
+        context
+            .as_ref()
+            .and_then(|context| context.pointer("/protocol_adaptation/response")),
+        Some(&report),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(actions) = source.get("actions").and_then(Value::as_array) {
+            for action in actions.iter().take(16) {
+                let Some(
+                    rule @ ("glm_flash_tool_args_cr"
+                    | "refusal_as_text"
+                    | "json_fence_removed"
+                    | "gemini_free_object_restored"
+                    | "thinking_signature_shape"),
+                ) = action.get("rule").and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(count) = action
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .filter(|count| (1..=65_535).contains(count))
+                else {
+                    continue;
+                };
+                counts
+                    .entry(rule.to_string())
+                    .and_modify(|current| *current = (*current).max(count))
+                    .or_insert(count);
+            }
+        }
+    }
+    if counts.is_empty() {
+        return;
+    }
+    let Some(context) = context
+        .get_or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+    else {
+        return;
+    };
+    let Some(adaptation) = context
+        .entry("protocol_adaptation")
+        .or_insert_with(|| serde_json::json!({"schema_version":1}))
+        .as_object_mut()
+    else {
+        return;
+    };
+    adaptation.insert(
+        "response".into(),
+        serde_json::json!({"schema_version":1, "actions":counts.into_iter().map(|(rule,count)| {
+        serde_json::json!({"lossy":matches!(rule.as_str(), "glm_flash_tool_args_cr" | "refusal_as_text"), "rule":rule, "count":count})
+    }).collect::<Vec<_>>()}),
+    );
+}
+
 pub(crate) fn build_local_conversion_failure_outcome(
     trace_id: &str,
     decision: &GatewayControlDecision,
@@ -127,8 +192,30 @@ fn surface_report_parts_from_gateway(payload: &GatewaySyncReportRequest) -> Loca
 
 fn gateway_report_from_surface(
     source: &GatewaySyncReportRequest,
-    report: LocalSyncReportParts,
+    mut report: LocalSyncReportParts,
 ) -> GatewaySyncReportRequest {
+    if (200..300).contains(&report.status_code) {
+        if let (Some(context), Some(provider), Some(client)) = (
+            report.report_context.as_ref(),
+            report.body_json.as_ref(),
+            report.client_body_json.as_ref(),
+        ) {
+            let observed = context.get("provider_api_format").and_then(Value::as_str)
+                .zip(context.get("client_api_format").and_then(Value::as_str))
+                .and_then(|(source, target)| {
+                    if aether_ai_formats::normalize_api_format_alias(source) == "claude:messages"
+                        && aether_ai_formats::normalize_api_format_alias(target) == "claude:messages"
+                    {
+                        return aether_ai_formats::provider_compat::thinking_signature::response_adaptation_report(provider, client);
+                    }
+                    aether_ai_formats::formats::registry::response_adaptation_report_for_converted_body(
+                        source, target, provider, client,
+                        &aether_ai_formats::FormatContext::default().with_report_context(context.clone()),
+                    )
+                });
+            merge_response_adaptation_report(&mut report.report_context, observed);
+        }
+    }
     GatewaySyncReportRequest {
         trace_id: report.trace_id,
         report_kind: report.report_kind,
@@ -139,6 +226,84 @@ fn gateway_report_from_surface(
         client_body_json: report.client_body_json,
         body_base64: report.body_base64,
         telemetry: source.telemetry.clone(),
+    }
+}
+
+#[cfg(test)]
+mod native_adaptation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn round13_refusal_projection_report_survives_merge_and_metadata_sanitization() {
+        let mut context = Some(
+            json!({"protocol_adaptation":{"schema_version":1,"response":{"schema_version":1,"actions":[
+                {"rule":"refusal_as_text","count":1,"lossy":false,"text":"private refusal"}
+            ]}}}),
+        );
+        let report = json!({"schema_version":1,"actions":[
+            {"rule":"refusal_as_text","count":2,"lossy":false,"text":"private refusal"},
+            {"rule":"refusal_as_text","count":1},
+            {"rule":"refusal_as_text","count":999999},
+            {"rule":"invented","count":1}
+        ]});
+        for _ in 0..2 {
+            merge_response_adaptation_report(&mut context, Some(report.clone()));
+        }
+        let expected = json!([{"rule":"refusal_as_text","count":2,"lossy":true}]);
+        assert_eq!(
+            context.as_ref().unwrap()["protocol_adaptation"]["response"]["actions"],
+            expected
+        );
+        let sanitized =
+            aether_data_contracts::repository::usage::sanitize_usage_request_metadata(context)
+                .unwrap();
+        assert_eq!(
+            sanitized["protocol_adaptation"]["response"]["actions"],
+            expected
+        );
+        assert!(!sanitized.to_string().contains("private refusal"));
+    }
+
+    #[test]
+    fn native_thinking_shape_report_is_nonlossy_and_only_records_exact_repairs() {
+        let original = json!({"type":"message","content":[{"type":"thinking","thinking":"synthetic"}],"usage":{"input_tokens":7,"output_tokens":3}});
+        let mut patched = original.clone();
+        patched["content"][0]["signature"] = json!("");
+        let source: GatewaySyncReportRequest = serde_json::from_value(json!({
+            "trace_id":"native-report","report_kind":"local_claude_sync",
+            "status_code":200,"headers":{},
+            "report_context":{"provider_api_format":"claude:messages","client_api_format":"claude:messages","reasoning_carry_scope":"private"},
+            "body_json":original,"client_body_json":patched
+        })).unwrap();
+        let reported =
+            gateway_report_from_surface(&source, surface_report_parts_from_gateway(&source));
+        let metadata = aether_data_contracts::repository::usage::sanitize_usage_request_metadata(
+            reported.report_context,
+        )
+        .unwrap();
+        assert_eq!(
+            metadata["protocol_adaptation"]["response"]["actions"],
+            json!([{"rule":"thinking_signature_shape","count":1,"lossy":false}])
+        );
+        assert!(metadata.get("reasoning_carry_scope").is_none());
+        for status in [200, 500] {
+            let mut unmatched = source.clone();
+            unmatched.status_code = status;
+            if status == 200 {
+                unmatched.client_body_json.as_mut().unwrap()["content"][0]["thinking"] =
+                    json!("different");
+            }
+            let reported = gateway_report_from_surface(
+                &unmatched,
+                surface_report_parts_from_gateway(&unmatched),
+            );
+            assert!(reported
+                .report_context
+                .unwrap()
+                .get("protocol_adaptation")
+                .is_none());
+        }
     }
 }
 

@@ -2107,7 +2107,15 @@ async fn proxy_request_inner(
                             timeout_ms,
                         );
                     }
-                    return Err(err);
+                    return Ok(finalize_gateway_error_with_context(
+                        &state,
+                        err,
+                        &remote_addr,
+                        &request_context,
+                        EXECUTION_PATH_EXECUTION_RUNTIME_STREAM,
+                        &started_at,
+                        request_permit.take(),
+                    ));
                 }
             };
             observe_gateway_stage_ms(
@@ -2187,7 +2195,15 @@ async fn proxy_request_inner(
                         timeout_ms,
                     );
                 }
-                return Err(err);
+                return Ok(finalize_gateway_error_with_context(
+                    &state,
+                    err,
+                    &remote_addr,
+                    &request_context,
+                    EXECUTION_PATH_EXECUTION_RUNTIME_SYNC,
+                    &started_at,
+                    request_permit.take(),
+                ));
             }
         };
         observe_gateway_stage_ms(
@@ -3679,5 +3695,6 @@ mod tests {
 mod finalize;
 
 use self::finalize::{
-    finalize_gateway_response, finalize_gateway_response_with_context, request_wants_stream,
+    finalize_gateway_error_with_context, finalize_gateway_response,
+    finalize_gateway_response_with_context, request_wants_stream,
 };

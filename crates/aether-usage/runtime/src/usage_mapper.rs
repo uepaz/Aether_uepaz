@@ -18,17 +18,35 @@ impl UsageMapper {
 
         let mut usage = StandardizedUsage::new();
         apply_openai_usage_fields(raw_usage, api_format, &mut usage);
-        let mut mapping = base_mapping(api_format);
+        let mut mapping = base_mapping(api_format, raw_usage);
         if let Some(extra_mapping) = extra_mapping {
-            mapping.extend(extra_mapping.clone());
-        }
-
-        for (source_path, target_field) in mapping {
-            if let Some(value) = get_nested_value(raw_usage, &source_path) {
-                usage.set(&target_field, value.clone());
+            // A custom rule can redirect a native source away from its default
+            // field. Remove that default before applying custom rules last.
+            for source in extra_mapping.keys() {
+                mapping.remove(source);
             }
         }
 
+        let mut output_source = None;
+        for (source_path, target_field) in mapping
+            .iter()
+            .chain(extra_mapping.into_iter().flat_map(|custom| custom.iter()))
+        {
+            if let Some(value) = get_nested_value(raw_usage, source_path) {
+                usage.set(target_field, value.clone());
+                if target_field == "output_tokens" {
+                    output_source = Some(source_path.clone());
+                }
+            }
+        }
+
+        include_gemini_thought_tokens(
+            raw_usage,
+            api_format,
+            output_source.as_deref(),
+            extra_mapping,
+            &mut usage,
+        );
         derive_missing_input_tokens(raw_usage, api_format, &mut usage);
         copy_explicit_total_tokens(raw_usage, api_format, &mut usage);
         usage.normalize_cache_creation_breakdown()
@@ -77,6 +95,72 @@ fn apply_openai_usage_fields(
         if let Some(value) = value {
             usage.set(field, value.clone());
         }
+    }
+}
+
+fn include_gemini_thought_tokens(
+    raw_usage: &serde_json::Value,
+    api_format: &str,
+    output_source: Option<&str>,
+    extra_mapping: Option<&BTreeMap<String, String>>,
+    usage: &mut StandardizedUsage,
+) {
+    if api_family(api_format) != "gemini" {
+        return;
+    }
+    // Only the native candidates counter excludes thoughts. An explicitly
+    // mapped output counter is authoritative and may already include them.
+    let envelope = gemini_usage_envelope_key(raw_usage);
+    let candidates = gemini_usage_field_path(
+        raw_usage,
+        None,
+        "candidatesTokenCount",
+        "candidates_token_count",
+    );
+    let nested_candidates = envelope.and_then(|key| {
+        gemini_usage_field_path(
+            raw_usage,
+            Some(key),
+            "candidatesTokenCount",
+            "candidates_token_count",
+        )
+    });
+    let thoughts = gemini_usage_field_path(
+        raw_usage,
+        None,
+        "thoughtsTokenCount",
+        "thoughts_token_count",
+    );
+    let nested_thoughts = envelope.and_then(|key| {
+        gemini_usage_field_path(
+            raw_usage,
+            Some(key),
+            "thoughtsTokenCount",
+            "thoughts_token_count",
+        )
+    });
+    let thoughts_path = match output_source {
+        Some(source) if extra_mapping.is_some_and(|mapping| mapping.contains_key(source)) => return,
+        Some(source) if Some(source) == candidates.as_deref() => thoughts,
+        Some(source) if Some(source) == nested_candidates.as_deref() => nested_thoughts,
+        Some(_) => return,
+        None => {
+            // An explicitly remapped candidates counter is not missing. Only
+            // thought-only native usage can supply output without candidates.
+            if candidates.is_some() || nested_candidates.is_some() {
+                return;
+            }
+            nested_thoughts.or(thoughts)
+        }
+    };
+    let Some(thoughts_path) = thoughts_path else {
+        return;
+    };
+
+    if let Some(thoughts) =
+        numeric_i64(get_nested_value(raw_usage, &thoughts_path)).filter(|thoughts| *thoughts >= 0)
+    {
+        usage.output_tokens = usage.output_tokens.saturating_add(thoughts);
     }
 }
 
@@ -147,7 +231,42 @@ fn image_result_count(value: Option<&serde_json::Value>) -> Option<i64> {
     }
 }
 
-fn base_mapping(api_format: &str) -> BTreeMap<String, String> {
+/// Only these schema positions are native Gemini usage. Custom mappings keep
+/// their literal source paths and continue to run after the native defaults.
+fn gemini_usage_envelope_key(raw: &serde_json::Value) -> Option<&'static str> {
+    if raw.get("usageMetadata").is_some() {
+        Some("usageMetadata")
+    } else if raw.get("usage_metadata").is_some() {
+        Some("usage_metadata")
+    } else {
+        None
+    }
+}
+
+fn gemini_usage_field_path(
+    raw: &serde_json::Value,
+    envelope: Option<&str>,
+    camel: &str,
+    snake: &str,
+) -> Option<String> {
+    let object = match envelope {
+        Some(key) => raw.get(key)?,
+        None => raw,
+    };
+    let field = if object.get(camel).is_some() {
+        camel
+    } else if object.get(snake).is_some() {
+        snake
+    } else {
+        return None;
+    };
+    Some(match envelope {
+        Some(key) => format!("{key}.{field}"),
+        None => field.to_owned(),
+    })
+}
+
+fn base_mapping(api_format: &str, raw_usage: &serde_json::Value) -> BTreeMap<String, String> {
     let mut mapping = BTreeMap::new();
     match api_family(api_format).as_str() {
         "openai" => {
@@ -162,27 +281,34 @@ fn base_mapping(api_format: &str) -> BTreeMap<String, String> {
             );
         }
         "gemini" => {
-            mapping.insert("promptTokenCount".to_string(), "input_tokens".to_string());
-            mapping.insert(
-                "candidatesTokenCount".to_string(),
-                "output_tokens".to_string(),
-            );
-            mapping.insert(
-                "cachedContentTokenCount".to_string(),
-                "cache_read_tokens".to_string(),
-            );
-            mapping.insert(
-                "usageMetadata.promptTokenCount".to_string(),
-                "input_tokens".to_string(),
-            );
-            mapping.insert(
-                "usageMetadata.candidatesTokenCount".to_string(),
-                "output_tokens".to_string(),
-            );
-            mapping.insert(
-                "usageMetadata.cachedContentTokenCount".to_string(),
-                "cache_read_tokens".to_string(),
-            );
+            // Select aliases before constructing the ordered map. Adding both
+            // spellings would let lexicographic order override a present camel
+            // field (including an authoritative null or zero).
+            for scope in std::iter::once(None).chain(gemini_usage_envelope_key(raw_usage).map(Some))
+            {
+                for (camel, snake, target) in [
+                    ("promptTokenCount", "prompt_token_count", "input_tokens"),
+                    (
+                        "candidatesTokenCount",
+                        "candidates_token_count",
+                        "output_tokens",
+                    ),
+                    (
+                        "thoughtsTokenCount",
+                        "thoughts_token_count",
+                        "reasoning_tokens",
+                    ),
+                    (
+                        "cachedContentTokenCount",
+                        "cached_content_token_count",
+                        "cache_read_tokens",
+                    ),
+                ] {
+                    if let Some(path) = gemini_usage_field_path(raw_usage, scope, camel, snake) {
+                        mapping.insert(path, target.to_owned());
+                    }
+                }
+            }
         }
         "claude" | "anthropic" => {
             mapping.insert("input_tokens".to_string(), "input_tokens".to_string());
@@ -251,7 +377,22 @@ fn copy_explicit_total_tokens(
     usage: &mut StandardizedUsage,
 ) {
     let total_tokens = match api_family(api_format).as_str() {
-        "gemini" => numeric_i64(raw_usage.get("totalTokenCount")),
+        "gemini" => {
+            gemini_usage_field_path(raw_usage, None, "totalTokenCount", "total_token_count")
+                .and_then(|path| numeric_i64(get_nested_value(raw_usage, &path)))
+                .or_else(|| {
+                    gemini_usage_envelope_key(raw_usage)
+                        .and_then(|key| {
+                            gemini_usage_field_path(
+                                raw_usage,
+                                Some(key),
+                                "totalTokenCount",
+                                "total_token_count",
+                            )
+                        })
+                        .and_then(|path| numeric_i64(get_nested_value(raw_usage, &path)))
+                })
+        }
         _ => numeric_i64(raw_usage.get("total_tokens")),
     };
     if let Some(total_tokens) = total_tokens.filter(|value| *value > 0) {
@@ -283,13 +424,20 @@ fn resolve_usage_value<'a>(
 ) -> Option<&'a serde_json::Value> {
     match family {
         "gemini" => {
-            if let Some(usage) = response.get("usageMetadata") {
+            if let Some(usage) = response
+                .get("usageMetadata")
+                .or_else(|| response.get("usage_metadata"))
+            {
                 return Some(usage);
             }
             if let Some(usage) = response
                 .get("candidates")
                 .and_then(|value| value.get(0))
-                .and_then(|value| value.get("usageMetadata"))
+                .and_then(|value| {
+                    value
+                        .get("usageMetadata")
+                        .or_else(|| value.get("usage_metadata"))
+                })
             {
                 return Some(usage);
             }
@@ -788,6 +936,312 @@ mod tests {
         assert_eq!(usage.input_tokens, 14);
         assert_eq!(usage.output_tokens, 6);
         assert_eq!(usage.cache_read_tokens, 2);
+    }
+
+    #[test]
+    fn round16_gemini_reported_usage_accepts_protocol_case_aliases() {
+        use serde_json::json;
+        for outer in ["usageMetadata", "usage_metadata"] {
+            for native in [
+                json!({"promptTokenCount":7,"candidatesTokenCount":3,"thoughtsTokenCount":2,"cachedContentTokenCount":4,"totalTokenCount":12}),
+                json!({"prompt_token_count":7,"candidates_token_count":3,"thoughts_token_count":2,"cached_content_token_count":4,"total_token_count":12}),
+            ] {
+                let mut response = json!({});
+                response[outer] = native;
+                for wrapped in [
+                    response.clone(),
+                    json!({"response":response}),
+                    json!({"chunks":[response]}),
+                    json!({"candidates":[response]}),
+                ] {
+                    let usage = map_usage_from_response(&wrapped, "gemini:generate_content");
+                    assert_eq!(
+                        (
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            usage.reasoning_tokens,
+                            usage.cache_read_tokens
+                        ),
+                        (7, 5, 2, 4),
+                        "{wrapped}"
+                    );
+                    assert_eq!(
+                        usage.dimensions.get("total_tokens"),
+                        Some(&json!(12)),
+                        "{wrapped}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round16_gemini_reported_usage_camel_fields_win_even_when_zero_or_null() {
+        use serde_json::json;
+        let snake = json!({"prompt_token_count":99,"candidates_token_count":99,"thoughts_token_count":99,"cached_content_token_count":99,"total_token_count":999});
+        let camel = json!({"promptTokenCount":7,"prompt_token_count":99,
+            "candidatesTokenCount":3,"candidates_token_count":99,"thoughtsTokenCount":2,"thoughts_token_count":99,
+            "cachedContentTokenCount":4,"cached_content_token_count":99,"totalTokenCount":12,"total_token_count":999});
+        let usage = map_usage_from_response(
+            &json!({"usageMetadata":camel,"usage_metadata":snake}),
+            "gemini:generate_content",
+        );
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.reasoning_tokens,
+                usage.cache_read_tokens
+            ),
+            (7, 5, 2, 4)
+        );
+        assert_eq!(usage.dimensions.get("total_tokens"), Some(&json!(12)));
+        for authoritative in [
+            json!(null),
+            json!({}),
+            json!({"promptTokenCount":0,"candidatesTokenCount":0,"thoughtsTokenCount":0,"cachedContentTokenCount":0,
+            "prompt_token_count":99,"candidates_token_count":99,"thoughts_token_count":99,"cached_content_token_count":99}),
+        ] {
+            let usage = map_usage_from_response(
+                &json!({"usageMetadata":authoritative,"usage_metadata":snake}),
+                "gemini:generate_content",
+            );
+            assert!(
+                !usage.has_token_signal(),
+                "an explicit camel value must not fall through: {authoritative}"
+            );
+        }
+    }
+
+    #[test]
+    fn round16_gemini_reported_usage_does_not_scan_business_json() {
+        use serde_json::json;
+        let evidence = json!({"usage_metadata":{"prompt_token_count":99,"candidates_token_count":99,"total_token_count":198}});
+        for response in [
+            json!({"metadata":evidence}),
+            json!({"schema":evidence}),
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":evidence}}]}}]}),
+        ] {
+            assert!(
+                !map_usage_from_response(&response, "gemini:generate_content").has_token_signal(),
+                "{response}"
+            );
+        }
+    }
+
+    #[test]
+    fn round16_gemini_snake_usage_keeps_custom_mapping_authoritative() {
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        let native =
+            json!({"candidates_token_count":3,"thoughts_token_count":2,"total_token_count":5});
+        for (raw, source) in [
+            (native.clone(), "candidates_token_count"),
+            (
+                json!({"usage_metadata":native}),
+                "usage_metadata.candidates_token_count",
+            ),
+            (
+                json!({"usageMetadata":native}),
+                "usageMetadata.candidates_token_count",
+            ),
+        ] {
+            let regular = map_usage(&raw, "gemini:generate_content");
+            assert_eq!((regular.output_tokens, regular.reasoning_tokens), (5, 2));
+            assert_eq!(regular.dimensions["total_tokens"], 5);
+            for (target, expected) in [("output_tokens", 3), ("native_candidates", 0)] {
+                let mapping = BTreeMap::from([(source.to_owned(), target.to_owned())]);
+                let custom =
+                    super::UsageMapper::map(&raw, "gemini:generate_content", Some(&mapping));
+                assert_eq!(
+                    (custom.output_tokens, custom.reasoning_tokens),
+                    (expected, 2),
+                    "{raw}; {target}"
+                );
+            }
+        }
+        let thought_only = map_usage(
+            &json!({"usage_metadata":{"thoughts_token_count":2}}),
+            "gemini:generate_content",
+        );
+        assert_eq!(
+            (thought_only.output_tokens, thought_only.reasoning_tokens),
+            (2, 2)
+        );
+    }
+
+    #[test]
+    fn gemini_native_thoughts_are_inclusive_output_in_json_and_sse() {
+        use aether_ai_formats::formats::shared::sse_framing::SseEventFramer;
+        use aether_ai_formats::formats::shared::stream_core::StreamingStandardTerminalObserver;
+        use serde_json::json;
+        let response = json!({
+            "candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"thoughtsTokenCount":2,
+                             "cachedContentTokenCount":4,"totalTokenCount":12}
+        });
+        let usage = map_usage_from_response(&response, "gemini:generate_content");
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.reasoning_tokens
+            ),
+            (7, 5, 2)
+        );
+        assert_eq!(usage.cache_read_tokens, 4);
+        assert_eq!(usage.dimensions["total_tokens"], 12);
+
+        let context = json!({"provider_api_format":"gemini:generate_content","client_api_format":"gemini:generate_content"});
+        let mut observer = StreamingStandardTerminalObserver::default();
+        let mut framer = SseEventFramer::new(64 * 1024);
+        let wire = format!("data: {response}\n\n");
+        for chunk in wire.as_bytes().chunks(7) {
+            framer
+                .push_chunk(chunk, |event| {
+                    observer.push_sse_event(&context, event.event.as_deref(), &event.data)
+                })
+                .unwrap();
+        }
+        framer
+            .finish(|event| observer.push_sse_event(&context, event.event.as_deref(), &event.data))
+            .unwrap();
+        let streamed = observer
+            .finish(&context)
+            .unwrap()
+            .unwrap()
+            .standardized_usage
+            .unwrap();
+        assert_eq!(
+            (
+                streamed.input_tokens,
+                streamed.output_tokens,
+                streamed.reasoning_tokens
+            ),
+            (7, 5, 2)
+        );
+
+        for wrapped in [
+            response.clone(),
+            json!({"response":response}),
+            json!({"chunks":[response]}),
+        ] {
+            let mapped = map_usage_from_response(&wrapped, "gemini:generate_content");
+            assert_eq!(
+                (
+                    mapped.input_tokens,
+                    mapped.output_tokens,
+                    mapped.reasoning_tokens
+                ),
+                (7, 5, 2)
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_direct_and_nested_aliases_do_not_add_thoughts_twice() {
+        use serde_json::json;
+        let raw = json!({"promptTokenCount":7,"candidatesTokenCount":3,"thoughtsTokenCount":2,"totalTokenCount":12});
+        for value in [
+            raw.clone(),
+            json!({"usageMetadata":raw}),
+            json!({"candidatesTokenCount":3,"thoughtsTokenCount":2,"usageMetadata":raw}),
+        ] {
+            let usage = map_usage(&value, "gemini:generate_content");
+            assert_eq!((usage.output_tokens, usage.reasoning_tokens), (5, 2));
+            assert_eq!(usage.dimensions["total_tokens"], 12);
+        }
+    }
+
+    #[test]
+    fn gemini_thought_only_zero_missing_and_overflow_counts() {
+        use serde_json::json;
+        for (raw, expected) in [
+            (json!({"candidatesTokenCount":3}), 3),
+            (json!({"candidatesTokenCount":3,"thoughtsTokenCount":0}), 3),
+            (json!({"candidatesTokenCount":0,"thoughtsTokenCount":2}), 2),
+            (json!({"thoughtsTokenCount":2}), 2),
+            (json!({"usageMetadata":{"thoughtsTokenCount":2}}), 2),
+            (
+                json!({"candidatesTokenCount":i64::MAX,"thoughtsTokenCount":2}),
+                i64::MAX,
+            ),
+        ] {
+            assert_eq!(
+                map_usage(&raw, "gemini:generate_content").output_tokens,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_explicit_output_mapping_is_authoritative_and_reasoning_override_is_separate() {
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        let raw = json!({"candidatesTokenCount":3,"thoughtsTokenCount":2,"provider_total":9,"reasoning_override":99});
+        for (source, expected_output) in [("provider_total", 9), ("candidatesTokenCount", 3)] {
+            let mapping = BTreeMap::from([(source.to_owned(), "output_tokens".to_owned())]);
+            let usage = super::UsageMapper::map(&raw, "gemini:generate_content", Some(&mapping));
+            assert_eq!(usage.output_tokens, expected_output);
+            assert_eq!(usage.reasoning_tokens, 2);
+        }
+        let remap = BTreeMap::from([(
+            "candidatesTokenCount".to_owned(),
+            "native_candidates".to_owned(),
+        )]);
+        let usage = super::UsageMapper::map(&raw, "gemini:generate_content", Some(&remap));
+        assert_eq!(usage.output_tokens, 0);
+        assert_eq!(usage.dimensions["native_candidates"], 3);
+
+        let reasoning = BTreeMap::from([
+            (
+                "thoughtsTokenCount".to_owned(),
+                "native_thoughts".to_owned(),
+            ),
+            (
+                "reasoning_override".to_owned(),
+                "reasoning_tokens".to_owned(),
+            ),
+        ]);
+        let usage = super::UsageMapper::map(&raw, "gemini:generate_content", Some(&reasoning));
+        assert_eq!((usage.output_tokens, usage.reasoning_tokens), (5, 99));
+    }
+
+    #[test]
+    fn gemini_nested_native_usage_cannot_overwrite_custom_output_by_source_sort_order() {
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        let native = json!({"promptTokenCount":7,"candidatesTokenCount":3,"thoughtsTokenCount":2});
+        for nested in [false, true] {
+            for custom_source in ["a_total", "provider_total", "z_total"] {
+                let mut raw = if nested {
+                    json!({"usageMetadata":native})
+                } else {
+                    native.clone()
+                };
+                raw[custom_source] = json!(9);
+                let mapping =
+                    BTreeMap::from([(custom_source.to_owned(), "output_tokens".to_owned())]);
+                let usage =
+                    super::UsageMapper::map(&raw, "gemini:generate_content", Some(&mapping));
+                assert_eq!(
+                    (usage.output_tokens, usage.reasoning_tokens),
+                    (9, 2),
+                    "{custom_source}; nested={nested}"
+                );
+            }
+        }
+        let mapping = BTreeMap::from([(
+            "usageMetadata.candidatesTokenCount".to_owned(),
+            "native_candidates".to_owned(),
+        )]);
+        let usage = super::UsageMapper::map(
+            &json!({"usageMetadata":native}),
+            "gemini:generate_content",
+            Some(&mapping),
+        );
+        assert_eq!(usage.output_tokens, 0);
+        assert_eq!(usage.dimensions["native_candidates"], 3);
     }
 
     #[test]

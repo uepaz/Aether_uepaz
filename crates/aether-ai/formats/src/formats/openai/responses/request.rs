@@ -9,8 +9,9 @@ use crate::{
     formats::openai::shared::map_thinking_budget_to_openai_reasoning_effort,
     protocol::canonical::{
         canonical_response_format_to_openai_responses, canonical_tool_is_openai_custom,
-        canonical_tool_use_to_openai_responses_input_item, is_claude_messages_request,
-        is_claude_system_instruction, is_claude_thinking_block, is_claude_tool_result,
+        canonical_tool_result_content_blocks, canonical_tool_use_to_openai_responses_input_item,
+        is_claude_messages_request, is_claude_system_instruction, is_claude_thinking_block,
+        is_claude_tool_result, is_gemini_tool_result, is_google_chat_tool_result,
         is_openai_responses_content_block, is_openai_responses_input_message,
         is_openai_responses_raw_block, is_openai_responses_raw_content_block,
         is_openai_thinking_block, media_data_or_url, namespace_extension_object,
@@ -158,7 +159,7 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
             Value::Object(reasoning.clone()),
         );
         canonical.thinking = Some(CanonicalThinkingConfig {
-            enabled: true,
+            enabled: reasoning.get("effort").and_then(Value::as_str) != Some("none"),
             budget_tokens: reasoning.get("budget_tokens").and_then(Value::as_u64),
             extensions,
         });
@@ -213,6 +214,9 @@ pub fn to_raw(
     upstream_is_stream: bool,
     compact: bool,
 ) -> Option<Value> {
+    let prepared =
+        crate::protocol::canonical::canonical_request_with_json_value_instruction(canonical);
+    let canonical = prepared.as_ref();
     let mut output = Map::new();
     output.insert("model".to_string(), Value::String(mapped_model.to_string()));
 
@@ -396,6 +400,7 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
     let mut input = Vec::new();
     let mut next_generated_tool_call_index = 0usize;
     let mut pending_tool_call_ids = VecDeque::new();
+    let mut known_tool_result_types = BTreeMap::<String, Option<&'static str>>::new();
     for message in &canonical.messages {
         let strip_claude_billing_header_from_text =
             is_claude_messages_request(&canonical.extensions)
@@ -417,7 +422,8 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
             {
                 "developer"
             }
-            CanonicalRole::System | CanonicalRole::Developer => continue,
+            CanonicalRole::System => "system",
+            CanonicalRole::Developer => "developer",
         };
         let mut content = Vec::new();
         let mut saw_tool_item = false;
@@ -434,9 +440,26 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
                     let call_id = responses_tool_call_id(id, &mut next_generated_tool_call_index);
                     let tool_name = responses_tool_name(name);
                     pending_tool_call_ids.push_back(call_id.clone());
-                    input.push(canonical_tool_use_to_openai_responses_input_item(
+                    let item = canonical_tool_use_to_openai_responses_input_item(
                         &call_id, &tool_name, arguments, extensions,
-                    ));
+                    );
+                    let result_type = match item.get("type").and_then(Value::as_str) {
+                        Some("custom_tool_call") => Some("custom_tool_call_output"),
+                        Some("function_call") => Some("function_call_output"),
+                        _ => None,
+                    };
+                    // Chat SDK tool results have only role/tool_call_id/content.
+                    // Recover the result kind only from an unambiguous preceding
+                    // call; conflicting reuse of an ID cannot select custom.
+                    known_tool_result_types
+                        .entry(call_id)
+                        .and_modify(|known| {
+                            if *known != result_type {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(result_type);
+                    input.push(item);
                 }
                 CanonicalContentBlock::ToolResult {
                     tool_use_id,
@@ -461,6 +484,9 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
                         "type".to_string(),
                         Value::String(
                             responses_tool_result_item_type(extensions)
+                                .or_else(|| {
+                                    known_tool_result_types.get(&call_id).copied().flatten()
+                                })
                                 .unwrap_or("function_call_output")
                                 .to_string(),
                         ),
@@ -1123,12 +1149,43 @@ fn canonical_tool_choice_to_responses(
     }
 }
 
-fn responses_tool_result_payload(
+pub(crate) fn responses_tool_result_payload(
     output: Option<&Value>,
     content_text: Option<&str>,
     is_error: bool,
     extensions: &BTreeMap<String, Value>,
 ) -> Option<(Value, Vec<Value>)> {
+    if is_gemini_tool_result(extensions) || is_google_chat_tool_result(extensions) {
+        let blocks = canonical_tool_result_content_blocks(output, content_text, extensions)?;
+        if blocks
+            .iter()
+            .any(|block| !matches!(block, CanonicalContentBlock::Text { .. }))
+        {
+            let parts = blocks
+                .iter()
+                .filter(|block| !matches!(block, CanonicalContentBlock::Text { text, .. } if text.is_empty()))
+                .map(|block| match block {
+                    CanonicalContentBlock::File { media_type: Some(mime), .. }
+                        if mime.starts_with("audio/") || mime.starts_with("video/") => None,
+                    CanonicalContentBlock::Text { .. }
+                    | CanonicalContentBlock::Image { .. }
+                    | CanonicalContentBlock::File { .. } => canonical_block_to_responses_input_part(block, "user", false),
+                    // Tool outputs support text, images and files. A media
+                    // kind without a native output representation must fail
+                    // conversion instead of becoming base64 JSON text.
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let output = Value::Array(parts);
+            return Some((encode_tool_result_error(output, is_error), Vec::new()));
+        }
+        // Plain JSON, including content-shaped arrays, remains one textual
+        // business result. Only native FunctionResponse.parts can add media.
+        return Some((
+            responses_tool_result_output(output, content_text, is_error),
+            Vec::new(),
+        ));
+    }
     if let Some(Value::Array(parts)) = output {
         if is_claude_tool_result(extensions) {
             return claude_tool_result_parts_to_responses_payload(parts, is_error);
@@ -1151,7 +1208,8 @@ fn responses_tool_result_item_type(extensions: &BTreeMap<String, Value>) -> Opti
         .and_then(Value::as_str)?;
     matches!(
         item_type,
-        "custom_tool_call_output"
+        "function_call_output"
+            | "custom_tool_call_output"
             | "local_shell_call_output"
             | "shell_call_output"
             | "apply_patch_call_output"
@@ -1492,6 +1550,71 @@ mod tests {
             json!({ "source": "claude_tool_result" }),
         );
         extensions
+    }
+
+    #[test]
+    fn round7_chat_custom_tool_results_follow_only_unambiguous_call_identity() {
+        let ctx = crate::formats::context::FormatContext::default();
+        let chat = json!({"model":"native","messages":[
+            {"role":"assistant","tool_calls":[
+                {"id":"custom","type":"custom","custom":{"name":"exec","input":"184467440737095516160"}},
+                {"id":"function","type":"function","function":{"name":"lookup","arguments":"{}"}},
+                {"id":"ambiguous","type":"function","function":{"name":"lookup","arguments":"{}"}},
+                {"id":"ambiguous","type":"custom","custom":{"name":"exec","input":"raw"}}
+            ]},
+            {"role":"tool","tool_call_id":"custom","content":"custom result"},
+            {"role":"tool","tool_call_id":"function","content":"function result"},
+            {"role":"tool","tool_call_id":"ambiguous","content":"ambiguous result"},
+            {"role":"tool","tool_call_id":"unknown","content":"unknown result"}
+        ]});
+        let canonical = crate::formats::openai::chat::request::from(&chat, &ctx).unwrap();
+        let body = to_raw(&canonical, "native", false, false).unwrap();
+        let items = body["input"].as_array().unwrap();
+        for (id, expected) in [
+            ("custom", "custom_tool_call_output"),
+            ("function", "function_call_output"),
+            ("ambiguous", "function_call_output"),
+            ("unknown", "function_call_output"),
+        ] {
+            let result = items
+                .iter()
+                .find(|item| item["call_id"] == id && item.get("output").is_some())
+                .unwrap();
+            assert_eq!(result["type"], expected, "result for {id}");
+        }
+        assert_eq!(items[0]["input"], "184467440737095516160");
+    }
+
+    #[test]
+    fn round7_explicit_result_type_wins_over_preceding_custom_call_inference() {
+        let ctx = crate::formats::context::FormatContext::default();
+        let chat = json!({"model":"native","messages":[
+            {"role":"assistant","tool_calls":[{"id":"custom","type":"custom","custom":{"name":"exec","input":"raw"}}]},
+            {"role":"tool","tool_call_id":"custom","content":"ok"}
+        ]});
+        let canonical = crate::formats::openai::chat::request::from(&chat, &ctx).unwrap();
+        for kind in [
+            "function_call_output",
+            "custom_tool_call_output",
+            "local_shell_call_output",
+        ] {
+            let mut canonical = canonical.clone();
+            for block in canonical
+                .messages
+                .iter_mut()
+                .flat_map(|message| &mut message.content)
+            {
+                if let CanonicalContentBlock::ToolResult { extensions, .. } = block {
+                    extensions.insert(
+                        super::OPENAI_RESPONSES_EXTENSION_NAMESPACE.into(),
+                        json!({"item_type":kind}),
+                    );
+                }
+            }
+            let body = to_raw(&canonical, "native", false, false).unwrap();
+            assert_eq!(body["input"][1]["type"], kind);
+            assert_eq!(body["input"][1]["call_id"], "custom");
+        }
     }
 
     #[test]

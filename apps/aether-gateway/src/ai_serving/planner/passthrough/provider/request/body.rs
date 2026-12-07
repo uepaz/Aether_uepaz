@@ -3,7 +3,7 @@ use serde_json::Value;
 use super::super::LocalSameFormatProviderSpec;
 use crate::ai_serving::transport::{
     build_same_format_provider_request_body as build_same_format_provider_request_body_impl,
-    build_same_format_provider_request_body_for_operation as build_same_format_provider_request_body_with_compatibility_report_impl,
+    build_same_format_provider_request_body_for_operation_and_provider_type as build_same_format_provider_request_body_with_compatibility_report_impl,
     SameFormatProviderFamily, SameFormatProviderRequestBodyInput,
     SameFormatProviderRequestBodyOutput,
 };
@@ -55,6 +55,7 @@ pub(crate) fn build_same_format_provider_request_body_with_compatibility_report(
     enable_model_directives: bool,
     reasoning_replay_policy: crate::ai_serving::OpenAiResponsesReasoningReplayPolicy,
     strict_format_conversion: bool,
+    provider_type: &str,
 ) -> Option<SameFormatProviderRequestBodyOutput> {
     build_same_format_provider_request_body_with_compatibility_report_impl(
         SameFormatProviderRequestBodyInput {
@@ -76,6 +77,7 @@ pub(crate) fn build_same_format_provider_request_body_with_compatibility_report(
         reasoning_replay_policy,
         spec.operation,
         strict_format_conversion,
+        provider_type,
     )
 }
 

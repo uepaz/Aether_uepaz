@@ -10,7 +10,47 @@ pub enum LocalCoreSyncErrorKind {
     ContextLengthExceeded,
     RequestTooLarge,
     Overloaded,
+    DeadlineExceeded,
+    Cancelled,
+    Conflict,
+    NotImplemented,
     ServerError,
+}
+
+impl LocalCoreSyncErrorKind {
+    pub fn from_error_name(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "deadline_exceeded" | "timeout_error" | "request_timeout" => Self::DeadlineExceeded,
+            "cancelled" | "canceled" => Self::Cancelled,
+            "aborted" | "already_exists" | "conflict_error" => Self::Conflict,
+            "unimplemented" | "not_implemented" => Self::NotImplemented,
+            _ => return None,
+        })
+    }
+
+    pub fn from_http_status(status: u16) -> Self {
+        match status {
+            400 | 405 | 422 => Self::InvalidRequest,
+            401 => Self::Authentication,
+            403 => Self::PermissionDenied,
+            404 => Self::NotFound,
+            408 | 504 => Self::DeadlineExceeded,
+            409 => Self::Conflict,
+            413 => Self::RequestTooLarge,
+            429 => Self::RateLimit,
+            499 => Self::Cancelled,
+            501 => Self::NotImplemented,
+            502 | 503 | 529 => Self::Overloaded,
+            _ => Self::ServerError,
+        }
+    }
+
+    pub fn default_http_status(self) -> u16 {
+        match self {
+            Self::RequestTooLarge => 413,
+            _ => map_local_sync_error_kind_to_gemini_code(self),
+        }
+    }
 }
 
 pub fn is_core_error_finalize_kind(report_kind: &str) -> bool {
@@ -35,6 +75,25 @@ pub fn build_core_error_body_for_client_format(
     code: Option<&str>,
     kind: LocalCoreSyncErrorKind,
 ) -> Option<Value> {
+    build_core_error_body_for_client_format_with_status(
+        client_api_format,
+        message,
+        code,
+        kind,
+        None,
+    )
+}
+
+/// Keep a known transport/event status when rebuilding a protocol error. The
+/// symbolic provider code is separate: it is not necessarily an HTTP status.
+pub fn build_core_error_body_for_client_format_with_status(
+    client_api_format: &str,
+    message: &str,
+    code: Option<&str>,
+    kind: LocalCoreSyncErrorKind,
+    status_code: Option<u16>,
+) -> Option<Value> {
+    let status_code = status_code.filter(|status| (400..600).contains(status));
     let mut error_object = Map::new();
     error_object.insert("message".to_string(), Value::String(message.to_string()));
 
@@ -74,12 +133,20 @@ pub fn build_core_error_body_for_client_format(
             Value::Object(Map::from_iter([
                 (
                     "code".to_string(),
-                    Value::from(map_local_sync_error_kind_to_gemini_code(kind)),
+                    Value::from(
+                        status_code
+                            .unwrap_or_else(|| map_local_sync_error_kind_to_gemini_code(kind)),
+                    ),
                 ),
                 ("message".to_string(), Value::String(message.to_string())),
                 (
                     "status".to_string(),
-                    Value::String(map_local_sync_error_kind_to_gemini_status(kind).to_string()),
+                    Value::String(
+                        status_code
+                            .map(gemini_status_for_http_status)
+                            .unwrap_or_else(|| map_local_sync_error_kind_to_gemini_status(kind))
+                            .to_string(),
+                    ),
                 ),
             ])),
         )]))),
@@ -89,7 +156,9 @@ pub fn build_core_error_body_for_client_format(
 
 fn map_local_sync_error_kind_to_openai_type(kind: LocalCoreSyncErrorKind) -> &'static str {
     match kind {
-        LocalCoreSyncErrorKind::InvalidRequest => "invalid_request_error",
+        LocalCoreSyncErrorKind::InvalidRequest
+        | LocalCoreSyncErrorKind::Cancelled
+        | LocalCoreSyncErrorKind::Conflict => "invalid_request_error",
         LocalCoreSyncErrorKind::Authentication => "authentication_error",
         LocalCoreSyncErrorKind::PermissionDenied => "permission_error",
         LocalCoreSyncErrorKind::NotFound => "not_found_error",
@@ -97,22 +166,28 @@ fn map_local_sync_error_kind_to_openai_type(kind: LocalCoreSyncErrorKind) -> &'s
         LocalCoreSyncErrorKind::ContextLengthExceeded | LocalCoreSyncErrorKind::RequestTooLarge => {
             "context_length_exceeded"
         }
-        LocalCoreSyncErrorKind::Overloaded | LocalCoreSyncErrorKind::ServerError => "server_error",
+        LocalCoreSyncErrorKind::Overloaded
+        | LocalCoreSyncErrorKind::ServerError
+        | LocalCoreSyncErrorKind::DeadlineExceeded
+        | LocalCoreSyncErrorKind::NotImplemented => "server_error",
     }
 }
 
 fn map_local_sync_error_kind_to_claude_type(kind: LocalCoreSyncErrorKind) -> &'static str {
     match kind {
-        LocalCoreSyncErrorKind::InvalidRequest | LocalCoreSyncErrorKind::ContextLengthExceeded => {
-            "invalid_request_error"
-        }
+        LocalCoreSyncErrorKind::InvalidRequest
+        | LocalCoreSyncErrorKind::ContextLengthExceeded
+        | LocalCoreSyncErrorKind::Cancelled
+        | LocalCoreSyncErrorKind::Conflict => "invalid_request_error",
         LocalCoreSyncErrorKind::RequestTooLarge => "request_too_large",
         LocalCoreSyncErrorKind::Authentication => "authentication_error",
         LocalCoreSyncErrorKind::PermissionDenied => "permission_error",
         LocalCoreSyncErrorKind::NotFound => "not_found_error",
         LocalCoreSyncErrorKind::RateLimit => "rate_limit_error",
         LocalCoreSyncErrorKind::Overloaded => "overloaded_error",
-        LocalCoreSyncErrorKind::ServerError => "api_error",
+        LocalCoreSyncErrorKind::ServerError
+        | LocalCoreSyncErrorKind::DeadlineExceeded
+        | LocalCoreSyncErrorKind::NotImplemented => "api_error",
     }
 }
 
@@ -126,6 +201,10 @@ fn map_local_sync_error_kind_to_gemini_code(kind: LocalCoreSyncErrorKind) -> u16
         LocalCoreSyncErrorKind::NotFound => 404,
         LocalCoreSyncErrorKind::RateLimit => 429,
         LocalCoreSyncErrorKind::Overloaded => 503,
+        LocalCoreSyncErrorKind::DeadlineExceeded => 504,
+        LocalCoreSyncErrorKind::Cancelled => 499,
+        LocalCoreSyncErrorKind::Conflict => 409,
+        LocalCoreSyncErrorKind::NotImplemented => 501,
         LocalCoreSyncErrorKind::ServerError => 500,
     }
 }
@@ -140,12 +219,68 @@ fn map_local_sync_error_kind_to_gemini_status(kind: LocalCoreSyncErrorKind) -> &
         LocalCoreSyncErrorKind::NotFound => "NOT_FOUND",
         LocalCoreSyncErrorKind::RateLimit => "RESOURCE_EXHAUSTED",
         LocalCoreSyncErrorKind::Overloaded => "UNAVAILABLE",
+        LocalCoreSyncErrorKind::DeadlineExceeded => "DEADLINE_EXCEEDED",
+        LocalCoreSyncErrorKind::Cancelled => "CANCELLED",
+        LocalCoreSyncErrorKind::Conflict => "ABORTED",
+        LocalCoreSyncErrorKind::NotImplemented => "UNIMPLEMENTED",
         LocalCoreSyncErrorKind::ServerError => "INTERNAL",
+    }
+}
+
+fn gemini_status_for_http_status(status: u16) -> &'static str {
+    match status {
+        400 | 405 | 413 | 422 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        403 => "PERMISSION_DENIED",
+        404 => "NOT_FOUND",
+        408 | 504 => "DEADLINE_EXCEEDED",
+        409 => "ABORTED",
+        429 => "RESOURCE_EXHAUSTED",
+        499 => "CANCELLED",
+        500 => "INTERNAL",
+        501 => "UNIMPLEMENTED",
+        502 | 503 | 529 => "UNAVAILABLE",
+        _ => "UNKNOWN",
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gemini_error_body_preserves_http_status_independent_of_symbolic_code() {
+        for (status, expected) in [
+            (408, "DEADLINE_EXCEEDED"),
+            (409, "ABORTED"),
+            (422, "INVALID_ARGUMENT"),
+            (499, "CANCELLED"),
+            (501, "UNIMPLEMENTED"),
+            (504, "DEADLINE_EXCEEDED"),
+            (502, "UNAVAILABLE"),
+            (529, "UNAVAILABLE"),
+            (418, "UNKNOWN"),
+        ] {
+            let body = super::build_core_error_body_for_client_format_with_status(
+                "gemini:generate_content",
+                "specific failure",
+                Some("provider_code"),
+                LocalCoreSyncErrorKind::ServerError,
+                Some(status),
+            )
+            .unwrap();
+            assert_eq!(body["error"]["code"], status);
+            assert_eq!(body["error"]["status"], expected);
+        }
+        let body = super::build_core_error_body_for_client_format_with_status(
+            "gemini:generate_content",
+            "invalid status hint",
+            Some("408"),
+            LocalCoreSyncErrorKind::RateLimit,
+            Some(200),
+        )
+        .unwrap();
+        assert_eq!(body["error"]["code"], 429);
+    }
+
     use super::{
         build_core_error_body_for_client_format, core_success_background_report_kind,
         is_core_error_finalize_kind, LocalCoreSyncErrorKind,

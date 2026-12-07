@@ -86,7 +86,8 @@ pub use crate::formats::openai::{
     },
 };
 pub use crate::formats::shared::error_body::{
-    build_core_error_body_for_client_format, is_core_error_finalize_kind, LocalCoreSyncErrorKind,
+    build_core_error_body_for_client_format, build_core_error_body_for_client_format_with_status,
+    is_core_error_finalize_kind, LocalCoreSyncErrorKind,
 };
 pub use crate::formats::shared::image_bridge::{
     build_gemini_image_request_body_from_openai_image_request,
@@ -229,6 +230,8 @@ pub use crate::formats::{
             build_cross_format_openai_responses_request_body_with_model_directives,
             build_cross_format_openai_responses_request_body_with_model_directives_and_history_scope,
             build_cross_format_openai_responses_request_body_with_provider_context,
+            build_cross_format_request_body_with_provider_context,
+            build_cross_format_request_body_with_provider_context_deferring_claude_cache,
             build_local_openai_chat_request_body,
             build_local_openai_chat_request_body_with_model_directives,
             build_local_openai_responses_request_body,

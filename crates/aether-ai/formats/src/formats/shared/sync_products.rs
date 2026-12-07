@@ -29,14 +29,20 @@ use crate::formats::claude::messages::stream::ClaudeProviderState;
 use crate::formats::context::strict_format_conversion;
 use crate::formats::gemini::generate_content::stream::GeminiProviderState;
 use crate::formats::openai::chat::response::openai_chat_reasoning_texts;
-use crate::formats::openai::chat::stream::{OpenAIChatProviderState, OpenAIResponsesProviderState};
+use crate::formats::openai::chat::stream::{
+    chat_tool_name_declarations, OpenAIChatLegacyFunctionCall, OpenAIChatProviderState,
+    OpenAIChatToolHeaderContinuation, OpenAIChatToolNameState, OpenAIResponsesProviderState,
+    MAX_CHAT_PENDING_ARGUMENT_BYTES,
+};
 use crate::formats::shared::model_directives::model_directive_display_model_from_report_context;
 use crate::formats::shared::response::sanitize_claude_read_tool_inputs;
+use crate::formats::shared::sse_framing::parse_sse_events;
 use crate::formats::shared::stream_core::common::{
     content_part_from_openai_image_generation_item, gemini_usage_metadata_from_usage,
     map_openai_finish_reason_to_gemini, openai_stream_payload_is_terminal_error,
-    parse_json_arguments_value, unsupported_stream_event_message, CanonicalContentPart,
-    CanonicalStreamEvent, CanonicalStreamFrame, CanonicalUsage,
+    parse_json_arguments_value, sse_record_data_line, unsupported_stream_event_message,
+    validate_sse_record_json, CanonicalContentPart, CanonicalStreamEvent, CanonicalStreamFrame,
+    CanonicalUsage,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,13 +130,14 @@ fn finalize_standard_cross_format_response(
                     &provider_stream_event_api_format,
                     report_context,
                 ),
+                report_context,
             );
             // A strict projection can reject an extension even though the provider sent
             // a valid terminal usage snapshot. Recover that snapshot solely for billing.
             let body = match body {
                 Err(error)
                     if strict
-                        && is_responses_to_gemini(
+                        && is_responses_to_standard_foreign_client(
                             &provider_stream_event_api_format,
                             client_api_format,
                         ) =>
@@ -193,16 +200,96 @@ fn finalize_standard_cross_format_response(
             },
         )));
     }
-    // A completed Responses reply can contain billable output that Gemini cannot encode.
-    // Keep that provider reply for usage accounting when returning the conversion error.
+    // A declared Chat refusal is valid provider output even when a strict
+    // Claude/Gemini projection cannot express it. Require the source parser's
+    // recognized refusal block; arbitrary JSON and provider errors stay on
+    // their existing paths.
+    let strict_chat_refusal = (200..300).contains(&status_code)
+        && strict_format_conversion(report_context).unwrap_or(false)
+        && aether_ai_formats::normalize_api_format_alias(provider_body_api_format) == "openai:chat"
+        && matches!(
+            aether_ai_formats::normalize_api_format_alias(client_api_format).as_str(),
+            "claude:messages" | "gemini:generate_content"
+        )
+        && from_openai_chat_to_canonical_response(&provider_body_json).is_some_and(|response| {
+            response
+                .outputs
+                .iter()
+                .flat_map(|output| &output.content)
+                .chain(&response.content)
+                .any(|block| crate::protocol::canonical::canonical_refusal_text(block).is_some())
+        });
+    // Audio is valid Chat output even when the selected client protocol cannot
+    // carry it. Keep the original provider usage on this conversion failure.
+    let unconvertible_chat_audio = (200..300).contains(&status_code)
+        && aether_ai_formats::normalize_api_format_alias(provider_body_api_format) == "openai:chat"
+        && matches!(
+            aether_ai_formats::normalize_api_format_alias(client_api_format).as_str(),
+            "claude:messages"
+                | "gemini:generate_content"
+                | "openai:responses"
+                | "openai:responses:compact"
+        )
+        && from_openai_chat_to_canonical_response(&provider_body_json).is_some_and(|response| {
+            crate::formats::openai::chat::audio::response_has_output_audio(&response)
+        });
+    // A recognized source citation may be impossible to represent in the
+    // selected client (for example a URL without an answer span). Preserve the
+    // successful provider body for accounting while reporting conversion failure.
+    let unconvertible_citations = (200..300).contains(&status_code)
+        && recognized_response_has_citations(provider_body_api_format, &provider_body_json);
+    // A completed Responses reply can also contain billable output that the client cannot encode.
+    // Keep the provider reply for failure accounting; returning None would let the legacy
+    // error parser mistake its successful `status: completed` for a provider error code.
     if (is_standard_chat_finalize_kind(report_kind) || is_standard_cli_finalize_kind(report_kind))
-        && is_responses_to_gemini(provider_body_api_format, client_api_format)
+        && (is_responses_to_standard_foreign_client(provider_body_api_format, client_api_format)
+            || strict_chat_refusal
+            || unconvertible_chat_audio
+            || unconvertible_citations)
     {
         return Ok(Some(
             StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { provider_body_json },
         ));
     }
     Ok(None)
+}
+
+fn recognized_response_has_citations(api_format: &str, body: &Value) -> bool {
+    use crate::protocol::canonical::{
+        CanonicalContentBlock, OPENAI_RESPONSES_EXTENSION_NAMESPACE,
+        OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE,
+    };
+    let response = match aether_ai_formats::normalize_api_format_alias(api_format).as_str() {
+        "openai:chat" => from_openai_chat_to_canonical_response(body),
+        "openai:responses" => from_openai_responses_to_canonical_response(body),
+        "claude:messages" => from_claude_to_canonical_response(body),
+        "gemini:generate_content" => from_gemini_to_canonical_response(body),
+        _ => None,
+    };
+    response.is_some_and(|response| {
+        response
+            .content
+            .iter()
+            .chain(response.outputs.iter().flat_map(|output| &output.content))
+            .any(|block| {
+                let CanonicalContentBlock::Text { extensions, .. } = block else {
+                    return false;
+                };
+                [
+                    ("claude", "citations"),
+                    (OPENAI_RESPONSES_EXTENSION_NAMESPACE, "annotations"),
+                    (OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE, "annotations"),
+                ]
+                .into_iter()
+                .any(|(namespace, field)| {
+                    extensions
+                        .get(namespace)
+                        .and_then(|value| value.get(field))
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| !values.is_empty())
+                })
+            })
+    })
 }
 
 /// Forced-stream Responses upstreams (Codex, xAI) echo request metadata such as
@@ -251,12 +338,13 @@ pub fn maybe_build_standard_same_format_sync_body_from_normalized_payload(
     body_json: Option<&Value>,
     body_base64: Option<&str>,
 ) -> Result<Option<Value>, AiSurfaceFinalizeError> {
-    let stream_body = maybe_build_standard_same_format_stream_sync_body(
+    let stream_body = maybe_build_standard_same_format_stream_sync_product(
         report_kind,
         status_code,
         report_context,
         body_base64,
-    )?;
+    )?
+    .map(|product| product.client_body_json);
     Ok(stream_body.or_else(|| {
         maybe_build_standard_same_format_sync_body(
             report_kind,
@@ -577,6 +665,136 @@ pub fn maybe_build_standard_sync_finalize_product_from_normalized_payload(
     body_json: Option<&Value>,
     body_base64: Option<&str>,
 ) -> Result<Option<StandardSyncFinalizeNormalizedProduct>, AiSurfaceFinalizeError> {
+    if status_code < 400 {
+        if let Some(context) = report_context {
+            if let Some(body) = body_json {
+                crate::provider_compat::response_observation::observe(body, context);
+            }
+            if let Some(bytes) =
+                body_base64.and_then(|body| decode_sync_report_body_base64(body).ok())
+            {
+                if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+                    crate::provider_compat::response_observation::observe(&body, context);
+                } else {
+                    let mut observer =
+                        crate::provider_compat::response_observation::ResponseObservation::default(
+                        );
+                    observer.push(&bytes, context);
+                    observer.finish(context);
+                }
+            }
+        }
+    }
+    let mut product = build_standard_sync_finalize_product_inner(
+        report_kind,
+        status_code,
+        report_context,
+        body_json,
+        body_base64,
+    )?;
+    if status_code < 400 {
+        if let Some(context) = report_context {
+            match product.as_mut() {
+                Some(StandardSyncFinalizeNormalizedProduct::CrossFormat(product)) => {
+                    crate::provider_compat::response_observation::observe(
+                        &product.provider_body_json,
+                        context,
+                    );
+                    crate::provider_compat::custom_tools::restore_response(
+                        &mut product.client_body_json,
+                        context,
+                    )
+                    .map_err(AiSurfaceFinalizeError::new)?;
+                }
+                Some(StandardSyncFinalizeNormalizedProduct::SuccessBody(body)) => {
+                    crate::provider_compat::response_observation::observe(body, context);
+                    let original = body.clone();
+                    if crate::provider_compat::custom_tools::restore_response(body, context)
+                        .map_err(AiSurfaceFinalizeError::new)?
+                    {
+                        product = Some(StandardSyncFinalizeNormalizedProduct::CrossFormat(
+                            StandardCrossFormatSyncProduct {
+                                provider_body_json: original,
+                                client_body_json: body.clone(),
+                            },
+                        ));
+                    }
+                }
+                None => {
+                    if let Some(original) = body_json
+                        .cloned()
+                        .or_else(|| body_base64.and_then(decode_non_stream_sync_capture_body))
+                    {
+                        let mut repaired = original.clone();
+                        if crate::provider_compat::custom_tools::restore_response(
+                            &mut repaired,
+                            context,
+                        )
+                        .map_err(AiSurfaceFinalizeError::new)?
+                        {
+                            product = Some(StandardSyncFinalizeNormalizedProduct::CrossFormat(
+                                StandardCrossFormatSyncProduct {
+                                    provider_body_json: original,
+                                    client_body_json: repaired,
+                                },
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(product)
+}
+
+fn build_standard_sync_finalize_product_inner(
+    report_kind: &str,
+    status_code: u16,
+    report_context: Option<&Value>,
+    body_json: Option<&Value>,
+    body_base64: Option<&str>,
+) -> Result<Option<StandardSyncFinalizeNormalizedProduct>, AiSurfaceFinalizeError> {
+    // Native byte captures normally remain untouched. Materialize only an
+    // actual Messages thinking-field repair, keeping both bodies for reports.
+    let native_claude_success = (200..300).contains(&status_code)
+        && standard_same_format_api_format(report_kind) == Some("claude:messages")
+        && report_context.is_some_and(|context| {
+            report_context_api_format_field(context, "provider_api_format").as_deref()
+                == Some("claude:messages")
+                && report_context_api_format_field(context, "client_api_format").as_deref()
+                    == Some("claude:messages")
+                && !sync_finalize_needs_conversion(Some(context))
+        });
+    if native_claude_success {
+        let captured = body_base64.and_then(decode_non_stream_sync_capture_body);
+        if let Some(original) = body_json.or(captured.as_ref()).filter(|body| {
+            body.get("type").and_then(Value::as_str) == Some("message")
+                && body.get("content").is_some_and(Value::is_array)
+        }) {
+            let mut repaired = original.clone();
+            if crate::provider_compat::thinking_signature::repair_response(&mut repaired) > 0 {
+                let repaired = maybe_build_standard_same_format_sync_body(
+                    report_kind,
+                    status_code,
+                    report_context,
+                    Some(&repaired),
+                )
+                .unwrap_or(repaired);
+                return Ok(Some(StandardSyncFinalizeNormalizedProduct::CrossFormat(
+                    StandardCrossFormatSyncProduct {
+                        provider_body_json: original.clone(),
+                        client_body_json: repaired,
+                    },
+                )));
+            }
+            if body_json.is_none() {
+                // This is a complete native JSON capture, not an SSE stream.
+                // Its byte-preserving fallback owns the untouched response.
+                return Ok(None);
+            }
+        }
+    }
     let capture_stream_body_base64 = if status_code < 400
         && body_base64.is_none()
         && sync_finalize_supports_capture_envelope(report_kind, report_context)
@@ -593,20 +811,49 @@ pub fn maybe_build_standard_sync_finalize_product_from_normalized_payload(
     };
     let body_base64 = body_base64.or(capture_stream_body_base64.as_deref());
 
-    // Cross-format sync attempts can contain raw bytes because the plan requested a stream even
-    // though the provider returned one complete JSON response. Do not feed that response into an
-    // SSE aggregator. Capture envelopes and same-format responses retain their existing precedence.
-    let non_stream_capture_body_json =
-        if capture_envelope_used || !sync_finalize_needs_conversion(report_context) {
-            None
-        } else {
-            body_base64.and_then(decode_non_stream_sync_capture_body)
-        };
+    // A byte capture can be a complete JSON response, including on a native
+    // path with an already parsed copy. Only actual stream captures belong in
+    // the SSE aggregators; unframed events remain excluded by the decoder.
+    let non_stream_capture_body_json = if capture_envelope_used {
+        None
+    } else {
+        body_base64.and_then(decode_non_stream_sync_capture_body)
+    };
+    if non_stream_capture_body_json.is_some()
+        && body_json.is_none()
+        && !sync_finalize_needs_conversion(report_context)
+    {
+        // Keep untouched native captures on the byte-preserving fallback.
+        // The outer finalizer can still restore a positively matched custom
+        // tool without routing this JSON through a stream parser.
+        return Ok(None);
+    }
     let (body_json, body_base64) = match non_stream_capture_body_json.as_ref() {
         Some(capture_body_json) => (body_json.or(Some(capture_body_json)), None),
         None => (body_json, body_base64),
     };
 
+    if native_claude_success {
+        if let Some(product) = maybe_build_standard_same_format_stream_sync_product(
+            report_kind,
+            status_code,
+            report_context,
+            body_base64,
+        )? {
+            return Ok(Some(
+                if crate::provider_compat::thinking_signature::response_adaptation_report(
+                    &product.provider_body_json,
+                    &product.client_body_json,
+                )
+                .is_some()
+                {
+                    StandardSyncFinalizeNormalizedProduct::CrossFormat(product)
+                } else {
+                    StandardSyncFinalizeNormalizedProduct::SuccessBody(product.client_body_json)
+                },
+            ));
+        }
+    }
     if let Some(body_json) = maybe_build_standard_same_format_sync_body_from_normalized_payload(
         report_kind,
         status_code,
@@ -631,6 +878,26 @@ pub fn maybe_build_standard_sync_finalize_product_from_normalized_payload(
         return Ok(Some(StandardSyncFinalizeNormalizedProduct::SuccessBody(
             body_json,
         )));
+    }
+
+    // Responses projection failures must keep the provider snapshot and reach the explicit
+    // failure product. Older client-specific helpers use Option and lose that distinction,
+    // including when strict stream aggregation rejects an otherwise completed response.
+    if (is_standard_chat_finalize_kind(report_kind) || is_standard_cli_finalize_kind(report_kind))
+        && report_context.is_some_and(|context| {
+            is_responses_to_standard_foreign_client(
+                context["provider_api_format"].as_str().unwrap_or_default(),
+                context["client_api_format"].as_str().unwrap_or_default(),
+            )
+        })
+    {
+        return finalize_standard_cross_format_response(
+            report_kind,
+            status_code,
+            report_context,
+            body_json,
+            body_base64,
+        );
     }
 
     if let Some(product) =
@@ -824,6 +1091,12 @@ fn maybe_build_standard_same_format_sync_body(
 
     let mut body_json = body_json.clone();
     if expected_api_format == "claude:messages"
+        && (200..300).contains(&status_code)
+        && body_json.get("type").and_then(Value::as_str) == Some("message")
+    {
+        crate::provider_compat::thinking_signature::repair_response(&mut body_json);
+    }
+    if expected_api_format == "claude:messages"
         && anthropic_legacy_compatibility_enabled(report_context)
     {
         sanitize_claude_read_tool_inputs(&mut body_json);
@@ -836,12 +1109,12 @@ fn maybe_build_standard_same_format_sync_body(
     ))
 }
 
-fn maybe_build_standard_same_format_stream_sync_body(
+fn maybe_build_standard_same_format_stream_sync_product(
     report_kind: &str,
     status_code: u16,
     report_context: Option<&Value>,
     body_base64: Option<&str>,
-) -> Result<Option<Value>, AiSurfaceFinalizeError> {
+) -> Result<Option<StandardCrossFormatSyncProduct>, AiSurfaceFinalizeError> {
     if status_code >= 400 {
         return Ok(None);
     }
@@ -892,14 +1165,19 @@ fn maybe_build_standard_same_format_stream_sync_body(
             &provider_stream_event_api_format,
             report_context,
         ),
+        report_context,
     )?
     else {
         return Ok(None);
     };
+    let provider_body_json = body.clone();
     if provider_stream_event_api_format == "claude:messages"
         && anthropic_legacy_compatibility_enabled(report_context)
     {
         sanitize_claude_read_tool_inputs(&mut body);
+    }
+    if provider_stream_event_api_format == "claude:messages" && (200..300).contains(&status_code) {
+        crate::provider_compat::thinking_signature::repair_response(&mut body);
     }
     if api_format_is_gemini_generate_content(&provider_stream_event_api_format)
         && !gemini_generate_content_body_has_visible_output(&body)
@@ -915,11 +1193,14 @@ fn maybe_build_standard_same_format_stream_sync_body(
     ) else {
         return Ok(None);
     };
-    Ok(Some(client_body_with_report_context_model(
-        client_body,
-        report_context,
-        &client_api_format,
-    )))
+    Ok(Some(StandardCrossFormatSyncProduct {
+        provider_body_json,
+        client_body_json: client_body_with_report_context_model(
+            client_body,
+            report_context,
+            &client_api_format,
+        ),
+    }))
 }
 
 pub(super) fn anthropic_legacy_compatibility_enabled(report_context: &Value) -> bool {
@@ -1069,9 +1350,7 @@ fn maybe_build_openai_responses_same_family_stream_sync_body(
 fn validated_terminal_openai_responses_stream_response(
     body: &[u8],
 ) -> Result<Value, AiSurfaceFinalizeError> {
-    let events = parse_stream_json_events(body).ok_or_else(|| {
-        AiSurfaceFinalizeError::new("OpenAI Responses stream contains invalid event framing")
-    })?;
+    let events = try_parse_stream_json_events(body)?;
     let mut terminal_response = None;
 
     for event in events {
@@ -1143,6 +1422,7 @@ fn maybe_build_openai_cross_format_provider_body_from_normalized_payload(
                     &normalized_provider_api_format,
                     report_context,
                 ),
+                report_context,
             )?
         }
         None => None,
@@ -1193,7 +1473,16 @@ fn is_stream_event_object(value: &Value) -> bool {
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|event_type| {
-            event_type.contains('.')
+            matches!(
+                event_type,
+                "message_start"
+                    | "message_delta"
+                    | "message_stop"
+                    | "content_block_start"
+                    | "content_block_delta"
+                    | "content_block_stop"
+                    | "ping"
+            ) || event_type.contains('.')
                 || ["response", "message", "item", "delta", "content_block"]
                     .iter()
                     .any(|nested| object.contains_key(*nested))
@@ -1237,9 +1526,11 @@ fn api_format_is_gemini_generate_content(api_format: &str) -> bool {
     aether_ai_formats::normalize_api_format_alias(api_format) == "gemini:generate_content"
 }
 
-fn is_responses_to_gemini(provider_format: &str, client_format: &str) -> bool {
-    api_format_is_gemini_generate_content(client_format)
-        && is_openai_responses_family_api_format(provider_format)
+fn is_responses_to_standard_foreign_client(provider_format: &str, client_format: &str) -> bool {
+    matches!(
+        aether_ai_formats::normalize_api_format_alias(client_format).as_str(),
+        "openai:chat" | "claude:messages" | "gemini:generate_content"
+    ) && is_openai_responses_family_api_format(provider_format)
 }
 
 pub fn maybe_build_standard_cross_format_sync_product(
@@ -1319,9 +1610,15 @@ pub fn aggregate_standard_chat_stream_sync_response(
     body: &[u8],
     provider_api_format: &str,
 ) -> Option<Value> {
-    try_aggregate_standard_chat_stream_sync_response(body, provider_api_format, true, None)
-        .ok()
-        .flatten()
+    try_aggregate_standard_chat_stream_sync_response(
+        body,
+        provider_api_format,
+        true,
+        None,
+        &Value::Null,
+    )
+    .ok()
+    .flatten()
 }
 
 fn try_aggregate_standard_chat_stream_sync_response(
@@ -1329,9 +1626,15 @@ fn try_aggregate_standard_chat_stream_sync_response(
     provider_api_format: &str,
     strict: bool,
     required_end: Option<&str>,
+    report_context: &Value,
 ) -> Result<Option<Value>, AiSurfaceFinalizeError> {
     match aether_ai_formats::normalize_api_format_alias(provider_api_format).as_str() {
-        "openai:chat" => try_aggregate_openai_chat_stream_sync_response(body, strict, required_end),
+        "openai:chat" => try_aggregate_openai_chat_stream_sync_response(
+            body,
+            strict,
+            required_end,
+            report_context,
+        ),
         "openai:responses" | "openai:responses:compact" => {
             try_aggregate_openai_responses_stream_sync_response(body, strict)
         }
@@ -1457,7 +1760,7 @@ pub fn convert_standard_cli_response(
                 body_json,
                 client_api_format,
                 report_context,
-            )
+            );
         }
         _ => convert_standard_chat_response(
             body_json,
@@ -1987,11 +2290,57 @@ fn apply_report_context_model_fallback(model: &mut String, report_context: &Valu
 
 #[derive(Debug, Default)]
 struct OpenAIChatChoiceState {
+    audio: crate::formats::openai::chat::audio::ChatAudioAccumulator,
     role: Option<String>,
     content: String,
+    content_parts: Option<Vec<Value>>,
     reasoning: String,
+    refusal: String,
+    annotations: Vec<Value>,
+    google_thought: crate::protocol::canonical::OpenAIChatGoogleThoughtState,
     finish_reason: Option<String>,
     tool_calls: BTreeMap<usize, OpenAIChatToolCallState>,
+    tool_wire_indexes: BTreeMap<usize, usize>,
+    tool_header_continuation: OpenAIChatToolHeaderContinuation,
+    legacy_function_call: OpenAIChatLegacyFunctionCall,
+    modern_tool_calls_seen: bool,
+}
+
+impl OpenAIChatChoiceState {
+    fn push_content(&mut self, content: Option<&Value>) {
+        match content {
+            Some(Value::String(content)) => {
+                if let Some(parts) = self.content_parts.as_mut() {
+                    if !content.is_empty() {
+                        parts.push(json!({"type":"text","text":content}));
+                    }
+                } else {
+                    self.content.push_str(content);
+                }
+            }
+            Some(Value::Array(content)) if !content.is_empty() => {
+                let parts = self.content_parts.get_or_insert_with(|| {
+                    // Promote previous scalar state once, preserving its order
+                    // separately from aliases of the current typed content.
+                    let mut parts = Vec::new();
+                    if !self.reasoning.is_empty() {
+                        parts.push(json!({"type":"thinking","thinking":std::mem::take(&mut self.reasoning)}));
+                    }
+                    if !self.content.is_empty() {
+                        parts.push(json!({"type":"text","text":std::mem::take(&mut self.content)}));
+                    }
+                    parts
+                });
+                parts.extend(content.iter().cloned());
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_google_thought(&mut self) {
+        let pending = self.google_thought.finish();
+        self.push_content(Some(&Value::Array(pending)));
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1999,6 +2348,7 @@ struct OpenAIChatToolCallState {
     id: Option<String>,
     tool_type: Option<String>,
     function_name: Option<String>,
+    name_state: OpenAIChatToolNameState,
     function_arguments: String,
 }
 
@@ -2112,72 +2462,60 @@ fn normalize_openai_responses_family_api_format(api_format: &str) -> String {
 }
 
 fn parse_stream_json_events(body: &[u8]) -> Option<Vec<Value>> {
-    let text = std::str::from_utf8(body).ok()?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Some(Vec::new());
-    }
+    try_parse_stream_json_events(body).ok()
+}
 
+fn try_parse_stream_json_events(body: &[u8]) -> Result<Vec<Value>, AiSurfaceFinalizeError> {
+    let malformed = || AiSurfaceFinalizeError::new("malformed JSON in upstream SSE event");
+    let text = std::str::from_utf8(body).map_err(|_| malformed())?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Preserve the complete-body JSON modes used by native provider responses.
     if trimmed.starts_with('[') {
-        let array_value: Value = serde_json::from_str(trimmed).ok()?;
-        let array = array_value.as_array()?;
-        return Some(
-            array
-                .iter()
-                .filter(|value| value.is_object())
-                .cloned()
-                .collect(),
-        );
+        let array_value: Value = serde_json::from_str(trimmed).map_err(|_| malformed())?;
+        return Ok(array_value
+            .as_array()
+            .ok_or_else(malformed)?
+            .iter()
+            .filter(|value| value.is_object())
+            .cloned()
+            .collect());
+    }
+    if trimmed.starts_with('{') {
+        return serde_json::Deserializer::from_str(trimmed)
+            .into_iter::<Value>()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| malformed());
     }
 
     let mut events = Vec::new();
-    let mut current_event_type: Option<String> = None;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim_matches('\r').trim();
-        if line.is_empty() || line.starts_with(':') {
+    for record in parse_sse_events(body)? {
+        if record.data.trim().is_empty() || record.data.trim() == "[DONE]" {
             continue;
         }
-        if let Some(event_name) = line.strip_prefix("event:") {
-            current_event_type = Some(event_name.trim().to_string());
-            continue;
-        }
-        let data_line = if let Some(rest) = line.strip_prefix("data:") {
-            rest.trim()
-        } else {
-            line
-        };
-        if data_line.is_empty() || data_line == "[DONE]" {
-            continue;
-        }
-
-        let mut event: Value = serde_json::from_str(data_line).ok()?;
-        if let Some(event_object) = event.as_object_mut() {
-            if !event_object.contains_key("type") {
-                if let Some(event_name) = current_event_type.take() {
-                    event_object.insert("type".to_string(), Value::String(event_name));
-                }
-            }
+        let mut event: Value = serde_json::from_str(&record.data).map_err(|_| malformed())?;
+        if let (Some(object), Some(event_type)) = (event.as_object_mut(), record.event) {
+            object.entry("type").or_insert(Value::String(event_type));
         }
         events.push(event);
-        current_event_type = None;
     }
-
-    Some(events)
+    Ok(events)
 }
 
 fn try_aggregate_openai_chat_stream_sync_response(
     body: &[u8],
     strict: bool,
     required_end: Option<&str>,
+    report_context: &Value,
 ) -> Result<Option<Value>, AiSurfaceFinalizeError> {
-    let report_context = Value::Object(Map::new());
-    let mut provider = OpenAIChatProviderState::default();
+    let mut provider = OpenAIChatProviderState::citation_observation();
     ensure_no_unknown_provider_stream_events(body, strict, |line| {
-        provider.push_line(&report_context, line)
+        provider.push_line(report_context, line)
     })?;
     ensure_aggregated_stream_end(required_end, provider.observed_end)?;
-    Ok(aggregate_openai_chat_stream_sync_response(body))
+    aggregate_openai_chat_stream_sync_response_with_context(body, report_context)
 }
 
 fn try_aggregate_openai_responses_stream_sync_response(
@@ -2199,32 +2537,24 @@ fn ensure_no_unknown_openai_responses_stream_events(
     allow_authoritative_terminal_output_extensions: bool,
     strict: bool,
 ) -> Result<(), AiSurfaceFinalizeError> {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return Ok(());
-    };
     let report_context = Value::Object(Map::new());
-    let mut provider = OpenAIResponsesProviderState::default();
-    let mut declared_event_type: Option<String> = None;
-    for raw_line in text.lines() {
-        let frames = provider.push_line(&report_context, raw_line.as_bytes().to_vec())?;
-        let raw_payload = raw_line.trim();
-        if let Some(event_type) = raw_payload.strip_prefix("event:") {
-            declared_event_type = Some(event_type.trim().to_string());
-            continue;
-        }
-        let payload = raw_payload
-            .strip_prefix("data:")
-            .map(str::trim)
-            .unwrap_or(raw_payload);
-        let declared_event_type = declared_event_type.take();
-        let payload_event_type = serde_json::from_str::<Value>(payload)
-            .ok()
-            .and_then(|payload| {
-                payload
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-            });
+    let mut provider = OpenAIResponsesProviderState::citation_observation();
+    for record in parse_sse_events(body)? {
+        validate_sse_record_json(&record.data)?;
+        let declared_event_type = record.event;
+        let payload_event_type =
+            serde_json::from_str::<Value>(&record.data)
+                .ok()
+                .and_then(|payload| {
+                    payload
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                });
+        let frames = provider.push_line(
+            &report_context,
+            sse_record_data_line(declared_event_type.as_deref(), &record.data),
+        )?;
         if matches!(
             (declared_event_type.as_deref(), payload_event_type.as_deref()),
             (Some(declared), Some(payload)) if declared != payload
@@ -2279,11 +2609,9 @@ fn ensure_no_unknown_provider_stream_events(
     strict: bool,
     mut push_line: impl FnMut(Vec<u8>) -> Result<Vec<CanonicalStreamFrame>, AiSurfaceFinalizeError>,
 ) -> Result<(), AiSurfaceFinalizeError> {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return Ok(());
-    };
-    for raw_line in text.lines() {
-        let frames = push_line(raw_line.as_bytes().to_vec())?;
+    for record in parse_sse_events(body)? {
+        validate_sse_record_json(&record.data)?;
+        let frames = push_line(sse_record_data_line(record.event.as_deref(), &record.data))?;
         if let Some(payload) = frames.iter().find_map(|frame| match &frame.event {
             CanonicalStreamEvent::UnknownEvent(payload)
                 if strict || openai_stream_payload_is_terminal_error(payload) =>
@@ -2299,30 +2627,33 @@ fn ensure_no_unknown_provider_stream_events(
 }
 
 pub fn aggregate_openai_chat_stream_sync_response(body: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(body).ok()?;
+    aggregate_openai_chat_stream_sync_response_with_context(body, &Value::Null)
+        .ok()
+        .flatten()
+}
+
+fn aggregate_openai_chat_stream_sync_response_with_context(
+    body: &[u8],
+    report_context: &Value,
+) -> Result<Option<Value>, AiSurfaceFinalizeError> {
     let mut response_id: Option<String> = None;
     let mut model: Option<String> = None;
     let mut created: Option<u64> = None;
     let mut usage: Option<Value> = None;
     let mut choices: BTreeMap<usize, OpenAIChatChoiceState> = BTreeMap::new();
     let mut saw_chunk = false;
+    let declarations = chat_tool_name_declarations(report_context);
+    let mut retained_name_bytes = 0usize;
+    let mut retained_tools = 0usize;
+    let mut retained_wire_aliases = 0usize;
+    let mut retained_legacy_bytes = 0usize;
+    let mut retained_audio_bytes = 0usize;
+    let mut audio_choices = 0usize;
 
-    for raw_line in text.lines() {
-        let line = raw_line.trim_matches('\r').trim();
-        if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
-            continue;
-        }
-
-        let Some(data_line) = line.strip_prefix("data:") else {
-            continue;
+    for chunk in try_parse_stream_json_events(body)? {
+        let Some(chunk_object) = chunk.as_object() else {
+            return Ok(None);
         };
-        let data_line = data_line.trim();
-        if data_line.is_empty() || data_line == "[DONE]" {
-            continue;
-        }
-
-        let chunk: Value = serde_json::from_str(data_line).ok()?;
-        let chunk_object = chunk.as_object()?;
         saw_chunk = true;
 
         if response_id.is_none() {
@@ -2340,9 +2671,10 @@ pub fn aggregate_openai_chat_stream_sync_response(body: &[u8]) -> Option<Value> 
         if created.is_none() {
             created = chunk_object.get("created").and_then(Value::as_u64);
         }
-        if let Some(u) = chunk_object.get("usage") {
-            usage = Some(u.clone());
-        }
+        crate::formats::openai::usage::merge_chat_stream_usage(
+            &mut usage,
+            chunk_object.get("usage"),
+        );
 
         let Some(chunk_choices) = chunk_object.get("choices").and_then(Value::as_array) else {
             continue;
@@ -2359,7 +2691,10 @@ pub fn aggregate_openai_chat_stream_sync_response(body: &[u8]) -> Option<Value> 
                 continue;
             };
             let state = choices.entry(index).or_default();
-            if let Some(finish_reason) = choice_object.get("finish_reason").and_then(Value::as_str)
+            if let Some(finish_reason) = choice_object
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
             {
                 state.finish_reason = Some(finish_reason.to_string());
             }
@@ -2370,22 +2705,146 @@ pub fn aggregate_openai_chat_stream_sync_response(body: &[u8]) -> Option<Value> 
             if let Some(role) = delta.get("role").and_then(Value::as_str) {
                 state.role = Some(role.to_string());
             }
-            if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                state.content.push_str(content);
+            if let Some(annotations) = delta.get("annotations").filter(|value| !value.is_null()) {
+                let annotations = annotations.as_array().ok_or_else(|| {
+                    AiSurfaceFinalizeError::new("Chat annotations must be an array")
+                })?;
+                if state.annotations.len().saturating_add(annotations.len()) > 4096 {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "Chat annotation count exceeds the compatibility limit",
+                    ));
+                }
+                for annotation in annotations {
+                    if !state.annotations.contains(annotation) {
+                        state.annotations.push(annotation.clone());
+                    }
+                }
             }
-            for (_, piece) in openai_chat_reasoning_texts(delta) {
-                state.reasoning.push_str(&piece);
+            if let Some(audio) = delta.get("audio") {
+                let before = state.audio.retained_bytes();
+                let present = state.audio.is_present();
+                state.audio.observe(
+                    audio,
+                    crate::formats::openai::chat::audio::MAX_CHAT_AUDIO_BYTES
+                        .saturating_sub(retained_audio_bytes),
+                )?;
+                if !present && state.audio.is_present() {
+                    audio_choices += 1;
+                    if audio_choices > crate::formats::openai::chat::audio::MAX_CHAT_AUDIO_CHOICES {
+                        return Err(AiSurfaceFinalizeError::new(
+                            "Chat audio exceeds the choice limit",
+                        ));
+                    }
+                }
+                retained_audio_bytes = retained_audio_bytes
+                    .saturating_sub(before)
+                    .saturating_add(state.audio.retained_bytes());
+            }
+            if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+                state.refusal.push_str(refusal);
+            }
+            let google_content = state.google_thought.normalize_content(delta);
+            let content = google_content.as_ref().or_else(|| delta.get("content"));
+            if content.is_some_and(|content| {
+                !matches!(content, Value::String(_) | Value::Array(_) | Value::Null)
+            }) {
+                state.finish_google_thought();
+            }
+            state.push_content(content);
+            let typed_thinking = state.google_thought.has_pending_thought()
+                || crate::protocol::canonical::openai_content_to_blocks(content).is_some_and(
+                    |blocks| {
+                        blocks.iter().any(|block| {
+                            matches!(block,
+                crate::protocol::canonical::CanonicalContentBlock::Thinking { text, .. }
+                    if !text.trim().is_empty())
+                        })
+                    },
+                );
+            if !typed_thinking {
+                for (_, piece) in openai_chat_reasoning_texts(delta) {
+                    if let Some(parts) = state.content_parts.as_mut() {
+                        parts.push(json!({"type":"thinking","thinking":piece}));
+                    } else {
+                        state.reasoning.push_str(&piece);
+                    }
+                }
             }
             if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                if !tool_calls.is_empty() {
+                    state.modern_tool_calls_seen = true;
+                    retained_legacy_bytes = retained_legacy_bytes
+                        .saturating_sub(state.legacy_function_call.retained_bytes());
+                    state.legacy_function_call = OpenAIChatLegacyFunctionCall::default();
+                    state.finish_google_thought();
+                }
+                state.tool_header_continuation.begin_batch(tool_calls.len());
                 for tool_call in tool_calls {
                     let Some(tool_call_object) = tool_call.as_object() else {
                         continue;
                     };
-                    let tool_index = tool_call_object
+                    let wire_index = tool_call_object
                         .get("index")
                         .and_then(Value::as_u64)
                         .map(|value| value as usize)
                         .unwrap_or(0);
+                    let mut existing_index = state.tool_wire_indexes.get(&wire_index).copied();
+                    if let Some(previous_wire_index) = state
+                        .tool_header_continuation
+                        .reassign_from(tool_call_object, existing_index.is_some())
+                    {
+                        // A repeated header can move to another wire index while
+                        // its arguments are still open. Both wire slots refer to
+                        // one retained logical call; its state/budget are not copied.
+                        existing_index = state.tool_wire_indexes.get(&previous_wire_index).copied();
+                    }
+                    let replacement = existing_index.is_some_and(|index| {
+                        matches!((state.tool_calls[&index].id.as_deref(), tool_call_object.get("id").and_then(Value::as_str)),
+                            (Some(previous), Some(next)) if !previous.is_empty() && previous != next && !next.is_empty())
+                    });
+                    if replacement {
+                        let previous = state.tool_calls.get_mut(&existing_index.unwrap()).unwrap();
+                        let before = previous.name_state.retained_bytes();
+                        previous.name_state.finish(&declarations)?;
+                        retained_name_bytes = retained_name_bytes
+                            .saturating_sub(before)
+                            .saturating_add(previous.name_state.retained_bytes());
+                        previous.function_name =
+                            previous.name_state.resolved_name().map(str::to_owned);
+                    }
+                    let new_call = replacement || existing_index.is_none();
+                    if new_call && retained_tools >= 1024 {
+                        return Err(AiSurfaceFinalizeError::new(
+                            "too many Chat tools in aggregated stream",
+                        ));
+                    }
+                    let new_wire_alias = !state.tool_wire_indexes.contains_key(&wire_index);
+                    if new_wire_alias && retained_wire_aliases >= 1024 {
+                        return Err(AiSurfaceFinalizeError::new(
+                            "too many Chat tool wire aliases in aggregated stream",
+                        ));
+                    }
+                    let tool_index = if new_call {
+                        if !replacement && !state.tool_calls.contains_key(&wire_index) {
+                            wire_index
+                        } else {
+                            state
+                                .tool_calls
+                                .keys()
+                                .next_back()
+                                .copied()
+                                .unwrap_or(0)
+                                .checked_add(1)
+                                .ok_or_else(|| {
+                                    AiSurfaceFinalizeError::new("Chat tool logical index overflow")
+                                })?
+                        }
+                    } else {
+                        existing_index.unwrap()
+                    };
+                    state.tool_wire_indexes.insert(wire_index, tool_index);
+                    retained_tools += usize::from(new_call);
+                    retained_wire_aliases += usize::from(new_wire_alias);
                     let tool_state = state.tool_calls.entry(tool_index).or_default();
                     if let Some(id) = tool_call_object.get("id").and_then(Value::as_str) {
                         tool_state.id = Some(id.to_string());
@@ -2393,23 +2852,99 @@ pub fn aggregate_openai_chat_stream_sync_response(body: &[u8]) -> Option<Value> 
                     if let Some(tool_type) = tool_call_object.get("type").and_then(Value::as_str) {
                         tool_state.tool_type = Some(tool_type.to_string());
                     }
-                    if let Some(function) =
-                        tool_call_object.get("function").and_then(Value::as_object)
+                    let mut arguments = None;
+                    let custom = tool_state.tool_type.as_deref() == Some("custom")
+                        || tool_call_object.contains_key("custom");
+                    if custom {
+                        tool_state.tool_type = Some("custom".into());
+                    }
+                    if let Some(function) = tool_call_object
+                        .get(if custom { "custom" } else { "function" })
+                        .and_then(Value::as_object)
                     {
                         if let Some(name) = function.get("name").and_then(Value::as_str) {
-                            tool_state.function_name = Some(name.to_string());
+                            let before = tool_state.name_state.retained_bytes();
+                            tool_state.name_state.observe(name, &declarations)?;
+                            retained_name_bytes = retained_name_bytes
+                                .saturating_sub(before)
+                                .saturating_add(tool_state.name_state.retained_bytes());
+                            if retained_name_bytes > 1024 * 1024 {
+                                return Err(AiSurfaceFinalizeError::new(
+                                    "Chat tool names exceed aggregation buffer limit",
+                                ));
+                            }
+                            tool_state.function_name =
+                                tool_state.name_state.resolved_name().map(str::to_owned);
                         }
-                        if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                            tool_state.function_arguments.push_str(arguments);
+                        arguments = function
+                            .get(if custom { "input" } else { "arguments" })
+                            .and_then(Value::as_str);
+                        if let Some(delta) = arguments {
+                            tool_state.function_arguments.push_str(delta);
                         }
                     }
+                    state.tool_header_continuation.observe(
+                        wire_index,
+                        new_call,
+                        tool_state.id.as_deref(),
+                        tool_state.function_name.as_deref(),
+                        arguments,
+                    );
+                }
+            }
+            if let Some(legacy) = delta
+                .get("function_call")
+                .filter(|_| !state.modern_tool_calls_seen)
+            {
+                let before = state.legacy_function_call.retained_bytes();
+                if legacy
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .is_some_and(|arguments| {
+                        arguments.len()
+                            > MAX_CHAT_PENDING_ARGUMENT_BYTES.saturating_sub(retained_legacy_bytes)
+                    })
+                {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "legacy Chat tools exceed aggregation buffer limit",
+                    ));
+                }
+                state.legacy_function_call.observe(legacy, &declarations)?;
+                retained_legacy_bytes = retained_legacy_bytes
+                    .saturating_sub(before)
+                    .saturating_add(state.legacy_function_call.retained_bytes());
+                if retained_legacy_bytes > MAX_CHAT_PENDING_ARGUMENT_BYTES {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "legacy Chat tools exceed aggregation buffer limit",
+                    ));
+                }
+            }
+            if state.finish_reason.is_some() {
+                state.tool_header_continuation.disable();
+                for tool_state in state.tool_calls.values_mut() {
+                    let before = tool_state.name_state.retained_bytes();
+                    tool_state.name_state.finish(&declarations)?;
+                    retained_name_bytes = retained_name_bytes
+                        .saturating_sub(before)
+                        .saturating_add(tool_state.name_state.retained_bytes());
+                    tool_state.function_name =
+                        tool_state.name_state.resolved_name().map(str::to_owned);
                 }
             }
         }
     }
 
     if !saw_chunk {
-        return None;
+        return Ok(None);
+    }
+    // The stream validator separately checks terminal markers. Complete an
+    // unresolved declared name at EOF without guessing a competing identity.
+    for choice in choices.values_mut() {
+        choice.finish_google_thought();
+        for tool in choice.tool_calls.values_mut() {
+            tool.name_state.finish(&declarations)?;
+            tool.function_name = tool.name_state.resolved_name().map(str::to_owned);
+        }
     }
 
     let mut response_object = Map::new();
@@ -2430,6 +2965,12 @@ pub fn aggregate_openai_chat_stream_sync_response(body: &[u8]) -> Option<Value> 
 
     let mut response_choices = Vec::with_capacity(choices.len());
     for (index, state) in choices {
+        let audio = state.audio.into_value();
+        let legacy = if state.modern_tool_calls_seen {
+            None
+        } else {
+            state.legacy_function_call.into_value(&declarations)?
+        };
         let mut message = Map::new();
         message.insert(
             "role".to_string(),
@@ -2443,18 +2984,39 @@ pub fn aggregate_openai_chat_stream_sync_response(body: &[u8]) -> Option<Value> 
                 Value::String(state.reasoning),
             );
         }
-        if state.tool_calls.is_empty() {
-            message.insert("content".to_string(), Value::String(state.content));
-        } else {
-            if state.content.is_empty() {
-                message.insert("content".to_string(), Value::Null);
-            } else {
-                message.insert("content".to_string(), Value::String(state.content));
+        if !state.refusal.is_empty() {
+            message.insert("refusal".into(), Value::String(state.refusal));
+        }
+        if !state.annotations.is_empty() {
+            message.insert("annotations".into(), Value::Array(state.annotations));
+        }
+        let content = match state.content_parts {
+            Some(parts) => Value::Array(parts),
+            None if state.content.is_empty()
+                && (!state.tool_calls.is_empty() || legacy.is_some() || audio.is_some()) =>
+            {
+                Value::Null
             }
+            None => Value::String(state.content),
+        };
+        message.insert("content".to_string(), content);
+        if let Some(audio) = audio {
+            message.insert("audio".into(), audio);
+        }
+        if let Some(legacy) = legacy {
+            message.insert("function_call".into(), legacy);
+        }
+        if !state.tool_calls.is_empty() {
             let tool_calls = state
                 .tool_calls
                 .into_iter()
                 .map(|(tool_index, tool_state)| {
+                    if tool_state.tool_type.as_deref() == Some("custom") {
+                        return json!({
+                            "index":tool_index,"id":tool_state.id,"type":"custom",
+                            "custom":{"name":tool_state.function_name,"input":tool_state.function_arguments}
+                        });
+                    }
                     json!({
                         "index": tool_index,
                         "id": tool_state.id,
@@ -2480,7 +3042,7 @@ pub fn aggregate_openai_chat_stream_sync_response(body: &[u8]) -> Option<Value> 
         response_object.insert("usage".to_string(), usage);
     }
 
-    Some(Value::Object(response_object))
+    Ok(Some(Value::Object(response_object)))
 }
 
 pub fn aggregate_openai_responses_stream_sync_response(body: &[u8]) -> Option<Value> {
@@ -3567,6 +4129,9 @@ pub fn aggregate_claude_stream_sync_response(body: &[u8]) -> Option<Value> {
     let mut content_blocks: BTreeMap<usize, ClaudeContentBlockState> = BTreeMap::new();
     let mut usage: Option<Value> = None;
     let mut saw_message_start = false;
+    let mut open_text_blocks = std::collections::BTreeSet::new();
+    let mut citation_bytes = 0usize;
+    let mut citation_count = 0usize;
 
     for event in events {
         let event_object = event.as_object()?;
@@ -3593,6 +4158,11 @@ pub fn aggregate_claude_stream_sync_response(body: &[u8]) -> Option<Value> {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                if object.get("type").and_then(Value::as_str) == Some("text") {
+                    open_text_blocks.insert(index);
+                } else {
+                    open_text_blocks.remove(&index);
+                }
                 content_blocks.insert(
                     index,
                     ClaudeContentBlockState {
@@ -3616,6 +4186,35 @@ pub fn aggregate_claude_stream_sync_response(body: &[u8]) -> Option<Value> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                 {
+                    "citations_delta" => {
+                        let index = event_object
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .and_then(|index| usize::try_from(index).ok())?;
+                        if !open_text_blocks.contains(&index)
+                            || state.object.get("type").and_then(Value::as_str) != Some("text")
+                        {
+                            return None;
+                        }
+                        let citation = delta.get("citation")?;
+                        crate::formats::claude::messages::stream::validate_claude_citation(
+                            citation,
+                        )
+                        .ok()?;
+                        citation_count += 1;
+                        citation_bytes = citation_bytes.saturating_add(citation.to_string().len());
+                        if citation_count > 4096 || citation_bytes > 8 * 1024 * 1024 {
+                            return None;
+                        }
+                        let citations = state
+                            .object
+                            .entry("citations".to_string())
+                            .or_insert_with(|| json!([]));
+                        if citations.is_null() {
+                            *citations = json!([]);
+                        }
+                        citations.as_array_mut()?.push(citation.clone());
+                    }
                     "text_delta" => {
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
                             state.text.push_str(text);
@@ -3659,7 +4258,23 @@ pub fn aggregate_claude_stream_sync_response(body: &[u8]) -> Option<Value> {
                     }
                 }
                 if let Some(delta_usage) = event_object.get("usage") {
-                    usage = Some(delta_usage.clone());
+                    if let (Some(current), Some(delta)) = (
+                        usage.as_mut().and_then(Value::as_object_mut),
+                        delta_usage.as_object(),
+                    ) {
+                        current.extend(delta.clone());
+                    } else {
+                        usage = Some(delta_usage.clone());
+                    }
+                }
+            }
+            "content_block_stop" => {
+                if let Some(index) = event_object
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok())
+                {
+                    open_text_blocks.remove(&index);
                 }
             }
             "message_stop" => {}
@@ -3761,9 +4376,10 @@ fn try_aggregate_gemini_stream_sync_response(
     strict: bool,
     required_end: Option<&str>,
 ) -> Result<Option<Value>, AiSurfaceFinalizeError> {
-    let Some(events) = parse_stream_json_events(body) else {
-        return Ok(None);
+    use crate::formats::gemini::generate_content::response::{
+        gemini_prompt_block_reason_from_response, gemini_response_object,
     };
+    let events = try_parse_stream_json_events(body)?;
     if events.is_empty() {
         return Ok(None);
     }
@@ -3775,9 +4391,11 @@ fn try_aggregate_gemini_stream_sync_response(
     let mut model_version: Option<Value> = None;
     let mut usage_metadata: Option<Value> = None;
     let mut prompt_feedback: Option<Value> = None;
+    let mut prompt_blocked = false;
     let mut candidate: Map<String, Value> = Map::new();
     let mut role: Option<Value> = None;
     let mut saw_candidate = false;
+    let mut saw_candidates_field = false;
     let mut parts: Vec<Value> = Vec::new();
     let mut tool_states: BTreeMap<usize, GeminiSyncToolState> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
@@ -3790,44 +4408,64 @@ fn try_aggregate_gemini_stream_sync_response(
         if openai_stream_payload_is_terminal_error(event) {
             return Err(unsupported_stream_event_finalize_error(event));
         }
-        if let Some(id) = raw_event_object.get("responseId") {
+        if let Some(id) = raw_event_object
+            .get("responseId")
+            .or_else(|| raw_event_object.get("response_id"))
+        {
             response_id = Some(id.clone());
         }
         if let Some(id) = raw_event_object.get("_v1internal_response_id") {
             private_response_id = Some(id.clone());
         }
-        let event_object = if let Some(response) = raw_event_object
-            .get("response")
-            .and_then(Value::as_object)
-            .filter(|response| response.contains_key("candidates"))
+        let event_object = gemini_response_object(raw_event_object);
+        if let Some(id) = event_object
+            .get("responseId")
+            .or_else(|| event_object.get("response_id"))
         {
-            response
-        } else {
-            raw_event_object
-        };
-        if let Some(id) = event_object.get("responseId") {
             response_id = Some(id.clone());
         }
         if let Some(id) = event_object.get("_v1internal_response_id") {
             private_response_id = Some(id.clone());
         }
-        if let Some(version) = event_object.get("modelVersion") {
+        if let Some(version) = event_object
+            .get("modelVersion")
+            .or_else(|| event_object.get("model_version"))
+        {
             model_version = Some(version.clone());
         }
-        if let Some(usage) = event_object.get("usageMetadata") {
+        if let Some(usage) = event_object
+            .get("usageMetadata")
+            .or_else(|| event_object.get("usage_metadata"))
+        {
             usage_metadata = Some(usage.clone());
         }
-        if let Some(prompt) = event_object.get("promptFeedback") {
+        if let Some(prompt) = event_object
+            .get("promptFeedback")
+            .or_else(|| event_object.get("prompt_feedback"))
+        {
             prompt_feedback = Some(prompt.clone());
+            prompt_blocked = gemini_prompt_block_reason_from_response(event).is_some();
         }
-        let Some(event_candidates) = event_object.get("candidates").and_then(Value::as_array)
-        else {
-            continue;
-        };
-        for event_candidate in event_candidates {
+        saw_candidates_field |= event_object.get("candidates").is_some_and(Value::is_array);
+        let line = format!("data: {event}\n").into_bytes();
+        let frames = provider.push_line(&report_context, line)?;
+        for (position, event_candidate) in event_object
+            .get("candidates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
             let Some(candidate_object) = event_candidate.as_object() else {
                 continue;
             };
+            let index = match candidate_object.get("index") {
+                None | Some(Value::Null) => Some(position as u64),
+                Some(index) => index.as_u64().or_else(|| index.as_str()?.parse().ok()),
+            };
+            if index.is_none() || index != provider.selected_candidate() {
+                continue;
+            }
             for (key, value) in candidate_object {
                 if key != "content" {
                     candidate.insert(key.clone(), value.clone());
@@ -3841,8 +4479,6 @@ fn try_aggregate_gemini_stream_sync_response(
             saw_candidate = true;
         }
 
-        let line = format!("data: {event}\n").into_bytes();
-        let frames = provider.push_line(&report_context, line)?;
         for frame in frames {
             if response_id.is_none() && !frame.id.is_empty() {
                 response_id = Some(Value::String(frame.id.clone()));
@@ -3855,16 +4491,41 @@ fn try_aggregate_gemini_stream_sync_response(
                 CanonicalStreamEvent::TextDelta(text) => {
                     append_gemini_text_part(&mut parts, text, false);
                 }
-                // This rebuilds a raw Gemini body, and every non-`content`
-                // candidate key — `groundingMetadata` included — is already
-                // copied across above. Projecting it into citations is the
-                // job of whoever converts that body onward.
+                CanonicalStreamEvent::RefusalDelta(_) => {
+                    // This aggregator consumes native Gemini frames. Foreign
+                    // refusal projection belongs to the checked runtime matrix.
+                    return Err(AiSurfaceFinalizeError::new(
+                        "native Gemini aggregation received an unrepresentable refusal field",
+                    ));
+                }
+                CanonicalStreamEvent::AudioOutput { .. } => {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "native Gemini aggregation received a foreign Chat audio field",
+                    ));
+                }
+                // Native grounding is retained above, then remapped against
+                // the rebuilt Part boundaries after aggregation.
                 CanonicalStreamEvent::Citations(_) => {}
+                CanonicalStreamEvent::ClaudeCitation { .. } => {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "native Gemini aggregation received a foreign Claude citation",
+                    ));
+                }
                 CanonicalStreamEvent::ReasoningDelta(text) => {
                     append_gemini_text_part(&mut parts, text, true);
                 }
                 CanonicalStreamEvent::ReasoningSignature(signature) => {
                     attach_gemini_reasoning_signature(&mut parts, signature);
+                }
+                CanonicalStreamEvent::TextSignature(signature) => {
+                    if let Some(part) = parts.iter_mut().rev().find(|part| {
+                        part.get("text").is_some()
+                            && part.get("thought").and_then(Value::as_bool) != Some(true)
+                    }) {
+                        part["thoughtSignature"] = json!(signature);
+                    } else {
+                        parts.push(json!({"text":"", "thoughtSignature":signature}));
+                    }
                 }
                 CanonicalStreamEvent::ContentPart(part) => {
                     parts.push(gemini_sync_part_from_canonical_content_part(part));
@@ -3875,7 +4536,7 @@ fn try_aggregate_gemini_stream_sync_response(
                     }
                 }
                 CanonicalStreamEvent::OpenAiResponsesOutputItem { raw_event, .. } => {
-                    return Err(unsupported_stream_event_finalize_error(&raw_event))
+                    return Err(unsupported_stream_event_finalize_error(&raw_event));
                 }
                 CanonicalStreamEvent::ToolCallStart {
                     index,
@@ -3935,6 +4596,26 @@ fn try_aggregate_gemini_stream_sync_response(
                         content,
                     ));
                 }
+                CanonicalStreamEvent::ToolResultSnapshot { block, .. } => {
+                    let crate::protocol::canonical::CanonicalContentBlock::ToolResult {
+                        tool_use_id,
+                        name,
+                        output,
+                        content_text,
+                        is_error,
+                        extensions,
+                    } = *block
+                    else {
+                        return Err(AiSurfaceFinalizeError::new(
+                            "invalid typed tool result snapshot",
+                        ));
+                    };
+                    let response = crate::protocol::canonical::canonical_tool_result_to_gemini_function_response(
+                        &tool_use_id, name.as_deref().unwrap_or(&tool_use_id),
+                        output.as_ref(), content_text.as_deref(), is_error, &extensions,
+                    ).ok_or_else(|| AiSurfaceFinalizeError::new("Gemini cannot represent this tool result media"))?;
+                    parts.push(json!({"functionResponse":response}));
+                }
                 CanonicalStreamEvent::UnknownEvent(payload) => {
                     if strict || openai_stream_payload_is_terminal_error(&payload) {
                         return Err(unsupported_stream_event_finalize_error(&payload));
@@ -3990,10 +4671,11 @@ fn try_aggregate_gemini_stream_sync_response(
         }
     }
 
-    if !saw_candidate {
+    if !saw_candidate && !prompt_blocked {
         return Ok(None);
     }
 
+    provider.remap_aggregated_grounding(&mut candidate, &parts);
     candidate.insert(
         "content".to_string(),
         json!({
@@ -4015,10 +4697,14 @@ fn try_aggregate_gemini_stream_sync_response(
     if let Some(private_response_id) = private_response_id {
         response.insert("_v1internal_response_id".to_string(), private_response_id);
     }
-    response.insert(
-        "candidates".to_string(),
-        Value::Array(vec![Value::Object(candidate)]),
-    );
+    if saw_candidate {
+        response.insert(
+            "candidates".to_string(),
+            Value::Array(vec![Value::Object(candidate)]),
+        );
+    } else if saw_candidates_field {
+        response.insert("candidates".to_string(), Value::Array(Vec::new()));
+    }
     if let Some(version) = model_version {
         response.insert("modelVersion".to_string(), version);
     }
@@ -4292,10 +4978,388 @@ mod tests {
     use base64::Engine as _;
     use serde_json::json;
 
+    fn round11_chat_wire(events: Vec<serde_json::Value>) -> Vec<u8> {
+        let mut body = events
+            .into_iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        body.push_str("data: [DONE]\n\n");
+        body.into_bytes()
+    }
+
+    #[test]
+    fn round13_chat_refusal_aggregation_preserves_native_field_per_choice() {
+        let body = round11_chat_wire(vec![
+            json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"prefix","refusal":"cannot "}},
+                {"index":1,"delta":{"role":"assistant","content":null,"refusal":"other"}}]}),
+            json!({"choices":[{"index":0,"delta":{"refusal":"comply"}},{"index":1,"delta":{"refusal":null}}]}),
+            json!({"choices":[{"index":0,"delta":{"refusal":""},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"stop"}]}),
+        ]);
+        let result = aggregate_openai_chat_stream_sync_response(&body).unwrap();
+        assert_eq!(result["choices"][0]["message"]["content"], "prefix");
+        assert_eq!(result["choices"][0]["message"]["refusal"], "cannot comply");
+        assert_eq!(result["choices"][1]["message"]["refusal"], "other");
+        assert!(result.get("error").is_none());
+    }
+
+    #[test]
+    fn round12_google_marked_thought_aggregation_is_ordered_and_choice_local() {
+        use crate::protocol::canonical::CanonicalContentBlock;
+        let body = round11_chat_wire(vec![
+            json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"<tho","extra_content":{"google":{"thought":true}}}},
+                {"index":1,"delta":{"role":"assistant","content":"<thought>literal</thought>"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"ught>plan</th","reasoning_content":"plan"}}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"ought>answer"},"finish_reason":"stop"},
+                {"index":1,"delta":{},"finish_reason":"stop"}]}),
+        ]);
+        let result = aggregate_openai_chat_stream_sync_response(&body).unwrap();
+        let canonical = crate::formats::openai::chat::response::from_raw(&result).unwrap();
+        let mut pieces = Vec::<(&str, String)>::new();
+        for block in &canonical.outputs[0].content {
+            let (kind, text) = match block {
+                CanonicalContentBlock::Text { text, .. } => ("text", text),
+                CanonicalContentBlock::Thinking { text, .. } => ("thinking", text),
+                _ => panic!("unexpected block"),
+            };
+            if let Some((last_kind, last_text)) = pieces.last_mut() {
+                if *last_kind == kind {
+                    last_text.push_str(text);
+                    continue;
+                }
+            }
+            pieces.push((kind, text.clone()));
+        }
+        assert_eq!(
+            pieces,
+            vec![("thinking", "plan".into()), ("text", "answer".into())]
+        );
+        assert!(
+            matches!(&canonical.outputs[1].content[0],CanonicalContentBlock::Text{text,..} if text=="<thought>literal</thought>")
+        );
+    }
+
+    #[test]
+    fn round11_chat_aggregation_keeps_valid_usage_across_empty_tail_frames() {
+        for invalid in [
+            json!({"choices":[]}),
+            json!({"choices":[],"usage":null}),
+            json!({"choices":[],"usage":{}}),
+        ] {
+            let body = round11_chat_wire(vec![
+                json!({"id":"r","model":"m","choices":[{"index":0,
+                    "delta":{"role":"assistant","content":"answer"},"finish_reason":"length"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}),
+                invalid.clone(),
+                invalid,
+            ]);
+            let result = aggregate_openai_chat_stream_sync_response(&body).unwrap();
+            assert_eq!(
+                result["usage"],
+                json!({"prompt_tokens":2,"completion_tokens":3,"total_tokens":5})
+            );
+            assert_eq!(result["choices"][0]["finish_reason"], "length");
+        }
+    }
+
+    #[test]
+    fn round11_chat_aggregation_merges_partial_usage_snapshots_without_summing() {
+        let body = round11_chat_wire(vec![
+            json!({"id":"r","model":"m","choices":[{"index":0,
+                "delta":{"role":"assistant","content":"answer"},"finish_reason":null}],
+                "usage":{"prompt_tokens":2}}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null}),
+            json!({"choices":[],"usage":{"completion_tokens":3,"total_tokens":5}}),
+            json!({"choices":[],"usage":{"completion_tokens":3,"total_tokens":5}}),
+        ]);
+        let result = aggregate_openai_chat_stream_sync_response(&body).unwrap();
+        assert_eq!(
+            result["usage"],
+            json!({"prompt_tokens":2,"completion_tokens":3,"total_tokens":5})
+        );
+    }
+
+    #[test]
+    fn round11_chat_aggregation_preserves_typed_text_thinking_order_and_scalar_tail() {
+        use crate::protocol::canonical::CanonicalContentBlock;
+        for thinking in [json!("plan"), json!([{"type":"text","text":"plan"}])] {
+            let body = round11_chat_wire(vec![
+                json!({"id":"r","model":"m","choices":[{"index":0,
+                    "delta":{"role":"assistant","content":[{"type":"text","text":"before"},
+                        {"type":"thinking","thinking":thinking},
+                        {"type":"text","text":"answer-prefix"}],"reasoning_content":"plan"},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{"content":" answer-tail"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}),
+            ]);
+            let result = aggregate_openai_chat_stream_sync_response(&body).unwrap();
+            let canonical = crate::formats::openai::chat::response::from_raw(&result).unwrap();
+            let mut pieces = Vec::<(&str, String)>::new();
+            for block in &canonical.content {
+                let (kind, text) = match block {
+                    CanonicalContentBlock::Text { text, .. } => ("text", text),
+                    CanonicalContentBlock::Thinking { text, .. } => ("thinking", text),
+                    _ => panic!("expected typed text or thinking"),
+                };
+                if let Some((last_kind, last_text)) = pieces.last_mut() {
+                    if *last_kind == kind {
+                        last_text.push_str(text);
+                        continue;
+                    }
+                }
+                pieces.push((kind, text.clone()));
+            }
+            assert_eq!(
+                pieces,
+                vec![
+                    ("text", "before".into()),
+                    ("thinking", "plan".into()),
+                    ("text", "answer-prefix answer-tail".into())
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn round11_chat_aggregation_keeps_independent_reasoning_from_other_frames() {
+        use crate::protocol::canonical::CanonicalContentBlock;
+        for typed_first in [false, true] {
+            let first = if typed_first {
+                json!({"role":"assistant","content":[{"type":"thinking","thinking":"earlier"}]})
+            } else {
+                json!({"role":"assistant","reasoning_content":"earlier"})
+            };
+            let second = if typed_first {
+                json!({"content":"answer","reasoning_content":"later"})
+            } else {
+                json!({"content":[{"type":"thinking","thinking":"later"},{"type":"text","text":"answer"}]})
+            };
+            let body = round11_chat_wire(vec![
+                json!({"choices":[{"index":0,"delta":first,"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":second,"finish_reason":"stop"}]}),
+            ]);
+            let result = aggregate_openai_chat_stream_sync_response(&body).unwrap();
+            let canonical = crate::formats::openai::chat::response::from_raw(&result).unwrap();
+            let thinking = canonical
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    CanonicalContentBlock::Thinking { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            assert_eq!(thinking, "earlierlater");
+        }
+    }
+
+    #[test]
+    fn round11_chat_aggregation_empty_content_updates_keep_scalar_shape() {
+        let body = round11_chat_wire(vec![
+            json!({"choices":[{"index":0,"delta":{"role":"assistant","content":[]},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":null},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":[]},"finish_reason":"stop"}]}),
+        ]);
+        let result = aggregate_openai_chat_stream_sync_response(&body).unwrap();
+        assert_eq!(result["choices"][0]["message"]["content"], "answer");
+    }
+
+    #[test]
+    fn round11_chat_aggregation_retains_unknown_blocks_as_blocks_not_text() {
+        let unknown =
+            json!({"type":"future_media","metadata":{"text":"business","thinking":"business"}});
+        let body = round11_chat_wire(vec![json!({"choices":[{"index":0,
+            "delta":{"role":"assistant","content":[unknown.clone(),{"type":"text","text":"visible"}]},
+            "finish_reason":"stop"}]})]);
+        let result = aggregate_openai_chat_stream_sync_response(&body).unwrap();
+        assert_eq!(result["choices"][0]["message"]["content"][0], unknown);
+    }
+
+    fn round10_assert_gemini_tool_projection(body: &serde_json::Value, target: &str) {
+        assert_eq!(body["id"], "resp_snake");
+        assert_eq!(body["model"], "gemini-upstream");
+        let arguments = json!({"business_key":1,"function_call":{"response_id":"business"},
+            "schema":{"model_version":"unchanged"},"response":{"usage_metadata":{"count":9}}});
+        match target {
+            "openai:chat" => {
+                let call = &body["choices"][0]["message"]["tool_calls"][0];
+                assert_eq!(call["id"], "c");
+                assert_eq!(call["function"]["name"], "lookup");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(
+                        call["function"]["arguments"].as_str().unwrap()
+                    )
+                    .unwrap(),
+                    arguments
+                );
+                assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+                assert_eq!(body["usage"]["prompt_tokens"], 2);
+                assert_eq!(body["usage"]["completion_tokens"], 3);
+                assert_eq!(body["usage"]["total_tokens"], 5);
+            }
+            "openai:responses" => {
+                let call = body["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "function_call")
+                    .unwrap();
+                assert_eq!(call["call_id"], "c");
+                assert_eq!(call["name"], "lookup");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(call["arguments"].as_str().unwrap())
+                        .unwrap(),
+                    arguments
+                );
+                assert_eq!(body["status"], "completed");
+                assert_eq!(body["usage"]["input_tokens"], 2);
+                assert_eq!(body["usage"]["output_tokens"], 3);
+                assert_eq!(body["usage"]["total_tokens"], 5);
+            }
+            "claude:messages" => {
+                let call = body["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["type"] == "tool_use")
+                    .unwrap();
+                assert_eq!(call["id"], "c");
+                assert_eq!(call["name"], "lookup");
+                assert_eq!(call["input"], arguments);
+                assert_eq!(body["stop_reason"], "tool_use");
+                assert_eq!(body["usage"]["input_tokens"], 2);
+                assert_eq!(body["usage"]["output_tokens"], 3);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn round10_gemini_snake_json_projects_tool_identity_usage_to_all_targets() {
+        let body = json!({"response_id":"resp_snake","model_version":"gemini-upstream",
+            "candidates":[{"index":0,"content":{"role":"model","parts":[{"function_call":{
+                "id":"c","name":"lookup","args":{"business_key":1,"function_call":{"response_id":"business"},
+                    "schema":{"model_version":"unchanged"},"response":{"usage_metadata":{"count":9}}}}}]},"finish_reason":"STOP"}],
+            "usage_metadata":{"prompt_token_count":2,"candidates_token_count":3,"total_token_count":5}});
+        for strict in [false, true] {
+            for target in ["openai:chat", "openai:responses", "claude:messages"] {
+                let converted = crate::formats::registry::convert_response(
+                    "gemini:generate_content",
+                    target,
+                    &body,
+                    &crate::formats::context::FormatContext::default()
+                        .with_strict_format_conversion(strict),
+                )
+                .expect("standard JSON conversion");
+                round10_assert_gemini_tool_projection(&converted, target);
+            }
+        }
+    }
+
+    #[test]
+    fn round10_gemini_snake_stream_aggregation_keeps_usage_only_envelope_tail() {
+        for wrapped in [false, true] {
+            let first = json!({"response_id":"resp_snake","model_version":"gemini-upstream",
+                "candidates":[{"index":0,"content":{"role":"model","parts":[{"function_call":{
+                    "id":"c","name":"lookup","args":{"business_key":1,"function_call":{"response_id":"business"},
+                        "schema":{"model_version":"unchanged"},"response":{"usage_metadata":{"count":9}}}}}]},"finish_reason":"STOP"}]});
+            let tail = json!({"usage_metadata":{"prompt_token_count":2,"candidates_token_count":3,"total_token_count":5}});
+            let stream = [first, tail]
+                .into_iter()
+                .map(|event| {
+                    let event = if wrapped {
+                        json!({"response":event})
+                    } else {
+                        event
+                    };
+                    format!("data: {event}\n\n")
+                })
+                .collect::<String>();
+            for strict in [false, true] {
+                let aggregated = super::try_aggregate_gemini_stream_sync_response(
+                    stream.as_bytes(),
+                    strict,
+                    Some("Gemini finish reason"),
+                )
+                .expect("native STOP is an observed terminal")
+                .expect("tool output exists");
+                assert_eq!(aggregated["responseId"], "resp_snake");
+                assert_eq!(aggregated["modelVersion"], "gemini-upstream");
+                let canonical =
+                    crate::formats::gemini::generate_content::response::from_raw(&aggregated)
+                        .unwrap();
+                let usage = canonical.usage.as_ref().unwrap();
+                assert_eq!(
+                    (usage.input_tokens, usage.output_tokens, usage.total_tokens),
+                    (2, 3, 5)
+                );
+                for target in ["openai:chat", "openai:responses", "claude:messages"] {
+                    let converted = crate::formats::registry::convert_response(
+                        "gemini:generate_content",
+                        target,
+                        &aggregated,
+                        &crate::formats::context::FormatContext::default()
+                            .with_strict_format_conversion(strict),
+                    )
+                    .expect("aggregated standard response conversion");
+                    round10_assert_gemini_tool_projection(&converted, target);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sync_aggregation_rejects_malformed_json_before_terminal_success() {
+        let body = b"data: {private-prompt-broken\n\ndata: [DONE]\n\n";
+        for strict in [false, true] {
+            let chat = super::try_aggregate_openai_chat_stream_sync_response(
+                body,
+                strict,
+                None,
+                &serde_json::Value::Null,
+            );
+            let claude = super::try_aggregate_claude_stream_sync_response(body, strict, None);
+            let gemini = super::try_aggregate_gemini_stream_sync_response(body, strict, None);
+            let responses =
+                super::try_aggregate_openai_responses_stream_sync_response(body, strict);
+            for result in [chat, claude, gemini, responses] {
+                let error =
+                    result.expect_err("malformed JSON must not be accepted as an empty success");
+                assert_eq!(error.0, "malformed JSON in upstream SSE event");
+                assert!(!error.to_string().contains("private-prompt"));
+            }
+        }
+    }
+
+    #[test]
+    fn sync_aggregation_joins_sse_data_and_resets_event_names() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let chat = concat!(
+                "\u{feff}: heartbeat\n\n",
+                "data: {\"id\":\"c\",\"model\":\"m\",\n",
+                "data: \"choices\":[{\"index\":0,\"delta\":{\"content\":\"界\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]",
+            ).replace('\n', ending);
+            let result = aggregate_openai_chat_stream_sync_response(chat.as_bytes())
+                .expect("multiline Chat record should aggregate");
+            assert_eq!(result["choices"][0]["message"]["content"], "界");
+
+            let responses = concat!(
+                "\u{feff}event: stale\n\n",
+                "event: response.completed\n",
+                "data: {\"response\":{\"id\":\"r\",\"object\":\"response\",\n",
+                "data: \"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}",
+            ).replace('\n', ending);
+            let result = aggregate_openai_responses_stream_sync_response(responses.as_bytes())
+                .expect("event name should apply to the complete record only");
+            assert_eq!(result["id"], "r");
+            assert_eq!(result["usage"]["input_tokens"], 7);
+        }
+    }
+
     #[test]
     fn responses_to_gemini_keeps_each_representable_output_alongside_unknown_items() {
         let context = json!({"provider_api_format":"openai:responses",
-            "client_api_format":"gemini:generate_content","needs_conversion":true});
+            "client_api_format":"gemini:generate_content","needs_conversion":true,
+            "original_request_body":{"generationConfig":{"thinkingConfig":{"includeThoughts":true}}}});
         let unknown = json!({"type":"provider_extension", "payload":"opaque"});
         for (item, expected_part) in [
             (
@@ -4400,6 +5464,244 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result["candidates"][0]["finishReason"], "SAFETY");
+    }
+
+    #[test]
+    fn round16_unconvertible_citation_sync_keeps_provider_usage() {
+        let provider = json!({"responseId":"cited","modelVersion":"m",
+            "candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP",
+                "groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.com"}}]}}],
+            "usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}});
+        for (target, kind, strict) in [
+            ("openai:chat", "openai_chat_sync_finalize", false),
+            ("openai:responses", "openai_responses_sync_finalize", false),
+            ("claude:messages", "claude_chat_sync_finalize", true),
+        ] {
+            let context = json!({"provider_api_format":"gemini:generate_content",
+                "client_api_format":target,"needs_conversion":true,
+                "routing_execution_policy":{"strict_format_conversion":strict}});
+            let result = maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                kind,
+                200,
+                Some(&context),
+                Some(&provider),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                result,
+                Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput {
+                    provider_body_json: provider.clone()
+                }),
+                "{target}, strict={strict}"
+            );
+        }
+    }
+
+    #[test]
+    fn round15_chat_audio_unconvertible_sync_keeps_provider_usage() {
+        let provider = json!({"id":"audio_15","object":"chat.completion","created":123,
+            "model":"m","choices":[{"index":0,"message":{"role":"assistant",
+                "content":null,"audio":{"id":"a1","data":"AQI=","transcript":"hi","expires_at":1900000000}},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}});
+        let capture = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&provider).unwrap());
+        for (target, kind) in [
+            ("claude:messages", "claude_chat_sync_finalize"),
+            ("gemini:generate_content", "gemini_chat_sync_finalize"),
+            ("openai:responses", "openai_responses_sync_finalize"),
+        ] {
+            for strict in [false, true] {
+                for captured_json in [false, true] {
+                    let context = json!({"provider_api_format":"openai:chat",
+                        "client_api_format":target,"needs_conversion":true,
+                        "routing_execution_policy":{"strict_format_conversion":strict}});
+                    let result =
+                        maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                            kind,
+                            200,
+                            Some(&context),
+                            (!captured_json).then_some(&provider),
+                            captured_json.then_some(capture.as_str()),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        result,
+                        Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput {
+                            provider_body_json: provider.clone(),
+                        }),
+                        "{target}, strict={strict}, captured_json={captured_json}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round15_strict_chat_audio_sse_failure_keeps_provider_usage() {
+        let wire = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"id":"r","model":"m","choices":[{"index":0,"delta":{"role":"assistant","audio":{"id":"a","data":"AQI=","expires_at":1900000000}},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}})
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&wire);
+        let context = json!({"provider_api_format":"openai:chat","client_api_format":"claude:messages",
+            "needs_conversion":true,"routing_execution_policy":{"strict_format_conversion":true}});
+        let result = maybe_build_standard_sync_finalize_product_from_normalized_payload(
+            "claude_chat_sync_finalize",
+            200,
+            Some(&context),
+            None,
+            Some(&encoded),
+        )
+        .unwrap();
+        let Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { provider_body_json }) =
+            result
+        else {
+            panic!("audio conversion failure must retain its source snapshot");
+        };
+        assert_eq!(
+            provider_body_json["usage"],
+            json!({"prompt_tokens":2,"completion_tokens":3,"total_tokens":5})
+        );
+        assert_eq!(
+            provider_body_json["choices"][0]["message"]["audio"]["data"],
+            "AQI="
+        );
+    }
+
+    #[test]
+    fn round13_strict_chat_refusal_sync_failure_preserves_provider_snapshot() {
+        let provider = json!({"id":"refusal_13","object":"chat.completion","created":123,
+            "model":"m","choices":[{"index":0,"message":{"role":"assistant",
+                "content":null,"refusal":"Cannot comply."},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}});
+        let capture = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&provider).unwrap());
+        for (target, kind) in [
+            ("claude:messages", "claude_chat_sync_finalize"),
+            ("gemini:generate_content", "gemini_chat_sync_finalize"),
+        ] {
+            for captured_json in [false, true] {
+                let mut context = json!({"provider_api_format":"openai:chat",
+                    "client_api_format":target,"needs_conversion":true,
+                    "routing_execution_policy":{"strict_format_conversion":true}});
+                let result = maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                    kind,
+                    200,
+                    Some(&context),
+                    (!captured_json).then_some(&provider),
+                    captured_json.then_some(capture.as_str()),
+                )
+                .unwrap();
+                assert_eq!(
+                    result,
+                    Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput {
+                        provider_body_json: provider.clone(),
+                    }),
+                    "{target}, captured_json={captured_json}: preserve the successful provider response for conversion-failure accounting"
+                );
+
+                context["routing_execution_policy"]["strict_format_conversion"] = json!(false);
+                assert!(matches!(
+                    maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                        kind,
+                        200,
+                        Some(&context),
+                        Some(&provider),
+                        None,
+                    )
+                    .unwrap(),
+                    Some(StandardSyncFinalizeNormalizedProduct::CrossFormat(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn round13_chat_refusal_sync_failure_does_not_reclassify_other_bodies() {
+        use super::finalize_standard_cross_format_response;
+        let context = json!({"provider_api_format":"openai:chat",
+            "client_api_format":"claude:messages","needs_conversion":true,
+            "routing_execution_policy":{"strict_format_conversion":true}});
+        for provider in [
+            json!({"message":{"role":"assistant","refusal":"not a Chat response"}}),
+            json!({"choices":[{"message":{"role":"assistant","refusal":null}}]}),
+            json!({"choices":[{"message":{"role":"assistant","refusal":""}}]}),
+            json!({"choices":[{"message":{"role":"user","refusal":"not an assistant refusal"}}]}),
+        ] {
+            let result = finalize_standard_cross_format_response(
+                "claude_chat_sync_finalize",
+                200,
+                Some(&context),
+                Some(&provider),
+                None,
+            )
+            .unwrap();
+            assert!(!matches!(
+                result,
+                Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { .. })
+            ));
+        }
+        let provider_error =
+            json!({"error":{"message":"invalid request","type":"invalid_request_error"}});
+        assert_eq!(
+            finalize_standard_cross_format_response(
+                "claude_chat_sync_finalize",
+                400,
+                Some(&context),
+                Some(&provider_error),
+                None,
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn native_tool_search_sync_failure_keeps_provider_usage_without_legacy_fallback() {
+        let provider = json!({"id":"resp_search", "object":"response", "status":"completed",
+            "output":[{"type":"tool_search_call", "id":"ts_search", "call_id":"search_1",
+                "execution":"client", "status":"completed", "arguments":{"query":"echo"}}],
+            "usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}});
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!(
+            "data: {}\n\n",
+            json!({"type":"response.completed","response":provider})
+        ));
+        for (target, kind) in [
+            ("openai:chat", "openai_chat_sync_finalize"),
+            ("claude:messages", "claude_chat_sync_finalize"),
+            ("gemini:generate_content", "gemini_chat_sync_finalize"),
+        ] {
+            for strict in [false, true] {
+                for captured_stream in [false, true] {
+                    let context = json!({"provider_api_format":"openai:responses",
+                        "client_api_format":target, "needs_conversion":true,
+                        "routing_execution_policy":{"strict_format_conversion":strict}});
+                    let result =
+                        maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                            kind,
+                            200,
+                            Some(&context),
+                            (!captured_stream).then_some(&provider),
+                            captured_stream.then_some(encoded.as_str()),
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("{target}, strict={strict}, stream={captured_stream}: {error}")
+                        });
+                    let Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput {
+                        provider_body_json,
+                    }) = result
+                    else {
+                        panic!(
+                            "{target}, strict={strict}, stream={captured_stream}: explicit conversion failure required, got {result:?}"
+                        );
+                    };
+                    assert_eq!(provider_body_json["usage"], provider["usage"]);
+                    assert_eq!(provider_body_json["output"][0], provider["output"][0]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -4535,6 +5837,234 @@ mod tests {
     }
 
     #[test]
+    fn round8_chat_sync_aggregation_uses_declarations_for_function_and_native_custom_names() {
+        for (name, first, second) in [
+            ("exec", "ex", "ec"),
+            ("exec", "", "exec"),
+            ("abab", "ab", "ab"),
+            ("get_get_weather", "get_", "get_weather"),
+        ] {
+            for kind in ["function", "custom"] {
+                let mut definition = json!({"name":name});
+                if kind == "function" {
+                    definition["parameters"] = json!({"type":"object"});
+                }
+                let mut declaration = json!({"type":kind});
+                declaration[kind] = definition;
+                let context = json!({"provider_api_format":"openai:chat","client_api_format":"openai:chat",
+                    "needs_conversion":false,"upstream_stream":true,
+                    "original_request_body":{"tools":[declaration]}});
+                let mut wire = Vec::new();
+                for (index, part) in [first, second].into_iter().enumerate() {
+                    let mut call = json!({"index":0});
+                    call[kind] = json!({"name":part});
+                    if index == 0 {
+                        call["id"] = "call_sync".into();
+                        call["type"] = kind.into();
+                    } else {
+                        call[kind][if kind == "custom" {
+                            "input"
+                        } else {
+                            "arguments"
+                        }] = if kind == "custom" {
+                            "raw input 😀"
+                        } else {
+                            "{\"input\":\"x\"}"
+                        }
+                        .into();
+                    }
+                    let event = json!({"id":"chat_sync","object":"chat.completion.chunk","model":"m",
+                        "choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":if index == 1 { json!("tool_calls") } else { json!("") }}]});
+                    wire.extend(
+                        crate::formats::shared::sse::encode_json_sse(None, &event).unwrap(),
+                    );
+                }
+                wire.extend_from_slice(b"data: [DONE]\n\n");
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&wire);
+                let result = maybe_build_standard_same_format_sync_body_from_normalized_payload(
+                    "openai_chat_sync_finalize",
+                    200,
+                    Some(&context),
+                    None,
+                    Some(&encoded),
+                )
+                .unwrap_or_else(|error| panic!("{kind} {name}: {error:?}"))
+                .unwrap();
+                let calls = result["choices"][0]["message"]["tool_calls"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["id"], "call_sync");
+                assert_eq!(calls[0]["type"], kind);
+                assert_eq!(calls[0][kind]["name"], name);
+                assert_eq!(
+                    calls[0][kind][if kind == "custom" {
+                        "input"
+                    } else {
+                        "arguments"
+                    }],
+                    if kind == "custom" {
+                        "raw input 😀"
+                    } else {
+                        "{\"input\":\"x\"}"
+                    }
+                );
+                assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
+            }
+        }
+    }
+
+    #[test]
+    fn round8_chat_sync_aggregation_keeps_reused_wire_index_calls_separate() {
+        for kind in ["function", "custom"] {
+            for wire_index in [0, 4] {
+                for (next_name, first, last) in [("lookup", "look", "up"), ("exec", "ex", "ec")] {
+                    let tools: Vec<_> = ["exec", "exec_long", "lookup"]
+                        .into_iter()
+                        .map(|name| {
+                            let mut tool = json!({"type":kind});
+                            tool[kind] = json!({"name":name});
+                            tool
+                        })
+                        .collect();
+                    let context = json!({"provider_api_format":"openai:chat","client_api_format":"openai:chat",
+                        "needs_conversion":false,"upstream_stream":true,"original_request_body":{"tools":tools}});
+                    let input_key = if kind == "custom" {
+                        "input"
+                    } else {
+                        "arguments"
+                    };
+                    let old_input = if kind == "custom" {
+                        "old raw"
+                    } else {
+                        "{\"old\":1}"
+                    };
+                    let new_prefix = if kind == "custom" { "new" } else { "{\"new\":" };
+                    let new_suffix = if kind == "custom" { " raw" } else { "2}" };
+                    let mut wire = Vec::new();
+                    for (position, (id, name, input)) in [
+                        (Some("old_call"), "exec", old_input),
+                        (Some("new_call"), first, new_prefix),
+                        (None, last, new_suffix),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let mut call = json!({"index":wire_index});
+                        call[kind] = json!({"name":name});
+                        call[kind][input_key] = input.into();
+                        if let Some(id) = id {
+                            call["id"] = id.into();
+                            call["type"] = kind.into();
+                        }
+                        let event = json!({"id":"chat_sync","object":"chat.completion.chunk","model":"m",
+                            "choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":if position == 2 { json!("tool_calls") } else { serde_json::Value::Null }}]});
+                        wire.extend(
+                            crate::formats::shared::sse::encode_json_sse(None, &event).unwrap(),
+                        );
+                    }
+                    wire.extend_from_slice(b"data: [DONE]\n\n");
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&wire);
+                    let result =
+                        maybe_build_standard_same_format_sync_body_from_normalized_payload(
+                            "openai_chat_sync_finalize",
+                            200,
+                            Some(&context),
+                            None,
+                            Some(&encoded),
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("{kind} wire={wire_index} name={next_name}: {error:?}")
+                        })
+                        .unwrap();
+                    let calls = result["choices"][0]["message"]["tool_calls"]
+                        .as_array()
+                        .unwrap();
+                    assert_eq!(calls.len(), 2);
+                    assert_eq!(calls[0]["id"], "old_call");
+                    assert_eq!(calls[0][kind]["name"], "exec");
+                    assert_eq!(calls[0][kind][input_key], old_input);
+                    assert_eq!(calls[1]["id"], "new_call");
+                    assert_eq!(calls[1][kind]["name"], next_name);
+                    assert_eq!(
+                        calls[1][kind][input_key],
+                        format!("{new_prefix}{new_suffix}")
+                    );
+                    assert!(
+                        calls[0]["index"].as_u64().unwrap() < calls[1]["index"].as_u64().unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round8_chat_sync_aggregation_bounds_wire_aliases_for_one_unfinished_call() {
+        let context = json!({"provider_api_format":"openai:chat","client_api_format":"openai:chat",
+            "needs_conversion":false,"upstream_stream":true,
+            "original_request_body":{"tools":[{"type":"function","function":{"name":"exec"}}]}});
+        let mut wire = Vec::new();
+        for index in 0..=1024 {
+            let event = json!({"id":"chat_sync","object":"chat.completion.chunk","model":"m",
+                "choices":[{"index":0,"delta":{"tool_calls":[{"index":index,"id":"same_call","type":"function",
+                    "function":{"name":"exec","arguments":if index == 0 { "{" } else if index == 1024 { "}" } else { "" }}}]},
+                    "finish_reason":if index == 1024 { json!("tool_calls") } else { serde_json::Value::Null }}]});
+            wire.extend(crate::formats::shared::sse::encode_json_sse(None, &event).unwrap());
+        }
+        wire.extend_from_slice(b"data: [DONE]\n\n");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&wire);
+        let error = maybe_build_standard_same_format_sync_body_from_normalized_payload(
+            "openai_chat_sync_finalize",
+            200,
+            Some(&context),
+            None,
+            Some(&encoded),
+        )
+        .unwrap_err();
+        assert!(
+            error.0.contains("wire aliases"),
+            "aliases need an independent bound: {error:?}"
+        );
+    }
+
+    #[test]
+    fn round8_chat_sync_aggregation_does_not_choose_ambiguous_or_exhausted_names() {
+        for (declarations, parts) in [
+            (
+                json!([{"type":"function","name":"ab"},{"type":"function","name":"abab"}]),
+                vec!["ab", "ab"],
+            ),
+            (
+                json!([{"type":"function","name":"exec"}]),
+                vec!["ex", "_not_declared_", "exec"],
+            ),
+        ] {
+            let context = json!({"provider_api_format":"openai:chat","client_api_format":"openai:responses",
+                "needs_conversion":true,"upstream_stream":true,"original_request_body":{"tools":declarations}});
+            let mut wire = Vec::new();
+            for (index, part) in parts.iter().enumerate() {
+                let event = json!({"id":"chat_sync","object":"chat.completion.chunk","model":"m",
+                    "choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":part}}]},
+                        "finish_reason":if index == parts.len()-1 { json!("tool_calls") } else { serde_json::Value::Null }}]});
+                wire.extend(crate::formats::shared::sse::encode_json_sse(None, &event).unwrap());
+            }
+            wire.extend_from_slice(b"data: [DONE]\n\n");
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&wire);
+            assert!(
+                maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                    "openai_cli_sync_finalize",
+                    200,
+                    Some(&context),
+                    None,
+                    Some(&encoded),
+                )
+                .is_err(),
+                "the finalizer cannot manufacture a single name from {parts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn aggregates_openai_chat_stream_reasoning_into_sync_body() {
         // The aggregator used to keep only `content` and `tool_calls`, so a
         // stream downgraded to a sync response lost the reasoning entirely —
@@ -4598,7 +6128,9 @@ mod tests {
         );
         let aggregated = aggregate_openai_chat_stream_sync_response(body.as_bytes())
             .expect("openrouter chat stream should aggregate into a sync body");
-        let report_context = json!({});
+        let report_context = json!({"original_request_body": {
+            "generationConfig":{"thinkingConfig":{"includeThoughts":true}}
+        }});
 
         for (client_api_format, marker) in [
             ("openai:responses", "\"type\":\"reasoning\""),
@@ -4653,6 +6185,150 @@ mod tests {
         assert_eq!(result["usage"]["prompt_tokens"], 1);
         assert_eq!(result["usage"]["completion_tokens"], 2);
         assert_eq!(result["usage"]["total_tokens"], 3);
+    }
+
+    #[test]
+    fn native_claude_thinking_signature_is_filled_in_json_reply() {
+        let context = json!({"provider_api_format":"claude:messages","client_api_format":"claude:messages","needs_conversion":false});
+        let body = json!({"id":"m","type":"message","role":"assistant","content":[
+            {"type":"thinking","thinking":"text"},
+            {"type":"thinking","signature":null},
+            {"type":"thinking","thinking":"signed","signature":"opaque"},
+            {"type":"redacted_thinking","data":"opaque-redacted"},
+            {"type":"future","signature":null}
+        ],"stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":3}});
+        let actual = maybe_build_standard_same_format_sync_body_from_normalized_payload(
+            "claude_chat_sync_finalize",
+            200,
+            Some(&context),
+            Some(&body),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(actual["content"][0]["signature"], "");
+        assert_eq!(actual["content"][1]["signature"], "");
+        assert_eq!(actual["content"][1]["thinking"], "");
+        assert_eq!(
+            &actual["content"].as_array().unwrap()[2..],
+            &body["content"].as_array().unwrap()[2..]
+        );
+        assert_eq!(actual["usage"], body["usage"]);
+    }
+
+    #[test]
+    fn claude_stream_usage_merges_output_only_delta_and_preserves_cache_and_future_fields() {
+        let start = json!({"type":"message_start","message":{"id":"m","type":"message","content":[],"usage":{
+            "input_tokens":7,"output_tokens":0,"cache_creation_input_tokens":2,"cache_read_input_tokens":4,"future":{"bucket":"keep"}
+        }}});
+        let delta = json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}});
+        let wire =
+            format!("data: {start}\n\ndata: {delta}\n\ndata: {{\"type\":\"message_stop\"}}\n\n");
+        let result = super::aggregate_claude_stream_sync_response(wire.as_bytes()).unwrap();
+        assert_eq!(
+            result["usage"],
+            json!({"input_tokens":7,"output_tokens":3,"cache_creation_input_tokens":2,"cache_read_input_tokens":4,"future":{"bucket":"keep"}})
+        );
+        let override_delta = json!({"type":"message_delta","usage":{"input_tokens":8,"output_tokens":5,"cache_read_input_tokens":0,"future":{"bucket":"updated"}}});
+        let result = super::aggregate_claude_stream_sync_response(
+            format!("{wire}data: {override_delta}\n\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            result["usage"],
+            json!({"input_tokens":8,"output_tokens":5,"cache_creation_input_tokens":2,"cache_read_input_tokens":0,"future":{"bucket":"updated"}})
+        );
+    }
+
+    #[test]
+    fn native_claude_thinking_signature_stream_to_json_retains_original_usage_and_report() {
+        let context = json!({"provider_api_format":"claude:messages","client_api_format":"claude:messages","needs_conversion":false});
+        let stream = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"reason\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let raw = base64::engine::general_purpose::STANDARD.encode(stream);
+        let product = super::maybe_build_standard_sync_finalize_product_from_normalized_payload(
+            "claude_chat_sync_finalize",
+            200,
+            Some(&context),
+            None,
+            Some(&raw),
+        )
+        .unwrap()
+        .unwrap();
+        let super::StandardSyncFinalizeNormalizedProduct::CrossFormat(product) = product else {
+            panic!("native stream repair must retain the observed aggregate")
+        };
+        assert_eq!(
+            product.provider_body_json["content"][0]["signature"],
+            json!(null)
+        );
+        assert_eq!(product.client_body_json["content"][0]["signature"], "");
+        assert_eq!(
+            product.client_body_json["usage"],
+            product.provider_body_json["usage"]
+        );
+        assert_eq!(product.client_body_json["usage"]["input_tokens"], 7);
+        assert_eq!(product.client_body_json["usage"]["output_tokens"], 3);
+        assert_eq!(
+            crate::provider_compat::thinking_signature::response_adaptation_report(
+                &product.provider_body_json,
+                &product.client_body_json
+            )
+            .unwrap()["actions"][0]["count"],
+            1
+        );
+    }
+
+    #[test]
+    fn native_claude_thinking_signature_raw_json_preserves_before_after_for_reporting() {
+        let context = json!({"provider_api_format":"claude:messages","client_api_format":"claude:messages","needs_conversion":false});
+        let body = json!({"type":"message","content":[{"type":"thinking","thinking":"reason"}],"usage":{"input_tokens":7,"output_tokens":3}});
+        let raw =
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&body).unwrap());
+        for (json, raw) in [(Some(&body), None), (None, Some(raw.as_str()))] {
+            let product =
+                super::maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                    "claude_chat_sync_finalize",
+                    200,
+                    Some(&context),
+                    json,
+                    raw,
+                )
+                .unwrap()
+                .unwrap();
+            let super::StandardSyncFinalizeNormalizedProduct::CrossFormat(product) = product else {
+                panic!("native shape repair must retain original and client response")
+            };
+            assert_eq!(product.provider_body_json, body);
+            assert_eq!(product.client_body_json["content"][0]["signature"], "");
+            assert_eq!(
+                crate::provider_compat::thinking_signature::response_adaptation_report(
+                    &product.provider_body_json,
+                    &product.client_body_json
+                )
+                .unwrap()["actions"][0]["count"],
+                1
+            );
+        }
+        let signed = br#"{ "type":"message", "content":[{"type":"thinking","thinking":"r","signature":"opaque"}] }"#;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(signed);
+        assert!(
+            super::maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                "claude_chat_sync_finalize",
+                200,
+                Some(&context),
+                None,
+                Some(&encoded)
+            )
+            .unwrap()
+            .is_none(),
+            "signed native raw JSON keeps the byte-preserving fallback"
+        );
     }
 
     #[test]
@@ -4807,10 +6483,9 @@ mod tests {
         let aggregated = aggregate_gemini_stream_sync_response(body.as_bytes())
             .expect("signature-only reasoning terminal should aggregate");
 
-        assert_eq!(
-            aggregated["candidates"][0]["content"]["parts"][0]["thought"],
-            true
-        );
+        assert!(aggregated["candidates"][0]["content"]["parts"][0]
+            .get("thought")
+            .is_none());
         assert_eq!(
             aggregated["candidates"][0]["content"]["parts"][0]["thoughtSignature"],
             "opaque-thought-signature"
@@ -5073,6 +6748,9 @@ mod tests {
             json!({"type": "response.output_text.delta", "delta": "hi"}),
             json!({"type": "message_start", "message": {"id": "msg_1"}}),
             json!({"type": "content_block_delta", "index": 0, "delta": {"text": "hi"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_stop"}),
+            json!({"type": "ping"}),
             json!({"object": "chat.completion.chunk", "choices": []}),
         ] {
             let body_base64 = base64::engine::general_purpose::STANDARD
@@ -5099,6 +6777,134 @@ mod tests {
                 Some(body.clone()),
                 "a complete provider body is not a stream: {body}"
             );
+        }
+    }
+
+    #[test]
+    fn native_complete_json_capture_does_not_enter_stream_aggregation() {
+        for (format, report_kind, body) in [
+            (
+                "openai:chat",
+                "openai_chat_sync_finalize",
+                json!({"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}),
+            ),
+            (
+                "openai:responses",
+                "openai_responses_sync_finalize",
+                json!({"id":"resp_1","object":"response","status":"completed","output":[]}),
+            ),
+            (
+                "claude:messages",
+                "claude_chat_sync_finalize",
+                json!({"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn"}),
+            ),
+            (
+                "gemini:generate_content",
+                "gemini_chat_sync_finalize",
+                json!({"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}]}),
+            ),
+        ] {
+            let context = json!({"provider_api_format":format,"client_api_format":format,"needs_conversion":false});
+            let raw = base64::engine::general_purpose::STANDARD
+                .encode(serde_json::to_vec(&body).unwrap());
+            let parsed = maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                report_kind,
+                200,
+                Some(&context),
+                Some(&body),
+                Some(&raw),
+            )
+            .expect("a complete native JSON response is not a truncated stream");
+            assert_eq!(
+                parsed,
+                Some(StandardSyncFinalizeNormalizedProduct::SuccessBody(body))
+            );
+            assert!(
+                maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                    report_kind,
+                    200,
+                    Some(&context),
+                    None,
+                    Some(&raw),
+                )
+                .unwrap()
+                .is_none(),
+                "untouched raw native JSON keeps its original bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn native_complete_json_capture_restores_custom_tools_with_or_without_parsed_copy() {
+        let context = json!({"provider_api_format":"openai:responses","client_api_format":"openai:responses","needs_conversion":false,
+            "original_request_body":{"tools":[{"type":"custom","name":"exec"}]}});
+        let body = json!({"id":"resp_1","object":"response","status":"completed","output":[
+            {"type":"function_call","id":"fc_1","call_id":"call_1","name":"exec","arguments":"{\"input\":\"echo hi\"}"}
+        ]});
+        let raw =
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&body).unwrap());
+        for parsed in [None, Some(&body)] {
+            let product = maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                "openai_responses_sync_finalize",
+                200,
+                Some(&context),
+                parsed,
+                Some(&raw),
+            )
+            .unwrap()
+            .unwrap();
+            let StandardSyncFinalizeNormalizedProduct::CrossFormat(product) = product else {
+                panic!("a native tool repair keeps the original provider body separately");
+            };
+            assert_eq!(product.provider_body_json, body);
+            assert_eq!(
+                product.client_body_json["output"][0]["type"],
+                "custom_tool_call"
+            );
+            assert_eq!(product.client_body_json["output"][0]["input"], "echo hi");
+        }
+    }
+
+    #[test]
+    fn native_unframed_incomplete_event_still_requires_a_stream_terminal() {
+        let context = json!({"provider_api_format":"openai:responses","client_api_format":"openai:responses","needs_conversion":false});
+        let event = json!({"type":"response.output_text.delta","delta":"hi"});
+        let raw =
+            base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&event).unwrap());
+        assert!(
+            maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                "openai_responses_sync_finalize",
+                200,
+                Some(&context),
+                Some(&event),
+                Some(&raw),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn native_claude_unframed_setup_and_block_stop_are_not_complete_json_responses() {
+        let context = json!({"provider_api_format":"claude:messages","client_api_format":"claude:messages","needs_conversion":false});
+        for event in [
+            json!({"type":"ping"}),
+            json!({"type":"content_block_stop","index":0}),
+        ] {
+            let raw = base64::engine::general_purpose::STANDARD
+                .encode(serde_json::to_vec(&event).unwrap());
+            for parsed in [None, Some(&event)] {
+                assert!(
+                    maybe_build_standard_sync_finalize_product_from_normalized_payload(
+                        "claude_chat_sync_finalize",
+                        200,
+                        Some(&context),
+                        parsed,
+                        Some(&raw),
+                    )
+                    .is_err(),
+                    "an unframed event is not an entire Messages response: {event}"
+                );
+            }
         }
     }
 
@@ -6446,9 +8252,12 @@ mod tests {
         .expect("canonical gemini -> openai chat");
         assert_eq!(converted_openai, legacy_openai);
 
-        let legacy_claude =
+        let mut legacy_claude =
             convert_openai_chat_response_to_claude_chat(&legacy_openai, &report_context)
                 .expect("legacy gemini -> openai chat -> claude");
+        // Gemini signatures cannot authenticate Claude thinking. The direct
+        // conversion retains provenance and emits the required empty field.
+        legacy_claude["content"][0]["signature"] = json!("");
         let converted_claude = convert_standard_chat_response(
             &provider_body_json,
             "gemini:generate_content",
@@ -6592,7 +8401,9 @@ mod tests {
                     "type": "output_text",
                     "text": "Hello",
                     "annotations": [{
-                        "type": "file_citation",
+                        "type": "url_citation",
+                        "url": "https://example.com/source",
+                        "title": "source",
                         "start_index": 0,
                         "end_index": 5
                     }]
@@ -6660,11 +8471,14 @@ mod tests {
         assert_eq!(converted_claude["usage"]["cache_read_input_tokens"], 2);
         assert_eq!(converted_claude["usage"]["output_tokens"], 5);
 
+        let mut gemini_context = report_context.clone();
+        gemini_context["original_request_body"] =
+            json!({"generationConfig":{"thinkingConfig":{"includeThoughts":true}}});
         let converted_gemini = convert_standard_chat_response(
             &representable_body_json,
             "openai:responses",
             "gemini:generate_content",
-            &report_context,
+            &gemini_context,
         )
         .expect("canonical openai responses -> gemini");
         assert_eq!(
@@ -6785,7 +8599,7 @@ mod tests {
     fn builds_openai_responses_cross_format_sync_product_from_gemini_stream_payload() {
         let body = concat!(
             "data: {\"responseId\":\"resp_cli_stream_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"}],\"role\":\"model\"},\"index\":0}],\"modelVersion\":\"gemini-2.5-pro-upstream\"}\n\n",
-            "data: {\"responseId\":\"resp_cli_stream_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello Gemini CLI\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro-upstream\",\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}\n\n",
+            "data: {\"responseId\":\"resp_cli_stream_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini CLI\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro-upstream\",\"usageMetadata\":{\"promptTokenCount\":2,\"candidatesTokenCount\":3,\"totalTokenCount\":5}}\n\n",
         );
         let report_context = json!({
             "provider_api_format": "gemini:generate_content",
@@ -7680,10 +9494,13 @@ mod tests {
             Some(&base64::engine::general_purpose::STANDARD.encode(stream_body)),
         )
         .expect("known event with unknown output should be inspected");
-        assert!(
-            product.is_none(),
-            "an unknown canonical output block must not be dropped by the Chat projection"
-        );
+        let Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { provider_body_json }) =
+            product
+        else {
+            panic!("an unknown canonical output block must return an explicit failure");
+        };
+        assert_eq!(provider_body_json["output"][0]["type"], "future_output");
+        assert_eq!(provider_body_json["output"][0]["payload"], "must-not-drop");
     }
 
     #[test]
@@ -7724,9 +9541,10 @@ mod tests {
         )
         .expect("direct response inspection should not fail");
 
-        assert!(
-            product.is_none(),
-            "direct provider JSON must keep the strict lossless conversion boundary"
+        assert_eq!(
+            product,
+            Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { provider_body_json }),
+            "direct provider JSON must keep the strict conversion boundary and provider body"
         );
     }
 
@@ -7865,10 +9683,16 @@ mod tests {
             "retained"
         );
         context["routing_execution_policy"] = json!({"strict_format_conversion": true});
-        assert!(convert(&context)
-            .unwrap_err()
-            .to_string()
-            .contains("response.future.delta"));
+        let Some(StandardSyncFinalizeNormalizedProduct::UnconvertibleOutput { provider_body_json }) =
+            convert(&context).unwrap()
+        else {
+            panic!("strict extension rejection must not fall through to legacy finalization");
+        };
+        assert_eq!(provider_body_json["status"], "completed");
+        assert_eq!(
+            provider_body_json["output"][0]["content"][0]["text"],
+            "retained"
+        );
     }
 
     #[test]

@@ -4,7 +4,9 @@ use aether_ai_formats::api::{
     is_claude_messages_shaped_body_on_openai_chat_endpoint, is_openai_responses_family_format,
     normalize_api_format_alias, OpenAiProviderRequestContractViolation,
 };
-use aether_ai_formats::{convert_request_pure_with_context, FormatContext, FormatError};
+use aether_ai_formats::{
+    convert_request, convert_request_pure_with_context, FormatContext, FormatError,
+};
 
 use crate::{CandidateFailureDiagnostic, CandidateFailureDiagnosticKind};
 
@@ -42,6 +44,39 @@ pub fn request_conversion_failure_extra_data(
         mapped_model,
         request_path,
         upstream_is_stream,
+    )?;
+    Some(
+        diagnostic
+            .formats(client_api_format, provider_api_format)
+            .source(source)
+            .to_extra_data(),
+    )
+}
+
+/// Diagnose a failed runtime build with the same conversion policy and
+/// transport context. A pure/lossless replay can fail earlier on a field that
+/// the runtime already handled, hiding the actual parse/emit failure.
+pub fn request_conversion_failure_extra_data_with_context(
+    body_json: &Value,
+    client_api_format: &str,
+    provider_api_format: &str,
+    context: &FormatContext,
+    source: impl Into<String>,
+) -> Option<Value> {
+    let source_format =
+        compatible_source_format_for_diagnostic(body_json, client_api_format, provider_api_format);
+    let result = convert_request(
+        source_format.as_str(),
+        provider_api_format,
+        body_json,
+        context,
+    )
+    .map(|_| ());
+    let diagnostic = diagnose_request_conversion_result(
+        result,
+        body_json,
+        client_api_format,
+        provider_api_format,
     )?;
     Some(
         diagnostic
@@ -130,12 +165,23 @@ fn diagnose_request_conversion_failure(
 
     let source_format =
         compatible_source_format_for_diagnostic(body_json, client_api_format, provider_api_format);
-    match convert_request_pure_with_context(
+    let result = convert_request_pure_with_context(
         source_format.as_str(),
         provider_api_format,
         body_json,
         &context,
-    ) {
+    )
+    .map(|_| ());
+    diagnose_request_conversion_result(result, body_json, client_api_format, provider_api_format)
+}
+
+fn diagnose_request_conversion_result(
+    result: Result<(), FormatError>,
+    body_json: &Value,
+    client_api_format: &str,
+    provider_api_format: &str,
+) -> Option<RequestConversionDiagnostic> {
+    match result {
         Ok(_) => {
             diagnose_request_body_build_failure(body_json, client_api_format, provider_api_format)
                 .filter(CandidateFailureDiagnostic::has_specific_path)
@@ -837,8 +883,130 @@ mod tests {
 
     use super::{
         openai_provider_request_contract_failure_extra_data, request_body_build_failure_extra_data,
-        request_conversion_failure_extra_data,
+        request_conversion_failure_extra_data, request_conversion_failure_extra_data_with_context,
     };
+
+    #[test]
+    fn round13_runtime_diagnostic_keeps_actual_google_media_emit_failure() {
+        for part in [
+            json!({"inlineData":{"mimeType":"image/png","data":"AQID"},"videoMetadata":{"startOffset":"1s"}}),
+            json!({"inlineData":{"mimeType":"audio/wav","data":"AQID"}}),
+        ] {
+            for target in ["claude:messages", "openai:responses"] {
+                for client_stream in [false, true] {
+                    for upstream_stream in [false, true] {
+                        let body = json!({"model":"m","stream":client_stream,"messages":[
+                            {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"inspect","arguments":"{}"}}]},
+                            {"role":"tool","tool_call_id":"call_1","content":"private-business","extra_content":{"google":{"parts":[part.clone()]}}}
+                        ]});
+                        let original = body.clone();
+                        let ctx = aether_ai_formats::FormatContext::default()
+                            .with_mapped_model("mapped-model")
+                            .with_upstream_stream(upstream_stream)
+                            .with_history_scope("private-history-scope");
+                        let actual =
+                            aether_ai_formats::convert_request("openai:chat", target, &body, &ctx)
+                                .unwrap_err();
+                        assert!(matches!(
+                            actual,
+                            aether_ai_formats::FormatError::RequestEmitFailed { .. }
+                        ));
+                        let result = request_conversion_failure_extra_data_with_context(
+                            &body,
+                            "openai:chat",
+                            target,
+                            &ctx,
+                            "test-runtime",
+                        )
+                        .unwrap();
+                        assert_eq!(result["failure_diagnostic"]["details"]["code"], actual.diagnostic()["code"], "target={target}, client_stream={client_stream}, upstream_stream={upstream_stream}");
+                        assert_eq!(
+                            result["failure_diagnostic"]["path"], "$",
+                            "do not fabricate a stream loss when emission actually failed"
+                        );
+                        let rendered = result.to_string();
+                        assert!(
+                            !rendered.contains("private-history-scope")
+                                && !rendered.contains("private-business")
+                        );
+                        assert_eq!(body, original);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round13_runtime_diagnostic_preserves_strict_context_and_pure_boundary() {
+        let body = json!({"model":"m","stream":false,"messages":[
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"inspect","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_1","content":"ok","extra_content":{"google":{"parts":[{"inlineData":{"mimeType":"image/png","data":"AQID"}}]}}}
+        ]});
+        let ctx = aether_ai_formats::FormatContext::default()
+            .with_strict_format_conversion(true)
+            .with_upstream_stream(true);
+        let actual =
+            aether_ai_formats::convert_request("openai:chat", "claude:messages", &body, &ctx)
+                .unwrap_err();
+        assert!(actual.to_string().contains("extra_content"));
+        let result = request_conversion_failure_extra_data_with_context(
+            &body,
+            "openai:chat",
+            "claude:messages",
+            &ctx,
+            "test-runtime-strict",
+        )
+        .unwrap();
+        assert_eq!(
+            result["failure_diagnostic"]["details"]["code"],
+            actual.diagnostic()["code"]
+        );
+        assert!(result["failure_diagnostic"]["path"]
+            .as_str()
+            .unwrap()
+            .contains("extra_content"));
+        let pure = request_conversion_failure_extra_data(
+            &body,
+            "openai:chat",
+            "claude:messages",
+            None,
+            None,
+            true,
+            "test-pure",
+        )
+        .unwrap();
+        assert_eq!(
+            pure["failure_diagnostic"]["path"], "$.openai.stream",
+            "the pure conversion contract remains unchanged"
+        );
+    }
+
+    #[test]
+    fn round13_runtime_diagnostic_does_not_invent_transport_loss_for_valid_conversion() {
+        let body =
+            json!({"model":"m","stream":false,"messages":[{"role":"user","content":"hello"}]});
+        let ctx = aether_ai_formats::FormatContext::default()
+            .with_upstream_stream(true)
+            .with_strict_format_conversion(true);
+        assert!(
+            aether_ai_formats::convert_request("openai:chat", "claude:messages", &body, &ctx)
+                .is_ok()
+        );
+        let result = request_conversion_failure_extra_data_with_context(
+            &body,
+            "openai:chat",
+            "claude:messages",
+            &ctx,
+            "test-post-conversion",
+        )
+        .unwrap();
+        assert_eq!(result["failure_diagnostic"]["path"], "$");
+        assert!(result["failure_diagnostic"]["details"].is_null());
+        assert!(result["failure_diagnostic"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("转换本身已通过"));
+    }
 
     #[test]
     fn openai_chat_to_claude_recognizes_compatible_claude_native_tool_shape() {

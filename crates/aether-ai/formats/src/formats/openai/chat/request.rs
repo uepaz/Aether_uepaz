@@ -7,7 +7,7 @@ use crate::{
         canonical_response_format_to_openai, canonical_tool_choice_to_openai,
         canonical_tool_is_openai_custom, canonical_tool_to_openai, is_claude_tool_result,
         is_openai_custom_tool_call, namespace_extension_object, openai_content_text,
-        openai_extensions, openai_generation_config, openai_message_content_blocks,
+        openai_extensions, openai_generation_config, openai_request_message_content_blocks,
         openai_response_format_to_canonical, openai_responses_extension, openai_role_to_canonical,
         openai_tool_choice_raw_to_chat, openai_tool_choice_to_canonical, openai_tools_to_canonical,
         write_openai_generation_config, CanonicalContentBlock, CanonicalInstruction,
@@ -37,10 +37,121 @@ pub(crate) fn to_raw(canonical: &CanonicalRequest) -> Option<Value> {
     {
         return None;
     }
-    Some(to_raw_with_namespace_aliases(
-        canonical,
-        &namespace_tool_aliases,
-    ))
+    to_raw_with_namespace_aliases(canonical, &namespace_tool_aliases)
+}
+
+/// Reuse the namespace identity rules without serializing the rest of the
+/// request through Chat. Claude and Gemini have flat function declarations.
+pub(crate) fn project_namespace_tools_for_direct_target(
+    request: &mut CanonicalRequest,
+) -> Option<()> {
+    let aliases = NamespaceToolAliases::from_canonical_tools(&request.tools);
+    if !(0..request.tools.len()).any(|index| aliases.is_namespace_tool(index)) {
+        return Some(());
+    }
+    if canonical_request_has_unrepresentable_namespace_tools_for_openai_chat(request, &aliases) {
+        return None;
+    }
+    let choice = canonical_tool_choice_to_openai_for_request(request, &aliases);
+    let mut tools = Vec::new();
+    for (index, tool) in request.tools.iter().enumerate() {
+        if aliases.is_representable_namespace_tool(index) {
+            for child in aliases.tools_for_source(index) {
+                tools.push(CanonicalToolDefinition {
+                    name: child.chat_name.clone(),
+                    description: child.description.clone(),
+                    parameters: child.parameters.clone(),
+                    strict: child.strict.as_ref().and_then(Value::as_bool),
+                    extensions: Default::default(),
+                });
+            }
+        } else {
+            tools.push(tool.clone());
+        }
+    }
+    for message in &mut request.messages {
+        rewrite_namespaced_tool_uses_for_openai_chat(message, &aliases);
+    }
+    // Function results with an explicit name follow the paired rewritten call.
+    let names = request
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            CanonicalContentBlock::ToolUse { id, name, .. } => Some((id.clone(), name.clone())),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for message in &mut request.messages {
+        for block in &mut message.content {
+            if let CanonicalContentBlock::ToolResult {
+                tool_use_id,
+                name: Some(name),
+                ..
+            } = block
+            {
+                if let Some(mapped) = names.get(tool_use_id) {
+                    *name = mapped.clone();
+                }
+            }
+        }
+    }
+    if let Some(choice) = choice {
+        request.tool_choice = openai_tool_choice_to_canonical(Some(&choice));
+        for namespace in [
+            "openai",
+            OPENAI_RESPONSES_EXTENSION_NAMESPACE,
+            OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE,
+        ] {
+            remove_tool_choice_extension(&mut request.extensions, namespace);
+        }
+        if request.tool_choice.is_none() {
+            // Preserve unsupported choice forms for the target's existing
+            // policy, rather than silently inventing a forced function.
+            canonical_extension_object_mut(&mut request.extensions, "openai")
+                .insert("tool_choice".into(), choice);
+        }
+    }
+    request.tools = tools;
+    Some(())
+}
+
+fn cached_instruction_parts(
+    message: &Map<String, Value>,
+    role: &CanonicalRole,
+) -> Option<Vec<CanonicalInstruction>> {
+    let parts = message.get("content")?.as_array()?;
+    if !parts.iter().any(|part| part.get("cache_control").is_some()) {
+        return None;
+    }
+    let mut instructions = parts
+        .iter()
+        .map(|part| {
+            let part = part.as_object()?;
+            if !matches!(part.get("type")?.as_str()?, "text" | "input_text") {
+                return None;
+            }
+            Some(CanonicalInstruction {
+                role: role.clone(),
+                text: part.get("text")?.as_str()?.to_owned(),
+                extensions: openai_extensions(part, &["type", "text"]),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // A turn-level mark applies at the end of its content. Block-level marks
+    // remain on their original text block; conflicting marks stay detectable
+    // by the conversion cache-preservation guard instead of being overwritten.
+    if let Some(last) = instructions.last_mut() {
+        for (namespace, extensions) in openai_extensions(message, &["role", "content"]) {
+            if let Some(extensions) = extensions.as_object() {
+                let target = canonical_extension_object_mut(&mut last.extensions, &namespace);
+                for (key, value) in extensions {
+                    target.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
+    Some(instructions)
 }
 
 pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
@@ -54,7 +165,9 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
         ..CanonicalRequest::default()
     };
 
-    if let Some(messages) = request.get("messages").and_then(Value::as_array) {
+    if let Some(messages) = request.get("messages") {
+        let messages = messages.as_array()?;
+        let mut replied = false;
         for message in messages {
             let message_object = message.as_object()?;
             let role = openai_role_to_canonical(
@@ -63,13 +176,20 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             );
-            if matches!(role, CanonicalRole::System | CanonicalRole::Developer) {
+            if role == CanonicalRole::Unknown {
+                return None;
+            }
+            if matches!(role, CanonicalRole::System | CanonicalRole::Developer) && !replied {
                 let text = openai_content_text(message_object.get("content"));
-                canonical.instructions.push(CanonicalInstruction {
-                    role,
-                    text: text.clone(),
-                    extensions: openai_extensions(message_object, &["role", "content"]),
-                });
+                if let Some(parts) = cached_instruction_parts(message_object, &role) {
+                    canonical.instructions.extend(parts);
+                } else {
+                    canonical.instructions.push(CanonicalInstruction {
+                        role,
+                        text: text.clone(),
+                        extensions: openai_extensions(message_object, &["role", "content"]),
+                    });
+                }
                 if !text.trim().is_empty() {
                     canonical.system = Some(match canonical.system.take() {
                         Some(existing) if !existing.trim().is_empty() => {
@@ -80,15 +200,32 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
                 }
                 continue;
             }
+            replied |= matches!(role, CanonicalRole::Assistant | CanonicalRole::Tool);
             canonical
                 .messages
                 .push(crate::protocol::canonical::CanonicalMessage {
                     role,
-                    content: openai_message_content_blocks(message_object)?,
-                    extensions: openai_extensions(
-                        message_object,
-                        &["role", "content", "tool_calls", "tool_call_id"],
-                    ),
+                    content: openai_request_message_content_blocks(message_object)?,
+                    extensions: {
+                        let mut handled = vec![
+                            "role",
+                            "content",
+                            "tool_calls",
+                            "tool_call_id",
+                            "reasoning_parts",
+                            "reasoning_content",
+                            "reasoning",
+                            "reasoning_details",
+                        ];
+                        if message_object.get("role").and_then(Value::as_str) == Some("assistant")
+                            && message_object
+                                .get("refusal")
+                                .is_none_or(|value| value.is_null() || value.is_string())
+                        {
+                            handled.push("refusal");
+                        }
+                        openai_extensions(message_object, &handled)
+                    },
                 });
         }
     }
@@ -106,7 +243,7 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
             json!({ "reasoning_effort": reasoning_effort }),
         );
         canonical.thinking = Some(CanonicalThinkingConfig {
-            enabled: true,
+            enabled: reasoning_effort != "none",
             budget_tokens: None,
             extensions,
         });
@@ -151,7 +288,10 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalRequest> {
 fn to_raw_with_namespace_aliases(
     canonical: &CanonicalRequest,
     namespace_tool_aliases: &NamespaceToolAliases,
-) -> Value {
+) -> Option<Value> {
+    let prepared =
+        crate::protocol::canonical::canonical_request_with_json_value_instruction(canonical);
+    let canonical = prepared.as_ref();
     let mut output = serde_json::Map::new();
     if !canonical.model.trim().is_empty() {
         output.insert("model".to_string(), Value::String(canonical.model.clone()));
@@ -173,7 +313,7 @@ fn to_raw_with_namespace_aliases(
     for message in &canonical.messages {
         let mut message = message.clone();
         rewrite_namespaced_tool_uses_for_openai_chat(&mut message, namespace_tool_aliases);
-        messages.extend(canonical_message_to_openai_chat_messages(&message));
+        messages.extend(canonical_message_to_openai_chat_messages(&message)?);
     }
     output.insert("messages".to_string(), Value::Array(messages));
 
@@ -244,7 +384,7 @@ fn to_raw_with_namespace_aliases(
         OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE,
         &output,
     ));
-    Value::Object(output)
+    Some(Value::Object(output))
 }
 
 fn canonical_tool_choice_to_openai_for_request(
@@ -821,6 +961,45 @@ fn force_stream_options(body: &mut Value, upstream_is_stream: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_instruction_cache_marks_keep_their_text_boundaries_for_claude() {
+        let source = json!({"model":"claude-sonnet-4","messages":[
+            {"role":"system","content":[
+                {"type":"text","text":"stable","cache_control":{"type":"ephemeral","ttl":"1h"}},
+                {"type":"text","text":"variable","cache_control":{"type":"ephemeral"}}
+            ]},
+            {"role":"user","content":"hello"}
+        ]});
+        let canonical = from_raw(&source).unwrap();
+        assert_eq!(canonical.instructions.len(), 2);
+        assert_eq!(canonical.system.as_deref(), Some("stable\nvariable"));
+        let target = crate::formats::registry::convert_request(
+            "openai:chat",
+            "claude:messages",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        assert_eq!(target["system"], source["messages"][0]["content"]);
+        assert!(target["messages"][0]["content"]
+            .get("cache_control")
+            .is_none());
+    }
+
+    #[test]
+    fn unsupported_cached_instruction_content_still_fails_preservation() {
+        let source = json!({"messages":[{"role":"system","content":[
+            {"type":"future_text","text":"stable","cache_control":{"type":"ephemeral"}}
+        ]},{"role":"user","content":"hello"}]});
+        assert!(crate::formats::registry::convert_request(
+            "openai:chat",
+            "claude:messages",
+            &source,
+            &FormatContext::default(),
+        )
+        .is_err());
+    }
     use crate::formats::openai::responses;
 
     #[test]

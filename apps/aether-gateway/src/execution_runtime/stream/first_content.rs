@@ -242,6 +242,7 @@ fn chat_delta_has_content(delta: &Value) -> bool {
         "content",
         "reasoning_content",
         "reasoning",
+        "reasoning_text",
         "thinking",
         "refusal",
     ]
@@ -311,6 +312,19 @@ pub(super) fn block_has_content(block: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reasoning_text_counts_as_output_but_not_visible_answer_text() {
+        let mut observer = super::FirstContentObserver::new(true);
+        assert!(observer
+            .observe(b"data: {\"choices\":[{\"delta\":{\"reasoning_text\":\"thinking\"}}]}\n\n"));
+        assert!(observer.timing.first.is_some());
+        assert!(observer.timing.first_text.is_none());
+        assert!(super::payload_has_content(
+            &serde_json::json!({"choices":[{"message":{"reasoning_text":"thinking"}}]}),
+            None
+        ));
+    }
+
     use super::FirstContentObserver;
 
     #[test]

@@ -307,6 +307,44 @@ pub fn body_rules_handle_path(rules: Option<&Value>, path: &str) -> bool {
     })
 }
 
+/// Whether an enabled mutation owns this subtree or any of its descendants.
+pub fn body_rules_handle_subtree(rules: Option<&Value>, path: &str) -> bool {
+    let Some(target) = parse_body_path(path) else {
+        return false;
+    };
+    let Some(rules) = rules.and_then(Value::as_array) else {
+        return false;
+    };
+    rules.iter().any(|rule| {
+        let Some(rule) = rule.as_object() else {
+            return false;
+        };
+        if !body_rule_is_enabled(rule) {
+            return false;
+        }
+        let keys: &[&str] = match rule
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("set" | "drop" | "append" | "insert" | "regex_replace") => &["path"],
+            Some("rename") => &["from", "to"],
+            _ => return false,
+        };
+        keys.iter().any(|key| {
+            rule.get(*key)
+                .and_then(Value::as_str)
+                .and_then(parse_body_path)
+                .is_some_and(|candidate| {
+                    let shared = candidate.len().min(target.len());
+                    path_matches(&candidate[..shared], &target[..shared])
+                })
+        })
+    })
+}
+
 pub fn apply_local_body_rules(
     body: &mut Value,
     rules: Option<&Value>,

@@ -369,7 +369,8 @@ fn stream_terminal_summary_missing_observed_finish(
     summary: &ExecutionStreamTerminalSummary,
     requires_observed_terminal_event: bool,
 ) -> bool {
-    !summary.observed_finish
+    !summary.observation_failed()
+        && !summary.observed_finish
         && (requires_observed_terminal_event
             || !summary
                 .standardized_usage
@@ -381,7 +382,7 @@ fn stream_terminal_summary_represents_failure(
     summary: &ExecutionStreamTerminalSummary,
     requires_observed_terminal_event: bool,
 ) -> bool {
-    summary.parser_error.is_some()
+    summary.has_execution_error()
         || stream_terminal_summary_missing_observed_finish(
             summary,
             requires_observed_terminal_event,
@@ -412,6 +413,9 @@ pub fn stream_report_missing_terminal_event(payload: &GatewayStreamReportRequest
     }
 
     if let Some(summary) = payload.terminal_summary.as_ref() {
+        if summary.observation_failed() {
+            return false;
+        }
         if stream_terminal_summary_missing_observed_finish(summary, true) {
             return true;
         }
@@ -999,6 +1003,40 @@ mod tests {
 
         let success_payload = sample_sync_report("openai_chat_sync_success", 200);
         assert!(!sync_report_represents_failure(&success_payload, None));
+    }
+
+    #[test]
+    fn observation_error_does_not_turn_native_delivery_into_failure() {
+        let mut payload = sample_stream_report("openai_responses_stream_success", 200);
+        payload.terminal_summary = Some(ExecutionStreamTerminalSummary {
+            parser_error: Some("stream usage parsing failed".into()),
+            parser_error_kind: Some(aether_contracts::ExecutionStreamErrorKind::ObservationFailure),
+            ..Default::default()
+        });
+        payload.provider_body_base64 =
+            Some(base64::engine::general_purpose::STANDARD.encode(b"data: provider-extension\n\n"));
+        payload.provider_body_state = Some(UsageBodyCaptureState::Inline);
+        assert!(!stream_report_represents_failure(&payload));
+        assert!(!super::stream_report_missing_terminal_event(&payload));
+        let usage = crate::write::build_stream_terminal_usage_payload_seed(&payload);
+        assert!(usage.terminal_error_message.is_none());
+        assert!(usage.observed_stream_finish.is_none());
+        let plan: aether_contracts::ExecutionPlan = serde_json::from_value(json!({
+            "request_id":"observation-test", "candidate_id":"attempt", "provider_id":"provider",
+            "endpoint_id":"endpoint", "key_id":"key", "method":"POST", "url":"https://example.test",
+            "headers":{}, "body":{"json_body":{}}, "client_api_format":"openai:responses",
+            "provider_api_format":"openai:responses", "stream":true
+        }))
+        .unwrap();
+        let event = crate::build_stream_terminal_usage_event(&plan, None, &payload).unwrap();
+        assert_eq!(event.event_type, crate::UsageEventType::Completed);
+        assert!(event.data.error_message.is_none());
+        assert!(event.data.client_response_body.is_none());
+        payload.status_code = 502;
+        assert!(stream_report_represents_failure(&payload));
+        payload.status_code = 200;
+        payload.terminal_summary.as_mut().unwrap().parser_error_kind = None;
+        assert!(stream_report_represents_failure(&payload));
     }
 
     #[test]

@@ -63,7 +63,7 @@ pub fn normalize_provider_private_report_context(report_context: Option<&Value>)
 }
 
 pub fn normalize_provider_private_response_value(
-    data: Value,
+    mut data: Value,
     report_context: &Value,
 ) -> Option<Value> {
     if !report_context
@@ -86,6 +86,7 @@ pub fn normalize_provider_private_response_value(
         envelope_name,
         provider_api_format,
     ) {
+        restore_private_gemini_tool_inputs(&mut data, report_context);
         return Some(data);
     }
 
@@ -108,6 +109,7 @@ pub fn normalize_provider_private_response_value(
         Some(WINDSURF_ENVELOPE_NAME) => normalize_windsurf_sync_response_value(data)?,
         _ => return None,
     };
+    restore_private_gemini_tool_inputs(&mut unwrapped, report_context);
     postprocess_private_response_value(&mut unwrapped, report_context);
     Some(unwrapped)
 }
@@ -226,12 +228,19 @@ fn transform_provider_private_stream_line_with_event_state(
         envelope_name,
         provider_api_format,
     ) {
+        let mut body = body;
+        if restore_private_gemini_tool_inputs(&mut body, report_context) {
+            let mut out = b"data: ".to_vec();
+            out.extend(serde_json::to_vec(&body)?);
+            out.extend_from_slice(b"\n\n");
+            return Ok(out);
+        }
         return Ok(line);
     }
     if envelope_name == WINDSURF_ENVELOPE_NAME && looks_like_windsurf_error(&body) {
         return Ok(line);
     }
-    let unwrapped = match envelope_name {
+    let mut unwrapped = match envelope_name {
         GEMINI_CLI_V1INTERNAL_ENVELOPE_NAME => body.get("response").cloned().unwrap_or(body),
         ANTIGRAVITY_V1INTERNAL_ENVELOPE_NAME => {
             let mut response = body.get("response").cloned().unwrap_or(body.clone());
@@ -248,6 +257,7 @@ fn transform_provider_private_stream_line_with_event_state(
         WINDSURF_ENVELOPE_NAME => normalize_windsurf_stream_event_value(&body).unwrap_or(body),
         _ => body,
     };
+    restore_private_gemini_tool_inputs(&mut unwrapped, report_context);
 
     let mut out = b"data: ".to_vec();
     out.extend(serde_json::to_vec(&unwrapped)?);
@@ -386,7 +396,8 @@ pub fn maybe_build_provider_private_stream_normalizer<'a>(
         report_context,
         envelope_name,
         provider_api_format,
-    ) {
+    ) && !super::gemini_free_objects::gemini_free_object_schema_enabled(report_context)
+    {
         return None;
     }
     let mode = if descriptor
@@ -832,6 +843,63 @@ fn local_finalize_response_model(report_context: &Value) -> &str {
         .unwrap_or_default()
 }
 
+fn restore_private_gemini_tool_inputs(data: &mut Value, report_context: &Value) -> bool {
+    if !super::gemini_free_objects::gemini_free_object_schema_enabled(report_context)
+        || report_context
+            .get("provider_api_format")
+            .and_then(Value::as_str)
+            .is_none_or(|format| {
+                crate::normalize_api_format_alias(format) != "gemini:generate_content"
+            })
+    {
+        return false;
+    }
+    fn restore_response(data: &mut Value, context: &Value) -> bool {
+        let response = if data.get("response").is_some_and(Value::is_object) {
+            &mut data["response"]
+        } else {
+            data
+        };
+        let Some(candidates) = response.get_mut("candidates").and_then(Value::as_array_mut) else {
+            return false;
+        };
+        let mut changed = false;
+        for candidate in candidates {
+            let Some(parts) = candidate
+                .pointer_mut("/content/parts")
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            for part in parts {
+                for key in ["functionCall", "function_call"] {
+                    let Some(call) = part.get_mut(key).and_then(Value::as_object_mut) else {
+                        continue;
+                    };
+                    let Some(name) = call.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let name =
+                        crate::formats::openai::namespace::gemini_original_tool_name(name, context);
+                    if let Some(args) = call.get_mut("args") {
+                        changed |= super::gemini_free_objects::restore_gemini_tool_input(
+                            &name, args, context,
+                        );
+                    }
+                }
+            }
+        }
+        changed
+    }
+    if let Some(chunks) = data.get_mut("chunks").and_then(Value::as_array_mut) {
+        chunks.iter_mut().fold(false, |changed, chunk| {
+            restore_response(chunk, report_context) || changed
+        })
+    } else {
+        restore_response(data, report_context)
+    }
+}
+
 fn inject_antigravity_stream_tool_ids(value: &mut Value) {
     let Some(candidates) = value.get_mut("candidates").and_then(Value::as_array_mut) else {
         return;
@@ -957,6 +1025,110 @@ mod tests {
         normalize_provider_private_report_context, normalize_provider_private_response_value,
         stream_body_contains_error_event, transform_provider_private_stream_line,
     };
+
+    #[test]
+    fn native_private_gemini_tool_arguments_restore_only_with_request_adaptation() {
+        let response = json!({"response":{"candidates":[{"content":{"parts":[
+            {"functionCall":{"name":"save","args":{"payload":"{\"ok\":true}","literal":"{\"keep\":true}"}}},
+            {"function_call":{"name":"save","args":{"payload":"[]"}}}
+        ]}}]}});
+        for enabled in [false, true] {
+            let mut context = json!({
+                "has_envelope":true,
+                "envelope_name":"antigravity:v1internal",
+                "provider_api_format":"gemini:generate_content",
+                "client_api_format":"gemini:generate_content",
+                "mapped_model":"gemini-3-flash",
+                "original_request_body":{"tools":[{"functionDeclarations":[{"name":"save","parametersJsonSchema":{
+                    "type":"object","properties":{"payload":{"type":"object"},"literal":{"type":"string"}}
+                }}]}]}
+            });
+            if enabled {
+                context["protocol_adaptation"] =
+                    json!({"request":{"actions":[{"rule":"gemini_free_object_string"}]}});
+            }
+            let expected = if enabled {
+                json!({"ok":true})
+            } else {
+                json!("{\"ok\":true}")
+            };
+            let sync =
+                normalize_provider_private_response_value(response.clone(), &context).unwrap();
+            assert_eq!(
+                sync["candidates"][0]["content"]["parts"][0]["functionCall"]["args"]["payload"],
+                expected
+            );
+            assert_eq!(
+                sync["candidates"][0]["content"]["parts"][0]["functionCall"]["args"]["literal"],
+                "{\"keep\":true}"
+            );
+            assert_eq!(
+                sync["candidates"][0]["content"]["parts"][1]["function_call"]["args"]["payload"],
+                "[]"
+            );
+            let line = format!("data: {}\n\n", response).into_bytes();
+            let stream = transform_provider_private_stream_line(&context, line).unwrap();
+            let stream = String::from_utf8(stream).unwrap();
+            let stream: Value =
+                serde_json::from_str(stream.trim().strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(
+                stream["candidates"][0]["content"]["parts"][0]["functionCall"]["args"]["payload"],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn native_private_gemini_envelope_is_preserved_while_restoring_adapted_arguments() {
+        let response = json!({"responseId":"outer-id","response":{"candidates":[{"content":{"parts":[
+            {"function_call":{"name":"save","args":{"payload":"{\"ok\":true}"}}}
+        ]}}]}});
+        for enabled in [false, true] {
+            let context = json!({
+                "has_envelope":true,
+                "envelope_name":"antigravity:v1internal",
+                "client_envelope_name":"antigravity:v1internal",
+                "provider_api_format":"gemini:generate_content",
+                "client_api_format":"gemini:generate_content",
+                "gemini_free_object_schema":enabled,
+                "original_request_body":{"request":{"contents":[],"tools":[{"function_declarations":[{"name":"save","parameters_json_schema":{
+                    "type":"object","properties":{"payload":{"type":"object"}}
+                }}]}]}}
+            });
+            let sync =
+                normalize_provider_private_response_value(response.clone(), &context).unwrap();
+            assert_eq!(sync["responseId"], "outer-id");
+            let expected = if enabled {
+                json!({"ok":true})
+            } else {
+                json!("{\"ok\":true}")
+            };
+            assert_eq!(
+                sync["response"]["candidates"][0]["content"]["parts"][0]["function_call"]["args"]
+                    ["payload"],
+                expected
+            );
+            let line = format!("data: {}\n\n", response).into_bytes();
+            if enabled {
+                let mut normalizer =
+                    maybe_build_provider_private_stream_normalizer(Some(&context)).unwrap();
+                let mut output = normalizer.push_chunk(&line[..17]).unwrap();
+                output.extend(normalizer.push_chunk(&line[17..]).unwrap());
+                output.extend(normalizer.finish().unwrap());
+                let stream = String::from_utf8(output).unwrap();
+                let stream: Value =
+                    serde_json::from_str(stream.trim().strip_prefix("data: ").unwrap()).unwrap();
+                assert_eq!(stream, sync);
+            } else {
+                assert!(maybe_build_provider_private_stream_normalizer(Some(&context)).is_none());
+                assert_eq!(
+                    transform_provider_private_stream_line(&context, line.clone()).unwrap(),
+                    line
+                );
+                assert_eq!(sync, response);
+            }
+        }
+    }
 
     #[test]
     fn normalizes_supported_private_report_context() {

@@ -129,6 +129,42 @@ pub(crate) fn apply_provider_request_routing_policy_to_decision_with_websocket_m
     transport: Option<&GatewayProviderTransportSnapshot>,
     websocket_continuation: bool,
 ) -> Result<(), GatewayError> {
+    apply_provider_request_routing_policy_to_decision_with_websocket_mode_inner(
+        input,
+        decision,
+        transport,
+        websocket_continuation,
+    )?;
+    // The routing context owns the untruncated effective client body. Observe
+    // the final provider body after provider-request patches/outbound policies;
+    // do not reconstruct it or use a potentially truncated request echo.
+    if let Some(context) = input.routing_context.as_ref() {
+        if let (Some(body), Some(report_context), Some(target)) = (
+            decision.provider_request_body.as_ref(),
+            decision
+                .report_context
+                .as_mut()
+                .and_then(Value::as_object_mut),
+            decision.provider_api_format.as_deref(),
+        ) {
+            super::report_context::insert_request_conversion_report(
+                report_context,
+                &context.client_api_format,
+                target,
+                &context.effective_body_json,
+                body,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn apply_provider_request_routing_policy_to_decision_with_websocket_mode_inner(
+    input: &LocalRequestedModelDecisionInput,
+    decision: &mut AiExecutionDecision,
+    transport: Option<&GatewayProviderTransportSnapshot>,
+    websocket_continuation: bool,
+) -> Result<(), GatewayError> {
     let native_memories = decision.decision_kind.as_deref() == Some(OPENAI_MEMORIES_SYNC_PLAN_KIND);
     let provider_api_format = decision
         .provider_api_format

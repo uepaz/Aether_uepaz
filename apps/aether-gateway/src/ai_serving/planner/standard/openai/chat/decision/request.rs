@@ -32,7 +32,7 @@ use crate::ai_serving::planner::standard::{
     build_local_openai_chat_upstream_url, codex_model_capabilities_for_transport,
     maybe_add_claude_chat_cache_breakpoints, openai_provider_request_contract_failure_extra_data,
     openai_responses_reasoning_replay_policy, request_body_build_failure_extra_data,
-    request_conversion_failure_extra_data,
+    request_conversion_failure_extra_data_with_context,
 };
 use crate::ai_serving::transport::antigravity::is_antigravity_provider_transport;
 use crate::ai_serving::transport::auth::resolve_local_openai_bearer_auth;
@@ -833,13 +833,23 @@ pub(crate) async fn resolve_local_openai_chat_candidate_payload_parts(
             candidate_index,
             candidate_id,
             "provider_request_body_build_failed",
-            request_conversion_failure_extra_data(
+            request_conversion_failure_extra_data_with_context(
                 body_json,
                 "openai:chat",
                 provider_api_format.as_str(),
-                Some(prepared_candidate.mapped_model.as_str()),
-                Some(parts.uri.path()),
-                upstream_is_stream,
+                &aether_ai_formats::FormatContext {
+                    preserve_gemini_tool_schemas: transport
+                        .provider
+                        .provider_type
+                        .eq_ignore_ascii_case("antigravity")
+                        && provider_api_format == "gemini:generate_content",
+                    ..Default::default()
+                }
+                .with_strict_format_conversion(input.strict_format_conversion())
+                .with_mapped_model(&prepared_candidate.mapped_model)
+                .with_request_path(parts.uri.path())
+                .with_upstream_stream(upstream_is_stream)
+                .with_history_scope(input.auth_context.api_key_id.as_str()),
                 "openai_chat_request_conversion",
             ),
         )

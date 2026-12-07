@@ -21,6 +21,9 @@ pub struct FormatContext {
     pub history_scope: Option<String>,
     /// Defer tool schema lowering to the private provider transport boundary.
     pub preserve_gemini_tool_schemas: bool,
+    /// Defer automatic Claude prompt-cache breakpoint injection to the caller
+    /// when the caller evaluates body rules and channel cache policy after conversion.
+    pub skip_automatic_claude_cache: bool,
 }
 
 impl FormatContext {
@@ -57,6 +60,11 @@ impl FormatContext {
         self
     }
 
+    pub fn with_skip_automatic_claude_cache(mut self, skip: bool) -> Self {
+        self.skip_automatic_claude_cache = skip;
+        self
+    }
+
     pub fn without_runtime_request_edits(&self) -> Self {
         Self {
             strict_format_conversion: self.strict_format_conversion,
@@ -66,6 +74,7 @@ impl FormatContext {
             report_context: self.report_context.clone(),
             history_scope: self.history_scope.clone(),
             preserve_gemini_tool_schemas: false,
+            skip_automatic_claude_cache: false,
         }
     }
 
@@ -91,6 +100,7 @@ pub enum ConversionFieldStatus {
     Native,
     Mapped,
     ExtensionPreserved,
+    Dropped,
     Unaudited,
     Unsupported,
     InvalidEnum,
@@ -125,6 +135,70 @@ pub struct ConversionReport {
     pub target_format: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<ConversionFieldRecord>,
+    /// Bounded, content-free observations of changes to the emitted request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<RequestConversionAction>,
+    /// Actual, bounded response changes; never contains response text or arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_actions: Vec<ResponseConversionAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseConversionRule {
+    RefusalAsText,
+    ChatStreamShape,
+    ThinkingSignatureShape,
+    GlmFlashToolArgsCr,
+    JsonFenceRemoved,
+    GeminiFreeObjectRestored,
+}
+
+impl ResponseConversionRule {
+    pub fn is_lossy(self) -> bool {
+        matches!(self, Self::GlmFlashToolArgsCr | Self::RefusalAsText)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseConversionAction {
+    pub rule: ResponseConversionRule,
+    pub count: u32,
+    pub lossy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestConversionRule {
+    RefusalAsText,
+    SingleAnswer,
+    ThinkingDisabled,
+    ThinkingBudgetReduced,
+    SamplingOmitted,
+    StopSequencesOmitted,
+    SystemTurnsFolded,
+    LateInstructionReminder,
+    ToolHistoryRepaired,
+    HistoricalToolStubs,
+    IncludeOmitted,
+    ToolSchemaRootFolded,
+    ToolSchemaRequiredFilled,
+    ToolSchemaOneOfRelaxed,
+    ToolStrictRelaxed,
+    CustomToolsAsFunctions,
+    GeminiFreeObjectString,
+    JsonValueAsInstruction,
+    ClaudeCacheBreakpoints,
+    GeminiThinkingMinimum,
+    CodexBackendFieldsOmitted,
+    ChatHistoryReasoningScoped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestConversionAction {
+    pub rule: RequestConversionRule,
+    pub count: u32,
+    pub lossy: bool,
 }
 
 impl ConversionReport {
@@ -133,6 +207,8 @@ impl ConversionReport {
             source_format: source_format.into(),
             target_format: target_format.into(),
             fields: Vec::new(),
+            actions: Vec::new(),
+            response_actions: Vec::new(),
         }
     }
 

@@ -778,6 +778,7 @@ impl OpenAiImageStreamTerminalState {
             observed_finish: self.observed_finish,
             unknown_event_count: 0,
             parser_error: self.parser_error.clone(),
+            parser_error_kind: None,
         })
     }
 }

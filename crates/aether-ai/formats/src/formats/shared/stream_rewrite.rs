@@ -11,14 +11,17 @@ use crate::formats::shared::response::{
     remove_empty_pages_from_tool_arguments, remove_empty_pages_from_tool_input_value,
 };
 use crate::formats::shared::sse::encode_json_sse;
+use crate::formats::shared::sse_framing::{SseEvent, SseEventFramer};
 use crate::formats::shared::stream_core::StreamingStandardFormatMatrix;
 use crate::formats::shared::sync_products::anthropic_legacy_compatibility_enabled;
 use crate::formats::shared::AiSurfaceFinalizeError;
+use crate::provider_compat::chat_stream_tidy::ChatStreamTidy;
 use crate::provider_compat::kiro_stream::KiroToClaudeCliStreamState;
 use crate::provider_compat::private_envelope::transform_provider_private_stream_line;
 use crate::provider_compat::surfaces::{
     provider_adaptation_should_unwrap_stream_envelope, KIRO_ENVELOPE_NAME,
 };
+use crate::provider_compat::thinking_signature::ThinkingSignatureStream;
 
 // A stream record can legitimately contain a large tool payload, but a peer
 // must not be able to keep the rewriter allocating forever by withholding the
@@ -28,6 +31,9 @@ const MAX_STREAM_REWRITE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinalizeStreamRewriteMode {
+    Observation,
+    ChatStreamTidy,
+    ClaudeThinkingSignature,
     EnvelopeUnwrap,
     ModelDirectiveDisplay,
     OpenAiResponsesCompat,
@@ -87,7 +93,12 @@ pub fn resolve_finalize_stream_rewrite_mode(
         )
     {
         return model_directive_display_model_from_report_context(report_context)
-            .map(|_| FinalizeStreamRewriteMode::ModelDirectiveDisplay);
+            .map(|_| FinalizeStreamRewriteMode::ModelDirectiveDisplay)
+            .or_else(|| {
+                report_context
+                    .get(crate::provider_compat::reasoning_carry::REASONING_CARRY_SCOPE_KEY)
+                    .map(|_| FinalizeStreamRewriteMode::Observation)
+            });
     }
 
     if needs_conversion
@@ -107,6 +118,18 @@ pub fn resolve_finalize_stream_rewrite_mode(
 
     if provider_api_format == "openai:image" && client_api_format == "openai:image" {
         return Some(FinalizeStreamRewriteMode::OpenAiImage);
+    }
+
+    // Native Chat needs only local shape repairs. Keep its opaque fields and
+    // unrelated records instead of routing through the canonical emitters.
+    if provider_stream_event_api_format == "openai:chat"
+        && client_api_format == "openai:chat"
+        && !provider_adaptation_should_unwrap_stream_envelope(
+            envelope_name.as_str(),
+            provider_api_format.as_str(),
+        )
+    {
+        return Some(FinalizeStreamRewriteMode::ChatStreamTidy);
     }
 
     if stream_needs_conversion {
@@ -129,8 +152,15 @@ pub fn resolve_finalize_stream_rewrite_mode(
                 return if anthropic_legacy_compatibility_enabled(report_context) {
                     Some(FinalizeStreamRewriteMode::ClaudeReadToolSanitize)
                 } else {
-                    model_directive_display_model_from_report_context(report_context)
-                        .map(|_| FinalizeStreamRewriteMode::ModelDirectiveDisplay)
+                    Some(
+                        if model_directive_display_model_from_report_context(report_context)
+                            .is_some()
+                        {
+                            FinalizeStreamRewriteMode::ModelDirectiveDisplay
+                        } else {
+                            FinalizeStreamRewriteMode::ClaudeThinkingSignature
+                        },
+                    )
                 };
             }
             return model_directive_display_model_from_report_context(report_context)
@@ -170,8 +200,11 @@ pub fn resolve_finalize_stream_rewrite_mode(
     if provider_stream_event_api_format == "claude:messages"
         && client_api_format == "claude:messages"
     {
-        return anthropic_legacy_compatibility_enabled(report_context)
-            .then_some(FinalizeStreamRewriteMode::ClaudeReadToolSanitize);
+        return Some(if anthropic_legacy_compatibility_enabled(report_context) {
+            FinalizeStreamRewriteMode::ClaudeReadToolSanitize
+        } else {
+            FinalizeStreamRewriteMode::ClaudeThinkingSignature
+        });
     }
 
     if is_same_format_family(
@@ -183,6 +216,18 @@ pub fn resolve_finalize_stream_rewrite_mode(
         return Some(FinalizeStreamRewriteMode::OpenAiResponsesCompat);
     }
 
+    if provider_api_format == "gemini:generate_content"
+        && client_api_format == provider_api_format
+        && !provider_adaptation_should_unwrap_stream_envelope(
+            envelope_name.as_str(),
+            provider_api_format.as_str(),
+        )
+        && report_context
+            .get(crate::provider_compat::reasoning_carry::REASONING_CARRY_SCOPE_KEY)
+            .is_some()
+    {
+        return Some(FinalizeStreamRewriteMode::Observation);
+    }
     (provider_api_format == client_api_format
         && provider_adaptation_should_unwrap_stream_envelope(
             envelope_name.as_str(),
@@ -212,6 +257,9 @@ fn client_consumes_same_private_stream_envelope(
 }
 
 enum AiSurfaceStreamRewriteState {
+    Observation,
+    ChatStreamTidy(Box<ChatStreamTidy>),
+    ClaudeThinkingSignature,
     EnvelopeUnwrap,
     ModelDirectiveDisplay,
     OpenAiResponsesCompat,
@@ -229,7 +277,11 @@ enum AiSurfaceStreamRewriteState {
 pub struct AiSurfaceStreamRewriter<'a> {
     report_context: Cow<'a, Value>,
     buffered: Vec<u8>,
+    events: SseEventFramer,
     state: AiSurfaceStreamRewriteState,
+    thinking_signature: Option<ThinkingSignatureStream>,
+    observation: crate::provider_compat::response_observation::ResponseObservation,
+    custom_tools: Option<crate::provider_compat::custom_tools::CustomToolStream>,
 }
 
 pub fn maybe_build_ai_surface_stream_rewriter<'a>(
@@ -237,6 +289,14 @@ pub fn maybe_build_ai_surface_stream_rewriter<'a>(
 ) -> Option<AiSurfaceStreamRewriter<'a>> {
     let report_context = report_context?;
     let state = match resolve_finalize_stream_rewrite_mode(report_context)? {
+        FinalizeStreamRewriteMode::ChatStreamTidy => {
+            AiSurfaceStreamRewriteState::ChatStreamTidy(Box::new(ChatStreamTidy::new(
+                model_directive_display_model_from_report_context(report_context),
+            )))
+        }
+        FinalizeStreamRewriteMode::ClaudeThinkingSignature => {
+            AiSurfaceStreamRewriteState::ClaudeThinkingSignature
+        }
         FinalizeStreamRewriteMode::EnvelopeUnwrap => AiSurfaceStreamRewriteState::EnvelopeUnwrap,
         FinalizeStreamRewriteMode::ModelDirectiveDisplay => {
             AiSurfaceStreamRewriteState::ModelDirectiveDisplay
@@ -257,6 +317,7 @@ pub fn maybe_build_ai_surface_stream_rewriter<'a>(
                 Box::<ClaudeReadToolStreamSanitizer>::default(),
             )
         }
+        FinalizeStreamRewriteMode::Observation => AiSurfaceStreamRewriteState::Observation,
         FinalizeStreamRewriteMode::Standard => {
             AiSurfaceStreamRewriteState::Standard(Box::<StreamingStandardFormatMatrix>::default())
         }
@@ -274,7 +335,17 @@ pub fn maybe_build_ai_surface_stream_rewriter<'a>(
     Some(AiSurfaceStreamRewriter {
         report_context: Cow::Borrowed(report_context),
         buffered: Vec::new(),
+        events: SseEventFramer::new(MAX_STREAM_REWRITE_BUFFER_BYTES),
         state,
+        observation: Default::default(),
+        custom_tools: crate::provider_compat::custom_tools::CustomToolStream::new(report_context),
+        thinking_signature: (report_context["provider_api_format"]
+            .as_str()
+            .is_some_and(|format| format.eq_ignore_ascii_case("claude:messages"))
+            && report_context["client_api_format"]
+                .as_str()
+                .is_some_and(|format| format.eq_ignore_ascii_case("claude:messages")))
+        .then(ThinkingSignatureStream::default),
     })
 }
 
@@ -284,12 +355,32 @@ impl AiSurfaceStreamRewriter<'_> {
         AiSurfaceStreamRewriter {
             report_context: Cow::Owned(self.report_context.into_owned()),
             buffered: self.buffered,
+            events: self.events,
             state: self.state,
+            thinking_signature: self.thinking_signature,
+            observation: self.observation,
+            custom_tools: self.custom_tools,
         }
     }
 
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        self.observation.push(chunk, self.report_context.as_ref());
+        let output = self.push_chunk_inner(chunk)?;
+        let output = match &mut self.custom_tools {
+            Some(repair) => repair.push_chunk(&output)?,
+            None => output,
+        };
+        Ok(match &mut self.thinking_signature {
+            Some(repair) => repair.push_chunk(&output),
+            None => output,
+        })
+    }
+
+    fn push_chunk_inner(&mut self, chunk: &[u8]) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
         match &mut self.state {
+            AiSurfaceStreamRewriteState::Observation => Ok(chunk.to_vec()),
+            AiSurfaceStreamRewriteState::ChatStreamTidy(state) => Ok(state.push_chunk(chunk)),
+            AiSurfaceStreamRewriteState::ClaudeThinkingSignature => Ok(chunk.to_vec()),
             AiSurfaceStreamRewriteState::OpenAiImage(state) => {
                 state.push_chunk(self.report_context.as_ref(), chunk)
             }
@@ -304,12 +395,22 @@ impl AiSurfaceStreamRewriter<'_> {
             }
             AiSurfaceStreamRewriteState::KiroToClaudeCliThenStandard { kiro, standard } => {
                 let claude_bytes = kiro.push_chunk(self.report_context.as_ref(), chunk)?;
-                transform_standard_bytes(standard, self.report_context.as_ref(), claude_bytes)
+                transform_standard_bytes(
+                    standard,
+                    &mut self.events,
+                    self.report_context.as_ref(),
+                    &claude_bytes,
+                )
             }
+            AiSurfaceStreamRewriteState::Standard(standard) => transform_standard_bytes(
+                standard,
+                &mut self.events,
+                self.report_context.as_ref(),
+                chunk,
+            ),
             AiSurfaceStreamRewriteState::EnvelopeUnwrap
             | AiSurfaceStreamRewriteState::ModelDirectiveDisplay
-            | AiSurfaceStreamRewriteState::OpenAiResponsesCompat
-            | AiSurfaceStreamRewriteState::Standard(_) => {
+            | AiSurfaceStreamRewriteState::OpenAiResponsesCompat => {
                 append_bounded_stream_rewrite_chunk(&mut self.buffered, chunk)?;
                 let mut output = Vec::new();
                 while let Some(line_end) = self.buffered.iter().position(|byte| *byte == b'\n') {
@@ -322,7 +423,31 @@ impl AiSurfaceStreamRewriter<'_> {
     }
 
     pub fn finish(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
+        self.observation.finish(self.report_context.as_ref());
+        let output = self.finish_inner()?;
+        let output = match &mut self.custom_tools {
+            Some(repair) => {
+                let mut result = repair.push_chunk(&output)?;
+                result.extend(repair.finish()?);
+                result
+            }
+            None => output,
+        };
+        Ok(match &mut self.thinking_signature {
+            Some(repair) => {
+                let mut output = repair.push_chunk(&output);
+                output.extend(repair.finish());
+                output
+            }
+            None => output,
+        })
+    }
+
+    fn finish_inner(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
         match &mut self.state {
+            AiSurfaceStreamRewriteState::Observation => Ok(Vec::new()),
+            AiSurfaceStreamRewriteState::ChatStreamTidy(state) => Ok(state.finish()),
+            AiSurfaceStreamRewriteState::ClaudeThinkingSignature => Ok(Vec::new()),
             AiSurfaceStreamRewriteState::OpenAiImage(state) => {
                 state.finish(self.report_context.as_ref())
             }
@@ -338,28 +463,42 @@ impl AiSurfaceStreamRewriter<'_> {
             AiSurfaceStreamRewriteState::KiroToClaudeCliThenStandard { kiro, standard } => {
                 let mut output = transform_standard_bytes(
                     standard,
+                    &mut self.events,
                     self.report_context.as_ref(),
-                    kiro.finish(self.report_context.as_ref())?,
+                    &kiro.finish(self.report_context.as_ref())?,
                 )?;
+                self.events.finish(|event| {
+                    output.extend(transform_standard_event(
+                        standard,
+                        self.report_context.as_ref(),
+                        event,
+                    )?);
+                    Ok(())
+                })?;
+                output.extend(standard.finish(self.report_context.as_ref())?);
+                Ok(output)
+            }
+            AiSurfaceStreamRewriteState::Standard(standard) => {
+                let mut output = Vec::new();
+                self.events.finish(|event| {
+                    output.extend(transform_standard_event(
+                        standard,
+                        self.report_context.as_ref(),
+                        event,
+                    )?);
+                    Ok(())
+                })?;
                 output.extend(standard.finish(self.report_context.as_ref())?);
                 Ok(output)
             }
             AiSurfaceStreamRewriteState::EnvelopeUnwrap
             | AiSurfaceStreamRewriteState::ModelDirectiveDisplay
-            | AiSurfaceStreamRewriteState::OpenAiResponsesCompat
-            | AiSurfaceStreamRewriteState::Standard(_) => {
+            | AiSurfaceStreamRewriteState::OpenAiResponsesCompat => {
                 if self.buffered.is_empty() {
-                    if let AiSurfaceStreamRewriteState::Standard(state) = &mut self.state {
-                        return state.finish(self.report_context.as_ref());
-                    }
                     return Ok(Vec::new());
                 }
                 let line = std::mem::take(&mut self.buffered);
-                let mut output = self.transform_line(line)?;
-                if let AiSurfaceStreamRewriteState::Standard(state) = &mut self.state {
-                    output.extend(state.finish(self.report_context.as_ref())?);
-                }
-                Ok(output)
+                self.transform_line(line)
             }
         }
     }
@@ -369,6 +508,24 @@ impl AiSurfaceStreamRewriter<'_> {
             AiSurfaceStreamRewriteState::Standard(state) => state.take_response_history_record(),
             AiSurfaceStreamRewriteState::KiroToClaudeCliThenStandard { standard, .. } => {
                 standard.take_response_history_record()
+            }
+            _ => None,
+        }
+    }
+
+    pub fn take_response_adaptation_report(&mut self) -> Option<Value> {
+        if let Some(report) = self
+            .thinking_signature
+            .as_mut()
+            .and_then(ThinkingSignatureStream::take_report)
+        {
+            return Some(report);
+        }
+        match &mut self.state {
+            AiSurfaceStreamRewriteState::ChatStreamTidy(state) => state.take_report(),
+            AiSurfaceStreamRewriteState::Standard(state) => state.take_response_adaptation_report(),
+            AiSurfaceStreamRewriteState::KiroToClaudeCliThenStandard { standard, .. } => {
+                standard.take_response_adaptation_report()
             }
             _ => None,
         }
@@ -388,10 +545,11 @@ impl AiSurfaceStreamRewriter<'_> {
             AiSurfaceStreamRewriteState::OpenAiResponsesCompat => {
                 rewrite_openai_responses_compat_stream_line(self.report_context.as_ref(), line)
             }
-            AiSurfaceStreamRewriteState::Standard(state) => {
-                transform_standard_line(state, self.report_context.as_ref(), line)
-            }
-            AiSurfaceStreamRewriteState::OpenAiImage(_)
+            AiSurfaceStreamRewriteState::Observation
+            | AiSurfaceStreamRewriteState::Standard(_)
+            | AiSurfaceStreamRewriteState::ChatStreamTidy(_)
+            | AiSurfaceStreamRewriteState::ClaudeThinkingSignature
+            | AiSurfaceStreamRewriteState::OpenAiImage(_)
             | AiSurfaceStreamRewriteState::OpenAiImageToOpenAiChat(_)
             | AiSurfaceStreamRewriteState::ClaudeReadToolSanitize(_)
             | AiSurfaceStreamRewriteState::KiroToClaudeCli(_)
@@ -799,37 +957,38 @@ fn rewrite_stream_payload_model_from_context(report_context: &Value, value: &mut
 
 fn transform_standard_bytes(
     standard: &mut StreamingStandardFormatMatrix,
+    events: &mut SseEventFramer,
     report_context: &Value,
-    bytes: Vec<u8>,
+    bytes: &[u8],
 ) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
     let mut output = Vec::new();
-    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-        output.extend(transform_standard_line(
-            standard,
-            report_context,
-            line.to_vec(),
-        )?);
-    }
+    events.push_chunk(bytes, |event| {
+        output.extend(transform_standard_event(standard, report_context, event)?);
+        Ok(())
+    })?;
     Ok(output)
 }
 
-fn transform_standard_line(
+fn transform_standard_event(
     standard: &mut StreamingStandardFormatMatrix,
     report_context: &Value,
-    line: Vec<u8>,
+    event: SseEvent,
 ) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
-    let line = if should_unwrap_envelope(report_context) {
-        transform_provider_private_stream_line(report_context, line)?
-    } else {
-        line
-    };
-    if line.is_empty() {
-        return Ok(Vec::new());
+    if should_unwrap_envelope(report_context) {
+        let line = format!("data: {}\n", event.data).into_bytes();
+        let line = transform_provider_private_stream_line(report_context, line)?;
+        if line.is_empty() {
+            return Ok(Vec::new());
+        }
+        let line = std::str::from_utf8(&line)
+            .map_err(|_| AiSurfaceFinalizeError::new("provider stream contains invalid UTF-8"))?;
+        let data = line.trim().strip_prefix("data:").unwrap_or(line).trim();
+        return standard.transform_event(report_context, event.event.as_deref(), data);
     }
-    standard.transform_line(report_context, line)
+    standard.transform_event(report_context, event.event.as_deref(), &event.data)
 }
 
 fn should_unwrap_envelope(report_context: &Value) -> bool {
@@ -993,13 +1152,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_non_conversion_streams() {
+    fn resolves_narrow_native_chat_stream_compatibility() {
         let report_context = json!({
             "provider_api_format": "openai:chat",
             "client_api_format": "openai:chat",
             "needs_conversion": false,
         });
-        assert_eq!(resolve_finalize_stream_rewrite_mode(&report_context), None);
+        assert_eq!(
+            resolve_finalize_stream_rewrite_mode(&report_context),
+            Some(FinalizeStreamRewriteMode::ChatStreamTidy)
+        );
     }
 
     #[test]
@@ -1078,6 +1240,58 @@ data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_123\",\"object\
         assert!(output.contains("event: response.created"));
         assert!(output.contains("\"model\":\"gpt-5.5-xhigh\""));
         assert!(!output.contains("\"model\":\"gpt-5.5\""));
+    }
+
+    #[test]
+    fn standard_rewriter_surfaces_bare_error_without_success_termination() {
+        let context = json!({
+            "provider_api_format": "openai:chat", "client_api_format": "claude:messages",
+            "needs_conversion": true,
+        });
+        let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
+        let mut output = Vec::new();
+        for byte in
+            b"{\n  \"error\": {\"message\":\"quota exceeded\",\"type\":\"rate_limit_error\"}\n}"
+        {
+            output.extend(rewriter.push_chunk(&[*byte]).unwrap());
+        }
+        output.extend(rewriter.finish().unwrap());
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("event: error"), "{output}");
+        assert!(output.contains("quota exceeded"), "{output}");
+        assert!(!output.contains("event: message_stop"), "{output}");
+    }
+
+    #[test]
+    fn standard_rewriter_frames_multiline_events_across_every_byte_boundary() {
+        let context = json!({
+            "provider_api_format": "openai:chat",
+            "client_api_format": "claude:messages",
+            "needs_conversion": true,
+        });
+        let source = concat!(
+            "\u{feff}: heartbeat\n\n",
+            "data: {\"id\":\"chunk\",\"model\":\"m\",\n",
+            "data: \"choices\":[{\"index\":0,\"delta\":{\"content\":\"界\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]",
+        );
+        for ending in ["\n", "\r\n", "\r"] {
+            let input = source.replace('\n', ending);
+            for split in 0..=input.len() {
+                let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context)).unwrap();
+                let mut output = rewriter.push_chunk(&input.as_bytes()[..split]).unwrap();
+                output.extend(rewriter.push_chunk(&input.as_bytes()[split..]).unwrap());
+                output.extend(rewriter.finish().unwrap());
+                let output = String::from_utf8(output).unwrap();
+                assert!(
+                    output.contains("界"),
+                    "ending={ending:?}, split={split}: {output}"
+                );
+                assert_eq!(output.matches("\"type\":\"text_delta\"").count(), 1);
+                assert!(output.contains("event: message_stop"));
+            }
+        }
     }
 
     #[test]
@@ -1326,14 +1540,66 @@ data: {\"type\":\"content_block_delta\",\"index\":1,\"future_event_field\":{\"ke
     }
 
     #[test]
+    fn native_claude_thinking_signature_is_filled_without_rewriting_other_records() {
+        let context = json!({"provider_api_format":"claude:messages","client_api_format":"claude:messages","needs_conversion":false});
+        let raw = concat!(
+            "\u{feff}: heartbeat\nevent: future\ndata: {\"opaque\":\"preserve  spacing\"}\n\n",
+            "event: content_block_start\nid: 7\ndata: {\"type\":\"content_block_start\",\n",
+            "data: \"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"思考\",\"signature\":null}}\n\n",
+            "event: content_block_delta\ndata: { \"type\":\"content_block_delta\",\"delta\":{\"type\":\"signature_delta\",\"signature\":\"opaque-signature\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"signed\",\"signature\":\"\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}"
+        );
+        for ending in ["\n", "\r\n", "\r"] {
+            let input = raw.replace('\n', ending);
+            for split in 0..=input.len() {
+                let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&context))
+                    .expect("native Claude thinking shape compatibility");
+                let mut output = rewriter.push_chunk(&input.as_bytes()[..split]).unwrap();
+                output.extend(rewriter.push_chunk(&input.as_bytes()[split..]).unwrap());
+                output.extend(rewriter.finish().unwrap());
+                assert_eq!(
+                    rewriter.take_response_adaptation_report().unwrap()["actions"][0],
+                    json!({"rule":"thinking_signature_shape","count":1,"lossy":false})
+                );
+                assert!(rewriter.take_response_adaptation_report().is_none());
+                let output = String::from_utf8(output).unwrap();
+                assert!(output.contains("\"signature\":\"\""));
+                assert!(!output.contains("\"signature\":null"));
+                assert!(output.contains(&format!("id: 7{ending}")));
+                let prefix = raw
+                    .split("event: content_block_start")
+                    .next()
+                    .unwrap()
+                    .replace('\n', ending);
+                assert!(output.starts_with(&prefix));
+                let untouched = raw
+                    .split("event: content_block_delta")
+                    .nth(1)
+                    .unwrap()
+                    .replace('\n', ending);
+                assert!(output.ends_with(&untouched));
+            }
+        }
+    }
+
+    #[test]
     fn native_same_format_claude_without_display_model_is_verbatim() {
         let report_context = json!({
             "provider_api_format": "claude:messages",
             "client_api_format": "claude:messages",
             "needs_conversion": true,
         });
-        assert_eq!(resolve_finalize_stream_rewrite_mode(&report_context), None);
-        assert!(maybe_build_ai_surface_stream_rewriter(Some(&report_context)).is_none());
+        assert_eq!(
+            resolve_finalize_stream_rewrite_mode(&report_context),
+            Some(FinalizeStreamRewriteMode::ClaudeThinkingSignature)
+        );
+        let input = b": opaque\r\ndata: { \"type\":\"future\", \"unknown\":[true] }\r\n\r\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\",\"signature\":\"opaque\",\"thinking\":\"x\"}}\r\n\r\n";
+        let mut rewriter = maybe_build_ai_surface_stream_rewriter(Some(&report_context)).unwrap();
+        let mut output = rewriter.push_chunk(input).unwrap();
+        output.extend(rewriter.finish().unwrap());
+        assert_eq!(output, input);
+        assert!(rewriter.take_response_adaptation_report().is_none());
     }
 
     #[test]
@@ -1365,7 +1631,10 @@ data: {\"type\":\"content_block_delta\",\"index\":1,\"future_event_field\":{\"ke
             "provider_type": "claude_code",
             "anthropic_compatibility_profile": "native_transparent",
         });
-        assert_eq!(resolve_finalize_stream_rewrite_mode(&explicit_native), None);
+        assert_eq!(
+            resolve_finalize_stream_rewrite_mode(&explicit_native),
+            Some(FinalizeStreamRewriteMode::ClaudeThinkingSignature)
+        );
     }
 
     #[test]

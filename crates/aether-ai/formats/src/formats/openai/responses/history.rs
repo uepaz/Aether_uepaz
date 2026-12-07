@@ -199,6 +199,39 @@ fn response_history_store() -> &'static Mutex<ResponseHistoryStore> {
     STORE.get_or_init(|| Mutex::new(ResponseHistoryStore::default()))
 }
 
+// The carry cache shares the existing bounded, expiring memory store. These
+// entries never produce ResponseHistoryRecord and cannot be persisted or
+// hydrated through the public previous_response_id interface.
+pub(crate) fn keep_reasoning_carry(reference: &str, scope: &str, payload: Value) -> bool {
+    let key = format!("carry:{reference}");
+    let scope = format!("carry:{scope}");
+    let now = Instant::now();
+    let Ok(mut store) = response_history_store().lock() else {
+        return false;
+    };
+    store.insert(
+        key.clone(),
+        Some(&scope),
+        vec![payload],
+        now,
+        Duration::from_secs(30 * 60),
+    );
+    store.get(&key, Some(&scope), now).is_some()
+}
+
+pub(crate) fn get_reasoning_carry(reference: &str, scope: &str) -> Option<Value> {
+    response_history_store()
+        .lock()
+        .ok()?
+        .get(
+            &format!("carry:{reference}"),
+            Some(&format!("carry:{scope}")),
+            Instant::now(),
+        )?
+        .into_iter()
+        .next()
+}
+
 pub fn response_history_is_loaded(response_id: &str, history_scope: Option<&str>) -> bool {
     response_history_store()
         .lock()
@@ -400,6 +433,75 @@ mod tests {
         record_converted_response_history, response_history_key, response_history_storage_key,
         response_history_store,
     };
+
+    #[test]
+    fn reasoning_carry_store_expires_and_enforces_shared_capacity() {
+        let mut store = super::ResponseHistoryStore::default();
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(30 * 60);
+        store.insert(
+            "carry:test".into(),
+            Some("carry:owner"),
+            vec![json!({"opaque":"state"})],
+            now,
+            ttl,
+        );
+        assert!(store.get("carry:test", Some("owner"), now).is_none());
+        assert!(store.get("carry:test", Some("carry:owner"), now).is_some());
+        assert!(store
+            .get("carry:test", Some("carry:owner"), now + ttl)
+            .is_none());
+        for index in 0..super::MAX_HISTORY_ENTRIES + 1 {
+            store.insert(
+                format!("carry:{index}"),
+                Some("carry:owner"),
+                vec![json!(index)],
+                now,
+                ttl,
+            );
+        }
+        assert_eq!(store.entries.len(), super::MAX_HISTORY_ENTRIES);
+        assert!(store.get("carry:0", Some("carry:owner"), now).is_none());
+        assert!(store.total_bytes <= super::MAX_HISTORY_BYTES);
+    }
+
+    #[test]
+    fn reasoning_carry_real_entry_eviction_keeps_call_and_result_paired_without_state() {
+        use crate::provider_compat::reasoning_carry::restore_carried_reasoning_in_responses_request;
+        let reference = "call_aer1_87392c64e7f34f84a08294ed788346fc";
+        let owner = "eviction-isolated-owner";
+        assert!(super::keep_reasoning_carry(
+            reference,
+            owner,
+            json!({
+                "call_id":"original-provider-call",
+                "reasoning":[{"type":"reasoning","id":"rs_eviction","summary":[],"encrypted_content":"opaque-test-state"}]
+            })
+        ));
+        let body = json!({"input":[
+            {"type":"function_call","call_id":reference,"name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":reference,"output":"ok"}
+        ]});
+        let mut warm = body.clone();
+        assert!(restore_carried_reasoning_in_responses_request(
+            &mut warm, owner
+        ));
+        assert_eq!(warm["input"][1]["call_id"], "original-provider-call");
+        super::response_history_store()
+            .lock()
+            .unwrap()
+            .remove(&super::response_history_key(
+                &format!("carry:{reference}"),
+                Some(&format!("carry:{owner}")),
+            ));
+        let mut cold = body.clone();
+        assert!(!restore_carried_reasoning_in_responses_request(
+            &mut cold, owner
+        ));
+        assert_eq!(cold, body);
+        assert_eq!(cold["input"][0]["call_id"], cold["input"][1]["call_id"]);
+        assert!(!cold.to_string().contains("opaque-test-state"));
+    }
 
     fn conversion_report_context(original_request_body: serde_json::Value) -> serde_json::Value {
         json!({
