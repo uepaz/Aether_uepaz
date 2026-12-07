@@ -1553,11 +1553,22 @@ fn build_terminal_summary_from_openai_responses_response(
         .get("model")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    let finish_reason = response
-        .get("output")
-        .and_then(Value::as_array)
-        .map(|output| resolve_openai_responses_finish_reason(output))
-        .filter(|value| !value.trim().is_empty());
+    let finish_reason = if response.get("status").and_then(Value::as_str) == Some("incomplete") {
+        let reason = response
+            .get("incomplete_details")
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str);
+        match reason {
+            Some("content_filter") => Some("content_filter".to_string()),
+            _ => Some("length".to_string()),
+        }
+    } else {
+        response
+            .get("output")
+            .and_then(Value::as_array)
+            .map(|output| resolve_openai_responses_finish_reason(output))
+            .filter(|value| !value.trim().is_empty())
+    };
     let standardized_usage = response
         .get("usage")
         .and_then(standardized_usage_from_openai_usage);
@@ -1626,12 +1637,14 @@ fn standardized_usage_from_openai_usage(value: &Value) -> Option<StandardizedUsa
         .cache_read_tokens(usage)
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let total_tokens = usage.get("total_tokens").and_then(Value::as_i64).unwrap_or(
-        input_tokens
-            .saturating_add(output_tokens)
-            .saturating_add(cache_creation_tokens)
-            .saturating_add(cache_read_tokens),
-    );
+    let reasoning_tokens = format
+        .reasoning_tokens(usage)
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let total_tokens = usage
+        .get("total_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
     if input.is_none() && total_tokens > output_tokens {
         input_tokens = total_tokens.saturating_sub(output_tokens);
     }
@@ -1643,6 +1656,11 @@ fn standardized_usage_from_openai_usage(value: &Value) -> Option<StandardizedUsa
     standardized_usage
         .dimensions
         .insert("total_tokens".to_string(), json!(total_tokens));
+    if reasoning_tokens > 0 {
+        standardized_usage
+            .dimensions
+            .insert("reasoning_tokens".to_string(), json!(reasoning_tokens));
+    }
     Some(standardized_usage.normalize_cache_creation_breakdown())
 }
 

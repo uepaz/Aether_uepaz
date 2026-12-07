@@ -1193,22 +1193,43 @@ impl OpenAIChatProviderState {
                 self.tool_header_continuation.disable();
                 self.finish_pending_tool_headers(report_context, &mut out)?;
                 self.pending_finish_reason = Some(finish_reason.clone());
-                if let Some(usage) = Self::finish_usage(self.usage_snapshot.as_ref()) {
-                    self.ensure_started(report_context, &mut out);
-                    let (id, model) = self.identity(report_context);
-                    out.push(CanonicalStreamFrame {
-                        id,
-                        model,
-                        event: CanonicalStreamEvent::Finish {
-                            finish_reason: Some(finish_reason),
-                            usage: Some(usage),
-                        },
-                    });
-                    self.finished = true;
+                if usage_updated {
+                    if let Some(usage) = Self::finish_usage(self.usage_snapshot.as_ref()) {
+                        self.ensure_started(report_context, &mut out);
+                        let (id, model) = self.identity(report_context);
+                        out.push(CanonicalStreamFrame {
+                            id,
+                            model,
+                            event: CanonicalStreamEvent::Finish {
+                                finish_reason: Some(finish_reason),
+                                usage: Some(usage),
+                            },
+                        });
+                        self.finished = true;
+                    }
                 }
             }
             if !recognized_delta && !finish_reason_key_present {
                 out.push(self.unknown_frame(report_context, Value::Object(choice_object.clone())));
+            }
+        }
+
+        if usage_updated && !self.finished {
+            if let (Some(finish_reason), Some(usage)) = (
+                self.pending_finish_reason.clone(),
+                Self::finish_usage(self.usage_snapshot.as_ref()),
+            ) {
+                self.ensure_started(report_context, &mut out);
+                let (id, model) = self.identity(report_context);
+                out.push(CanonicalStreamFrame {
+                    id,
+                    model,
+                    event: CanonicalStreamEvent::Finish {
+                        finish_reason: Some(finish_reason),
+                        usage: Some(usage),
+                    },
+                });
+                self.finished = true;
             }
         }
 
@@ -1829,12 +1850,8 @@ impl OpenAIResponsesProviderState {
             state
                 .arguments
                 .push_str(&arguments[state.arguments.len()..]);
-        } else if state.arguments != arguments {
-            if state.emitted_arguments_len == 0 {
-                state.arguments = arguments.to_string();
-            } else {
-                state.arguments.push_str(arguments);
-            }
+        } else if state.arguments != arguments && state.emitted_arguments_len == 0 {
+            state.arguments = arguments.to_string();
         }
     }
 
@@ -1935,12 +1952,24 @@ impl OpenAIResponsesProviderState {
             return;
         }
         self.ensure_started(report_context, out);
-        let key = item
+        let call_id_key = item
             .get("call_id")
-            .or_else(|| item.get("id"))
             .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
             .map(ToOwned::to_owned);
+        let item_id_key = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(ToOwned::to_owned);
+        let key = call_id_key.clone().or_else(|| item_id_key.clone());
         let index = self.tool_index_for_key(key, output_index);
+        if let Some(call_id_key) = call_id_key {
+            self.tool_index_by_key.entry(call_id_key).or_insert(index);
+        }
+        if let Some(item_id_key) = item_id_key {
+            self.tool_index_by_key.entry(item_id_key).or_insert(index);
+        }
         let existing_chat_name = self.tool_calls.get(&index).map(|state| state.name.as_str());
         let incoming_chat_name = match Self::resolve_function_call_chat_name(
             report_context,
@@ -1993,12 +2022,24 @@ impl OpenAIResponsesProviderState {
             .unwrap_or("custom_tool")
             .to_string();
         self.ensure_started(report_context, out);
-        let key = item
+        let call_id_key = item
             .get("call_id")
-            .or_else(|| item.get("id"))
             .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
             .map(ToOwned::to_owned);
+        let item_id_key = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(ToOwned::to_owned);
+        let key = call_id_key.clone().or_else(|| item_id_key.clone());
         let index = self.tool_index_for_key(key, output_index);
+        if let Some(call_id_key) = call_id_key {
+            self.tool_index_by_key.entry(call_id_key).or_insert(index);
+        }
+        if let Some(item_id_key) = item_id_key {
+            self.tool_index_by_key.entry(item_id_key).or_insert(index);
+        }
         let state = self.tool_calls.entry(index).or_default();
         if let Some(id) = item
             .get("call_id")
@@ -2158,12 +2199,24 @@ impl OpenAIResponsesProviderState {
         arguments: String,
     ) {
         self.ensure_started(report_context, out);
-        let key = item
+        let call_id_key = item
             .get("call_id")
-            .or_else(|| item.get("id"))
             .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
             .map(ToOwned::to_owned);
+        let item_id_key = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(ToOwned::to_owned);
+        let key = call_id_key.clone().or_else(|| item_id_key.clone());
         let index = self.tool_index_for_key(key, output_index);
+        if let Some(call_id_key) = call_id_key {
+            self.tool_index_by_key.entry(call_id_key).or_insert(index);
+        }
+        if let Some(item_id_key) = item_id_key {
+            self.tool_index_by_key.entry(item_id_key).or_insert(index);
+        }
         let state = self.tool_calls.entry(index).or_default();
         state.call_id = item
             .get("call_id")
@@ -3365,20 +3418,25 @@ pub struct OpenAIChatClientEmitter {
     response_id: Option<String>,
     model: Option<String>,
     actual_service_tier: Option<String>,
+    strict_format_conversion: bool,
     started: bool,
     finished: bool,
+    pending_reasoning_separator: bool,
     next_tool_call_index: usize,
     tool_call_index_by_canonical: BTreeMap<usize, usize>,
     pending_tool_signatures: BTreeMap<usize, String>,
     started_tool_calls: BTreeSet<usize>,
+    tool_calls_with_arguments: BTreeSet<usize>,
 }
 
 #[derive(Clone, Default)]
 struct OpenAIResponsesClientToolState {
+    item_id: Option<String>,
     call_id: String,
     name: String,
     namespace: Option<String>,
     arguments: String,
+    item_started: bool,
     thought_signature_carrier: Option<String>,
     thought_signature_output_index: Option<usize>,
     output_index: Option<usize>,
@@ -3390,6 +3448,14 @@ struct OpenAIResponsesClientToolState {
 }
 
 impl OpenAIResponsesClientToolState {
+    fn completed_arguments(&self) -> &str {
+        if self.arguments.is_empty() {
+            "{}"
+        } else {
+            self.arguments.as_str()
+        }
+    }
+
     fn call_item(&self, item_id: &str, call_id: &str, completed: bool) -> Value {
         let mut item = json!({
             "id": item_id, "call_id": call_id, "name": self.name,
@@ -3401,7 +3467,7 @@ impl OpenAIResponsesClientToolState {
         } else {
             item["type"] = json!("function_call");
             item["arguments"] = json!(if completed {
-                self.arguments.as_str()
+                self.completed_arguments()
             } else {
                 ""
             });
@@ -3444,6 +3510,7 @@ pub struct OpenAIResponsesClientEmitter {
     response_id: Option<String>,
     model: Option<String>,
     actual_service_tier: Option<String>,
+    strict_format_conversion: bool,
     created_at: Option<i64>,
     message_item_id: Option<String>,
     reasoning_item_id: Option<String>,
@@ -3452,11 +3519,14 @@ pub struct OpenAIResponsesClientEmitter {
     sequence_number: u64,
     next_output_index: usize,
     reasoning_item_started: bool,
+    reasoning_item_finished: bool,
     reasoning_part_started: bool,
     reasoning_output_index: Option<usize>,
     text_item_started: bool,
+    text_item_finished: bool,
     text_part_started: bool,
     message_output_index: Option<usize>,
+    completed_output_items: Vec<(usize, Value)>,
     refusal_output_index: Option<usize>,
     refusal_item_id: Option<String>,
     refusal: String,
@@ -3477,6 +3547,13 @@ pub struct OpenAIResponsesClientEmitter {
 }
 
 impl OpenAIChatClientEmitter {
+    pub(crate) fn with_report_context(report_context: &Value) -> Self {
+        Self {
+            strict_format_conversion: strict_format_conversion(report_context).unwrap_or(false),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn set_actual_service_tier(&mut self, value: Option<&str>) {
         if value.is_some_and(|value| {
             self.actual_service_tier
@@ -3543,6 +3620,7 @@ impl OpenAIChatClientEmitter {
                 Ok(out)
             }
             CanonicalStreamEvent::TextDelta(text) => {
+                self.pending_reasoning_separator = false;
                 let mut out = self.ensure_started()?;
                 out.extend(
                     self.encode_chunk(build_openai_chat_chunk(
@@ -3559,16 +3637,23 @@ impl OpenAIChatClientEmitter {
             }
             CanonicalStreamEvent::ReasoningDelta(text) => {
                 let mut out = self.ensure_started()?;
+                let reasoning_content = if self.pending_reasoning_separator {
+                    self.pending_reasoning_separator = false;
+                    format!("\n\n{text}")
+                } else {
+                    text
+                };
                 out.extend(self.encode_chunk(json!({
                     "id": self.response_id
                         .as_deref()
                         .unwrap_or("chatcmpl-local-stream"),
                     "object": "chat.completion.chunk",
+                    "created": openai_responses_current_timestamp(),
                     "model": self.model.as_deref().unwrap_or("unknown"),
                     "choices": [{
                         "index": 0,
                         "delta": {
-                            "reasoning_content": text,
+                            "reasoning_content": reasoning_content,
                         },
                         "finish_reason": Value::Null
                     }]
@@ -3576,28 +3661,20 @@ impl OpenAIChatClientEmitter {
                 Ok(out)
             }
             CanonicalStreamEvent::ReasoningSummaryDone => {
-                // CPA strategy: emit "\n\n" as paragraph separator between
-                // reasoning sections, matching CPA's Chat downstream behavior.
-                let mut out = self.ensure_started()?;
-                out.extend(self.encode_chunk(json!({
-                    "id": self.response_id
-                        .as_deref()
-                        .unwrap_or("chatcmpl-local-stream"),
-                    "object": "chat.completion.chunk",
-                    "model": self.model.as_deref().unwrap_or("unknown"),
-                    "choices": [{
-                        "index": 0,
-                        "delta": {
-                            "reasoning_content": "\n\n",
-                        },
-                        "finish_reason": Value::Null
-                    }]
-                }))?);
-                Ok(out)
+                // Defer paragraph separator until another ReasoningDelta arrives
+                // so streams don't end reasoning with a trailing "\n\n".
+                self.pending_reasoning_separator = true;
+                Ok(Vec::new())
             }
-            CanonicalStreamEvent::ClaudeCitation { .. } => Err(AiSurfaceFinalizeError::new(
-                "native Claude citation locations and sealed pointers cannot be represented in Chat annotations",
-            )),
+            CanonicalStreamEvent::ClaudeCitation { .. } => {
+                if self.strict_format_conversion {
+                    Err(AiSurfaceFinalizeError::new(
+                        "native Claude citation locations and sealed pointers cannot be represented in Chat annotations",
+                    ))
+                } else {
+                    Ok(Vec::new())
+                }
+            }
             CanonicalStreamEvent::Citations(citations) => {
                 let annotations = crate::formats::shared::citations::canonical_citations_to_openai_chat_annotations(&citations);
                 if annotations.iter().any(|annotation| !crate::formats::shared::citations::openai_url_annotation_has_span(annotation, None)) {
@@ -3688,6 +3765,7 @@ impl OpenAIChatClientEmitter {
                 call_id,
                 name,
             } => {
+                self.pending_reasoning_separator = false;
                 let mut out = self.ensure_started()?;
                 let chat_index = self.chat_tool_call_index(index);
                 self.started_tool_calls.insert(index);
@@ -3723,11 +3801,15 @@ impl OpenAIChatClientEmitter {
             CanonicalStreamEvent::ToolCallArgumentsDelta { index, arguments } => {
                 let mut out = self.ensure_started()?;
                 let chat_index = self.chat_tool_call_index(index);
+                if !arguments.is_empty() {
+                    self.tool_calls_with_arguments.insert(index);
+                }
                 out.extend(self.encode_chunk(json!({
                     "id": self.response_id
                         .as_deref()
                         .unwrap_or("chatcmpl-local-stream"),
                     "object": "chat.completion.chunk",
+                    "created": openai_responses_current_timestamp(),
                     "model": self.model.as_deref().unwrap_or("unknown"),
                     "choices": [{
                         "index": 0,
@@ -3845,14 +3927,52 @@ impl OpenAIChatClientEmitter {
                 if self.finished {
                     return Ok(Vec::new());
                 }
+                self.pending_reasoning_separator = false;
                 let mut out = self.ensure_started()?;
+                let zero_arg_tools: Vec<usize> = self
+                    .started_tool_calls
+                    .iter()
+                    .copied()
+                    .filter(|index| !self.tool_calls_with_arguments.contains(index))
+                    .collect();
+                for index in zero_arg_tools {
+                    let chat_index = self.chat_tool_call_index(index);
+                    self.tool_calls_with_arguments.insert(index);
+                    out.extend(self.encode_chunk(json!({
+                        "id": self.response_id
+                            .as_deref()
+                            .unwrap_or("chatcmpl-local-stream"),
+                        "object": "chat.completion.chunk",
+                        "created": openai_responses_current_timestamp(),
+                        "model": self.model.as_deref().unwrap_or("unknown"),
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": chat_index,
+                                    "function": {
+                                        "arguments": "{}",
+                                    }
+                                }]
+                            },
+                            "finish_reason": Value::Null
+                        }]
+                    }))?);
+                }
+                let effective_finish_reason = if !self.started_tool_calls.is_empty()
+                    && matches!(finish_reason.as_deref(), None | Some("stop"))
+                {
+                    Some("tool_calls")
+                } else {
+                    finish_reason.as_deref()
+                };
                 out.extend(
                     self.encode_chunk(build_openai_chat_finish_chunk(
                         self.response_id
                             .as_deref()
                             .unwrap_or("chatcmpl-local-stream"),
                         self.model.as_deref().unwrap_or("unknown"),
-                        finish_reason.as_deref(),
+                        effective_finish_reason,
                     ))?,
                 );
                 if let Some(usage) = usage {
@@ -3877,15 +3997,51 @@ impl OpenAIChatClientEmitter {
         if !self.started || self.finished {
             return Ok(Vec::new());
         }
-        let out = self.encode_chunk(build_openai_chat_finish_chunk(
+        self.pending_reasoning_separator = false;
+        let mut bytes = Vec::new();
+        let zero_arg_tools: Vec<usize> = self
+            .started_tool_calls
+            .iter()
+            .copied()
+            .filter(|index| !self.tool_calls_with_arguments.contains(index))
+            .collect();
+        for index in zero_arg_tools {
+            let chat_index = self.chat_tool_call_index(index);
+            self.tool_calls_with_arguments.insert(index);
+            bytes.extend(self.encode_chunk(json!({
+                "id": self.response_id
+                    .as_deref()
+                    .unwrap_or("chatcmpl-local-stream"),
+                "object": "chat.completion.chunk",
+                "created": openai_responses_current_timestamp(),
+                "model": self.model.as_deref().unwrap_or("unknown"),
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": chat_index,
+                            "function": {
+                                "arguments": "{}",
+                            }
+                        }]
+                    },
+                    "finish_reason": Value::Null
+                }]
+            }))?);
+        }
+        let fallback_reason = if !self.started_tool_calls.is_empty() {
+            Some("tool_calls")
+        } else {
+            Some("stop")
+        };
+        bytes.extend(self.encode_chunk(build_openai_chat_finish_chunk(
             self.response_id
                 .as_deref()
                 .unwrap_or("chatcmpl-local-stream"),
             self.model.as_deref().unwrap_or("unknown"),
-            None,
-        ))?;
+            fallback_reason,
+        ))?);
         self.finished = true;
-        let mut bytes = out;
         bytes.extend(encode_done_sse());
         Ok(bytes)
     }
@@ -3894,6 +4050,7 @@ impl OpenAIChatClientEmitter {
 impl OpenAIResponsesClientEmitter {
     pub(crate) fn with_report_context(report_context: &Value) -> Self {
         Self {
+            strict_format_conversion: strict_format_conversion(report_context).unwrap_or(false),
             namespace_tool_aliases: NamespaceToolAliases::from_report_context(report_context),
             ..Self::default()
         }
@@ -3937,6 +4094,13 @@ impl OpenAIResponsesClientEmitter {
     }
 
     fn tool_call_item_id(&self, index: usize) -> String {
+        if let Some(item_id) = self
+            .tool_calls
+            .get(&index)
+            .and_then(|state| state.item_id.as_ref())
+        {
+            return item_id.clone();
+        }
         format!(
             "fc_{}_{}",
             self.response_id().trim_start_matches("resp_"),
@@ -3944,21 +4108,21 @@ impl OpenAIResponsesClientEmitter {
         )
     }
 
-    fn ensure_message_item_id(&mut self) -> String {
-        if self.message_item_id.is_none() {
-            self.message_item_id = Some(openai_responses_message_item_id(self.response_id(), 0));
+    fn ensure_tool_call_item_id(&mut self, index: usize) -> String {
+        if let Some(item_id) = self
+            .tool_calls
+            .get(&index)
+            .and_then(|state| state.item_id.as_ref())
+        {
+            return item_id.clone();
         }
-        self.message_item_id()
-    }
-
-    fn ensure_reasoning_item_id(&mut self) -> String {
-        if self.reasoning_item_id.is_none() {
-            self.reasoning_item_id = Some(openai_responses_synthetic_reasoning_item_id(
-                self.response_id(),
-                0,
-            ));
-        }
-        self.reasoning_item_id()
+        let item_id = format!(
+            "fc_{}_{}",
+            self.response_id().trim_start_matches("resp_"),
+            index
+        );
+        self.tool_calls.entry(index).or_default().item_id = Some(item_id.clone());
+        item_id
     }
 
     fn in_progress_response(&self) -> Value {
@@ -4167,8 +4331,32 @@ impl OpenAIResponsesClientEmitter {
 
     fn ensure_reasoning_item_started(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
         let mut out = self.ensure_started()?;
+        if self.text_item_started && !self.text_item_finished {
+            out.extend(self.finish_text_item()?);
+        }
+        if self.reasoning_item_started && self.reasoning_item_finished {
+            if let Some(prev_idx) = self.reasoning_output_index.take() {
+                if !self.reasoning_texts().is_empty() {
+                    self.completed_output_items
+                        .push((prev_idx, self.reasoning_item_value()));
+                }
+            }
+            self.reasoning_item_started = false;
+            self.reasoning_item_finished = false;
+            self.reasoning_part_started = false;
+            self.reasoning.clear();
+            self.reasoning_part.clear();
+            self.reasoning_summary_parts.clear();
+            self.reasoning_item_id = None;
+        }
         let output_index = self.ensure_reasoning_output_index();
-        let item_id = self.ensure_reasoning_item_id();
+        if self.reasoning_item_id.is_none() {
+            self.reasoning_item_id = Some(openai_responses_synthetic_reasoning_item_id(
+                self.response_id(),
+                output_index,
+            ));
+        }
+        let item_id = self.reasoning_item_id();
         if !self.reasoning_item_started {
             out.extend(self.encode_response_event(
                 "response.output_item.added",
@@ -4194,8 +4382,46 @@ impl OpenAIResponsesClientEmitter {
 
     fn ensure_text_item_started(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
         let mut out = self.ensure_started()?;
+        if self.reasoning_item_started && !self.reasoning_item_finished {
+            out.extend(self.finish_reasoning_item()?);
+        }
+        if self.text_item_started && self.text_item_finished {
+            if let Some(prev_idx) = self.message_output_index.take() {
+                self.completed_output_items.push((
+                    prev_idx,
+                    json!({
+                        "type": "message",
+                        "id": self.message_item_id(),
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{
+                            "type": "output_text",
+                            "text": self.text.as_str(),
+                            "annotations": self.annotations.as_slice(),
+                        }],
+                    }),
+                ));
+            }
+            self.text_item_started = false;
+            self.text_item_finished = false;
+            self.text_part_started = false;
+            self.text.clear();
+            self.annotations.clear();
+            self.message_item_id = None;
+        }
         let output_index = self.ensure_message_output_index();
-        let item_id = self.ensure_message_item_id();
+        if self.message_item_id.is_none() {
+            let ordinal = if self.completed_output_items.is_empty() {
+                0
+            } else {
+                output_index
+            };
+            self.message_item_id = Some(openai_responses_message_item_id(
+                self.response_id(),
+                ordinal,
+            ));
+        }
+        let item_id = self.message_item_id();
         if !self.text_item_started {
             out.extend(self.encode_response_event(
                 "response.output_item.added",
@@ -4276,9 +4502,10 @@ impl OpenAIResponsesClientEmitter {
     }
 
     fn finish_text_item(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
-        if !self.text_item_started {
+        if !self.text_item_started || self.text_item_finished {
             return Ok(Vec::new());
         }
+        self.text_item_finished = true;
         let item_id = self.message_item_id();
         let output_index = self.message_output_index.unwrap_or(0);
         let mut out = Vec::new();
@@ -4333,9 +4560,10 @@ impl OpenAIResponsesClientEmitter {
     }
 
     fn finish_reasoning_item(&mut self) -> Result<Vec<u8>, AiSurfaceFinalizeError> {
-        if !self.reasoning_item_started {
+        if !self.reasoning_item_started || self.reasoning_item_finished {
             return Ok(Vec::new());
         }
+        self.reasoning_item_finished = true;
         let output_index = self.reasoning_output_index.unwrap_or(0);
         let item_id = self.reasoning_item_id();
         let mut out = Vec::new();
@@ -4446,7 +4674,7 @@ impl OpenAIResponsesClientEmitter {
                         "item_id": item_id.clone(),
                         "call_id": call_id.clone(),
                         "name": name,
-                        "arguments": state.arguments.as_str(),
+                        "arguments": state.completed_arguments(),
                     }),
                 )?);
             }
@@ -4556,7 +4784,7 @@ impl OpenAIResponsesClientEmitter {
         status: &str,
         incomplete_reason: Option<&str>,
     ) -> Value {
-        let mut ordered_output = Vec::new();
+        let mut ordered_output = self.completed_output_items.clone();
         if !self.reasoning_texts().is_empty() {
             ordered_output.push((
                 self.reasoning_output_index.unwrap_or(0),
@@ -4796,9 +5024,15 @@ impl OpenAIResponsesClientEmitter {
                 out.extend(self.encode_reasoning_text_delta(&text)?);
                 Ok(out)
             }
-            CanonicalStreamEvent::ClaudeCitation { .. } => Err(AiSurfaceFinalizeError::new(
-                "native Claude citation locations and sealed pointers cannot be represented in Responses annotations",
-            )),
+            CanonicalStreamEvent::ClaudeCitation { .. } => {
+                if self.strict_format_conversion {
+                    Err(AiSurfaceFinalizeError::new(
+                        "native Claude citation locations and sealed pointers cannot be represented in Responses annotations",
+                    ))
+                } else {
+                    Ok(Vec::new())
+                }
+            }
             CanonicalStreamEvent::Citations(citations) => {
                 let annotations = canonical_citations_to_openai_annotations(&citations);
                 if annotations.iter().any(|annotation| !crate::formats::shared::citations::openai_url_annotation_has_span(annotation, None)) {
@@ -4954,9 +5188,29 @@ impl OpenAIResponsesClientEmitter {
                 name,
             } => {
                 let mut out = self.ensure_started()?;
+                if self.reasoning_item_started && !self.reasoning_item_finished {
+                    out.extend(self.finish_reasoning_item()?);
+                }
+                if self.text_item_started && !self.text_item_finished {
+                    out.extend(self.finish_text_item()?);
+                }
+                if self
+                    .tool_calls
+                    .get(&index)
+                    .is_some_and(|state| state.item_started)
+                {
+                    let state = self.tool_calls.entry(index).or_default();
+                    if state.call_id.is_empty() && !call_id.is_empty() {
+                        state.call_id = call_id;
+                    }
+                    if state.name.is_empty() && !name.is_empty() {
+                        state.name = name;
+                    }
+                    return Ok(out);
+                }
                 let output_index = self.ensure_tool_output_index(index);
                 let response_id = self.response_id().to_string();
-                let item_id = self.tool_call_item_id(index);
+                let item_id = self.ensure_tool_call_item_id(index);
                 let namespaced_tool = self.namespace_tool_aliases.responses_name(&name);
                 let emitted_name = namespaced_tool
                     .map(|(_, child_name)| child_name.to_string())
@@ -4971,6 +5225,7 @@ impl OpenAIResponsesClientEmitter {
                 state.namespace = emitted_namespace;
                 state.web_search = web_search;
                 state.wrapped_custom = self.namespace_tool_aliases.is_wrapped_custom(&name);
+                state.item_started = true;
                 let item = if state.web_search {
                     json!({
                         "type": "web_search_call",
@@ -5062,6 +5317,30 @@ impl OpenAIResponsesClientEmitter {
                 let mut out = self.ensure_started()?;
                 let output_index = self.ensure_tool_output_index(index);
                 let response_id = self.response_id().to_string();
+                let item_id = self.ensure_tool_call_item_id(index);
+                let needs_added = !self
+                    .tool_calls
+                    .get(&index)
+                    .is_some_and(|state| state.item_started);
+                if needs_added {
+                    let state = self.tool_calls.entry(index).or_default();
+                    let call_id = if state.call_id.is_empty() {
+                        build_generated_tool_call_id(index)
+                    } else {
+                        state.call_id.clone()
+                    };
+                    state.item_started = true;
+                    let item = state.call_item(&item_id, &call_id, false);
+                    out.extend(self.encode_response_event(
+                        "response.output_item.added",
+                        json!({
+                            "type": "response.output_item.added",
+                            "response_id": response_id,
+                            "output_index": output_index,
+                            "item": item,
+                        }),
+                    )?);
+                }
                 let state = self.tool_calls.entry(index).or_default();
                 state.arguments.push_str(&arguments);
                 if state.wrapped_custom {
@@ -5075,7 +5354,6 @@ impl OpenAIResponsesClientEmitter {
                     } else {
                         state.call_id.clone()
                     };
-                    let item_id = self.tool_call_item_id(index);
                     out.extend(self.encode_response_event("response.custom_tool_call_input.delta", json!({
                         "type":"response.custom_tool_call_input.delta", "response_id":response_id,
                         "output_index":output_index, "item_id":item_id, "call_id":call_id, "delta":text,
@@ -5090,7 +5368,6 @@ impl OpenAIResponsesClientEmitter {
                 } else {
                     state.call_id.clone()
                 };
-                let item_id = self.tool_call_item_id(index);
                 out.extend(self.encode_response_event(
                     "response.function_call_arguments.delta",
                     json!({
@@ -5270,7 +5547,24 @@ impl OpenAIResponsesClientEmitter {
                 } else {
                     openai_stream_terminal_error_body(&payload).unwrap_or(payload)
                 };
-                if payload.get("type").is_none() {
+                if event == "response.failed" && payload.get("response").is_none() {
+                    let error = payload
+                        .get("error")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type": "server_error", "message": "Upstream stream failed"}));
+                    payload = json!({
+                        "type": "response.failed",
+                        "error": error.clone(),
+                        "response": {
+                            "id": self.response_id(),
+                            "object": "response",
+                            "status": "failed",
+                            "model": self.model(),
+                            "error": error,
+                            "output": [],
+                        },
+                    });
+                } else if payload.get("type").is_none() {
                     if let Some(object) = payload.as_object_mut() {
                         object.insert("type".to_string(), Value::String(event.clone()));
                     }
@@ -5328,7 +5622,15 @@ impl OpenAIResponsesClientEmitter {
             "response.failed",
             json!({
                 "type": "response.failed",
-                "error": error,
+                "error": error.clone(),
+                "response": {
+                    "id": self.response_id(),
+                    "object": "response",
+                    "status": "failed",
+                    "model": self.model(),
+                    "error": error,
+                    "output": [],
+                },
             }),
         )
     }

@@ -3,7 +3,7 @@ use serde_json::{json, Map, Value};
 use crate::{
     formats::{context::FormatContext, openai::namespace::NamespaceToolAliases},
     protocol::canonical::{
-        canonical_extension_object_mut, canonical_message_to_openai_chat_messages,
+        canonical_extension_object_mut, canonical_message_to_openai_chat_messages_with_order,
         canonical_response_format_to_openai, canonical_tool_choice_to_openai,
         canonical_tool_is_openai_custom, canonical_tool_to_openai, is_claude_tool_result,
         is_openai_custom_tool_call, namespace_extension_object, openai_content_text,
@@ -310,14 +310,43 @@ fn to_raw_with_namespace_aliases(
             }));
         }
     }
+    let mut preceding_has_tool_calls = false;
     for message in &canonical.messages {
         let mut message = message.clone();
         rewrite_namespaced_tool_uses_for_openai_chat(&mut message, namespace_tool_aliases);
-        messages.extend(canonical_message_to_openai_chat_messages(&message)?);
+        let emitted = canonical_message_to_openai_chat_messages_with_order(
+            &message,
+            preceding_has_tool_calls,
+        )?;
+        preceding_has_tool_calls = message.role == CanonicalRole::Assistant
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, CanonicalContentBlock::ToolUse { .. }));
+        messages.extend(emitted);
     }
     output.insert("messages".to_string(), Value::Array(messages));
 
     write_openai_generation_config(&mut output, &canonical.generation);
+    if crate::protocol::canonical::is_claude_messages_request(&canonical.extensions) {
+        output.remove("top_k");
+        let base_model = canonical
+            .model
+            .trim()
+            .rsplit('/')
+            .next()
+            .unwrap_or(canonical.model.as_str())
+            .to_ascii_lowercase();
+        if base_model.starts_with("gpt-5")
+            || base_model.starts_with("gpt-6")
+            || base_model.starts_with("o1")
+            || base_model.starts_with("o3")
+            || base_model.starts_with("o4")
+        {
+            output.remove("temperature");
+            output.remove("top_p");
+        }
+    }
     if !canonical.tools.is_empty() {
         let mut tools = Vec::new();
         for (tool_index, tool) in canonical.tools.iter().enumerate() {

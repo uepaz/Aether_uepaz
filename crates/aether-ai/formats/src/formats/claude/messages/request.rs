@@ -139,12 +139,74 @@ fn to_raw_with_history_policy(
     let canonical = prepared.as_ref();
     let mut output = Map::new();
     output.insert("model".to_string(), Value::String(mapped_model.to_string()));
+    let is_native_claude =
+        crate::protocol::canonical::is_claude_messages_request(&canonical.extensions);
+    let is_gemini_source = canonical.extensions.contains_key("gemini")
+        || canonical.messages.iter().any(|message| {
+            message.extensions.contains_key("gemini")
+                || message.content.iter().any(|block| match block {
+                    CanonicalContentBlock::Thinking { extensions, .. }
+                    | CanonicalContentBlock::ToolUse { extensions, .. }
+                    | CanonicalContentBlock::ToolResult { extensions, .. } => {
+                        extensions.contains_key("gemini")
+                            || crate::protocol::canonical::is_gemini_tool_result(extensions)
+                    }
+                    _ => false,
+                })
+        });
+    let mut leading_system_texts = Vec::new();
+    let mut remaining_messages_start = 0usize;
+    if !is_native_claude
+        && canonical.instructions.is_empty()
+        && canonical
+            .system
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+    {
+        while let Some(message) = canonical.messages.get(remaining_messages_start) {
+            if !matches!(
+                message.role,
+                crate::protocol::canonical::CanonicalRole::System
+                    | crate::protocol::canonical::CanonicalRole::Developer
+            ) {
+                break;
+            }
+            let text = message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    CanonicalContentBlock::Text { text, .. } if !text.trim().is_empty() => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !text.is_empty() {
+                leading_system_texts.push(text);
+            }
+            remaining_messages_start += 1;
+        }
+    }
     output.insert(
         "messages".to_string(),
         Value::Array({
-            let messages =
-                compact_canonical_claude_messages(canonical_messages_to_claude(canonical)?);
-            let repaired = compact_canonical_claude_messages(pair_tool_history(messages.clone()));
+            let messages_slice = if remaining_messages_start > 0 {
+                let mut trimmed = canonical.clone();
+                trimmed.messages = canonical.messages[remaining_messages_start..].to_vec();
+                canonical_messages_to_claude(&trimmed)?
+            } else {
+                canonical_messages_to_claude(canonical)?
+            };
+            let mut messages = messages_slice;
+            if !is_native_claude && !is_gemini_source {
+                strip_unsigned_foreign_thinking_blocks(&mut messages);
+            }
+            let messages = compact_canonical_claude_messages(messages);
+            let repaired = compact_canonical_claude_messages(pair_tool_history(
+                messages.clone(),
+                !is_gemini_source,
+            ));
             if !repair_history && repaired != messages {
                 return None;
             }
@@ -163,15 +225,25 @@ fn to_raw_with_history_policy(
         .filter(|value| !value.trim().is_empty())
     {
         output.insert("system".to_string(), Value::String(system.clone()));
+    } else if !leading_system_texts.is_empty() {
+        output.insert(
+            "system".to_string(),
+            Value::String(leading_system_texts.join("\n\n")),
+        );
     }
     if upstream_is_stream {
         output.insert("stream".to_string(), Value::Bool(true));
     }
     if let Some(stop_sequences) = &canonical.generation.stop_sequences {
-        output.insert(
-            "stop_sequences".to_string(),
-            Value::Array(stop_sequences.iter().cloned().map(Value::String).collect()),
-        );
+        let filtered: Vec<Value> = stop_sequences
+            .iter()
+            .filter(|seq| !seq.trim().is_empty())
+            .cloned()
+            .map(Value::String)
+            .collect();
+        if !filtered.is_empty() {
+            output.insert("stop_sequences".to_string(), Value::Array(filtered));
+        }
     }
     let mut tools = canonical_tools_to_claude(canonical);
     for tool in &mut tools {
@@ -219,7 +291,15 @@ fn to_raw_with_history_policy(
         output.insert("tool_choice".to_string(), json!({"type": "none"}));
     }
     if let Some(metadata) = canonical.metadata.clone() {
-        output.insert("metadata".to_string(), metadata);
+        if crate::protocol::canonical::is_claude_messages_request(&canonical.extensions) {
+            output.insert("metadata".to_string(), metadata);
+        } else if let Some(user_id) = metadata
+            .get("user_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        {
+            output.insert("metadata".to_string(), json!({"user_id": user_id}));
+        }
     }
     let mut output_config = canonical
         .extensions
@@ -228,6 +308,11 @@ fn to_raw_with_history_policy(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let forced_tool_choice = output
+        .get("tool_choice")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| matches!(kind, "any" | "tool"));
     let mut thinking_enabled = false;
     if let Some(thinking) = canonical.thinking.as_ref() {
         let openai_effort = canonical_openai_reasoning_effort(thinking);
@@ -240,7 +325,8 @@ fn to_raw_with_history_policy(
             mapped_model
         };
         let uses_adaptive = claude_model_uses_adaptive_effort(target_model);
-        let disabled = openai_effort == Some("none")
+        let disabled = forced_tool_choice
+            || openai_effort == Some("none")
             || (!thinking.enabled && budget_tokens.is_none_or(|budget| budget == 0));
         if disabled {
             output.insert("thinking".to_string(), json!({"type": "disabled"}));
@@ -255,8 +341,13 @@ fn to_raw_with_history_policy(
                     .generation
                     .max_tokens
                     .unwrap_or_else(|| 8192.max(requested_budget.saturating_add(1024)));
-                if max_tokens > 2048 {
-                    let budget = requested_budget.min(max_tokens - 1024);
+                if max_tokens > 1024 {
+                    let budget_cap = if max_tokens > 2048 {
+                        max_tokens - 1024
+                    } else {
+                        1024
+                    };
+                    let budget = requested_budget.min(budget_cap);
                     output.insert("max_tokens".to_string(), Value::from(max_tokens));
                     output.insert(
                         "thinking".to_string(),
@@ -269,7 +360,7 @@ fn to_raw_with_history_policy(
                 }
             }
         }
-        if let Some(output_effort) = thinking_enabled
+        if let Some(output_effort) = (thinking_enabled && claude_model_supports_output_effort(target_model))
             .then_some(openai_effort)
             .flatten()
             .and_then(map_openai_reasoning_effort_to_claude_output)
@@ -290,20 +381,45 @@ fn to_raw_with_history_policy(
             output.insert("top_k".to_string(), Value::from(top_k));
         }
     }
-    if let Some(format) = canonical
-        .response_format
-        .as_ref()
-        .filter(|format| format.format_type == "json_schema")
-    {
-        if let Some(schema) = format
-            .json_schema
-            .as_ref()
-            .map(|schema| schema.get("schema").unwrap_or(schema))
-        {
-            output_config.insert(
-                "format".to_string(),
-                json!({"type": "json_schema", "schema": schema}),
-            );
+    if let Some(format) = canonical.response_format.as_ref() {
+        if format.format_type == "json_schema" {
+            if let Some(schema) = format
+                .json_schema
+                .as_ref()
+                .map(|schema| schema.get("schema").unwrap_or(schema))
+            {
+                output_config.insert(
+                    "format".to_string(),
+                    json!({"type": "json_schema", "schema": schema}),
+                );
+            }
+        } else if format.format_type == "json_object" {
+            let instruction = "Respond with a valid JSON object only.";
+            match output.get_mut("system") {
+                Some(Value::String(existing)) => {
+                    if !existing.to_ascii_lowercase().contains("json") {
+                        existing.push_str("\n\n");
+                        existing.push_str(instruction);
+                    }
+                }
+                Some(Value::Array(blocks)) => {
+                    let mentions_json = blocks.iter().any(|block| {
+                        block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| text.to_ascii_lowercase().contains("json"))
+                    });
+                    if !mentions_json {
+                        blocks.push(json!({"type": "text", "text": instruction}));
+                    }
+                }
+                _ => {
+                    output.insert(
+                        "system".to_string(),
+                        Value::String(instruction.to_string()),
+                    );
+                }
+            }
         }
     }
     if !output_config.is_empty() {
@@ -316,8 +432,44 @@ fn to_raw_with_history_policy(
     Some(Value::Object(output))
 }
 
+fn claude_model_supports_output_effort(model: &str) -> bool {
+    let base = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    !(base.starts_with("claude-3") || base.starts_with("claude-2") || base.starts_with("claude-instant"))
+}
+
+// Strip unsigned thinking blocks originating from non-Claude APIs (OpenAI Chat
+// reasoning_content, Responses reasoning, etc.) because Anthropic rejects any
+// thinking block without a valid Anthropic cryptographic signature.
+fn strip_unsigned_foreign_thinking_blocks(messages: &mut Vec<Value>) {
+    messages.retain_mut(|message| {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            return true;
+        }
+        let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        blocks.retain(|block| {
+            let Some(obj) = block.as_object() else {
+                return true;
+            };
+            if obj.get("type").and_then(Value::as_str) != Some("thinking") {
+                return true;
+            }
+            obj.get("signature")
+                .and_then(Value::as_str)
+                .is_some_and(|sig| !sig.trim().is_empty())
+        });
+        !blocks.is_empty()
+    });
+}
+
 // Only outbound history is repaired: these calls belong to previous turns, not a live stream.
-fn pair_tool_history(messages: Vec<Value>) -> Vec<Value> {
+fn pair_tool_history(messages: Vec<Value>, reorder_calls_last: bool) -> Vec<Value> {
     if !messages
         .iter()
         .filter_map(|message| message.get("content").and_then(Value::as_array))
@@ -371,6 +523,9 @@ fn pair_tool_history(messages: Vec<Value>) -> Vec<Value> {
             if removed && blocks.is_empty() {
                 continue;
             }
+            if reorder_calls_last {
+                blocks = claude_assistant_blocks_calls_last(blocks);
+            }
             message["content"] = simplify_canonical_claude_content(blocks);
         } else {
             let mut answered = BTreeSet::new();
@@ -419,4 +574,46 @@ fn pair_tool_history(messages: Vec<Value>) -> Vec<Value> {
         out.push(json!({"role": "user", "content": pending.iter().map(|id| missing_result(id)).collect::<Vec<_>>()}));
     }
     out
+}
+
+// Magpie blocksCallsLast: non-thinking text blocks emitted after a tool_use
+// (for example from a Responses turn whose message item follows function_call)
+// are moved before the tool_use blocks; empty text blocks are dropped.
+fn claude_assistant_blocks_calls_last(blocks: Vec<Value>) -> Vec<Value> {
+    let mut head = Vec::new();
+    let mut calls = Vec::new();
+    let mut called = false;
+    let mut moved = false;
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use") => {
+                called = true;
+                calls.push(block);
+            }
+            _ if !called => {
+                head.push(block);
+            }
+            Some("thinking" | "redacted_thinking") => {
+                calls.push(block);
+            }
+            Some("text")
+                if block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.trim().is_empty()) =>
+            {
+                moved = true;
+            }
+            _ => {
+                moved = true;
+                head.push(block);
+            }
+        }
+    }
+    if !moved {
+        head.extend(calls);
+        return head;
+    }
+    head.extend(calls);
+    head
 }

@@ -65,9 +65,19 @@ pub fn sse_record_data_line(event: Option<&str>, data: &str) -> Vec<u8> {
     let mut line = b"data: ".to_vec();
     if let Ok(mut value) = serde_json::from_str::<Value>(data) {
         if let (Some(object), Some(event)) = (value.as_object_mut(), event) {
-            object
-                .entry("type")
-                .or_insert_with(|| Value::String(event.to_string()));
+            if event == "error"
+                && !object.contains_key("error")
+                && object.get("type").and_then(Value::as_str) != Some("error")
+            {
+                let flat_error = Value::Object(object.clone());
+                object.clear();
+                object.insert("type".to_string(), Value::String("error".to_string()));
+                object.insert("error".to_string(), flat_error);
+            } else {
+                object
+                    .entry("type")
+                    .or_insert_with(|| Value::String(event.to_string()));
+            }
         }
         line.extend(serde_json::to_vec(&value).expect("JSON value serialization cannot fail"));
     } else {
@@ -218,11 +228,10 @@ fn canonical_usage_from_openai_usage_with_format(
         .reasoning_tokens(usage)
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let total_tokens = usage.get("total_tokens").and_then(Value::as_u64).unwrap_or(
-        input_tokens
-            .saturating_add(output_tokens)
-            .saturating_add(reasoning_tokens),
-    );
+    let total_tokens = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
     if input.is_none() && total_tokens > output_tokens {
         input_tokens = total_tokens.saturating_sub(output_tokens);
     }
@@ -387,9 +396,7 @@ pub fn canonical_usage_from_claude_usage(value: Option<&Value>) -> Option<Canoni
         input_tokens,
         input_tokens_include_cache: false,
         output_tokens,
-        total_tokens: input_tokens
-            .saturating_add(output_tokens)
-            .saturating_add(reasoning_tokens),
+        total_tokens: input_tokens.saturating_add(output_tokens),
         cache_creation_tokens,
         cache_creation_ephemeral_5m_tokens,
         cache_creation_ephemeral_1h_tokens,
@@ -532,7 +539,6 @@ pub fn build_openai_chat_chunk(
     finish_reason: Option<&str>,
 ) -> Value {
     let mut delta = Map::new();
-    delta.insert("role".to_string(), Value::String("assistant".to_string()));
     if !text.is_empty() {
         delta.insert("content".to_string(), Value::String(text));
     } else if tool_calls.is_none() {
@@ -545,6 +551,7 @@ pub fn build_openai_chat_chunk(
     json!({
         "id": id,
         "object": "chat.completion.chunk",
+        "created": crate::formats::openai::responses::response::openai_responses_current_timestamp(),
         "model": model,
         "choices": [{
             "index": 0,
@@ -558,6 +565,7 @@ pub fn build_openai_chat_role_chunk(id: &str, model: &str) -> Value {
     json!({
         "id": id,
         "object": "chat.completion.chunk",
+        "created": crate::formats::openai::responses::response::openai_responses_current_timestamp(),
         "model": model,
         "choices": [{
             "index": 0,
@@ -573,6 +581,7 @@ pub fn build_openai_chat_finish_chunk(id: &str, model: &str, finish_reason: Opti
     json!({
         "id": id,
         "object": "chat.completion.chunk",
+        "created": crate::formats::openai::responses::response::openai_responses_current_timestamp(),
         "model": model,
         "choices": [{
             "index": 0,

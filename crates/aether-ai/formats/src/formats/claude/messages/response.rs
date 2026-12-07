@@ -116,6 +116,7 @@ pub fn to_raw(canonical: &CanonicalResponse) -> Value {
         "model": canonical.model,
         "content": content,
         "stop_reason": canonical_stop_reason_to_claude(canonical.stop_reason.as_ref()),
+        "stop_sequence": Value::Null,
         "usage": canonical.usage.as_ref().map(canonical_usage_to_claude).unwrap_or_else(|| json!({
             "input_tokens": 0,
             "output_tokens": 0,

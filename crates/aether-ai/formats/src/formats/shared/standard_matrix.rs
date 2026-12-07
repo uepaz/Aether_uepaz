@@ -223,6 +223,30 @@ pub fn build_standard_request_body_with_model_directives_and_request_headers_and
         &mut provider_request_body,
         provider_api_format,
     );
+    if provider_api_format == "claude:messages" {
+        if let Some(obj) = provider_request_body.as_object_mut() {
+            let has_tools = obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty());
+            if !has_tools {
+                obj.remove("tool_choice");
+            }
+        }
+    }
+    if !strict_format_conversion
+        && aether_ai_formats::normalize_api_format_alias(client_api_format)
+            != aether_ai_formats::normalize_api_format_alias(provider_api_format)
+    {
+        if provider_api_format == "openai:chat" {
+            pair_outbound_chat_tool_messages(&mut provider_request_body);
+        } else if matches!(
+            provider_api_format,
+            "openai:responses" | "openai:responses:compact"
+        ) {
+            pair_outbound_responses_tool_items(&mut provider_request_body);
+        }
+    }
     let require_body_stream_field = body_json
         .as_object()
         .is_some_and(|object| object.contains_key("stream"))
@@ -409,10 +433,21 @@ pub fn build_standard_request_body_from_canonical_with_model_directives(
         &mut provider_request_body,
         provider_api_format,
     );
+    if provider_api_format == "claude:messages" {
+        if let Some(obj) = provider_request_body.as_object_mut() {
+            let has_tools = obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty());
+            if !has_tools {
+                obj.remove("tool_choice");
+            }
+        }
+    }
     Some(provider_request_body)
 }
 
-fn strip_openai_responses_input_content_cache_control(
+pub(super) fn strip_openai_responses_input_content_cache_control(
     provider_request_body: &mut Value,
     provider_api_format: &str,
 ) {
@@ -2557,4 +2592,855 @@ mod tests {
         assert!(converted.get("stop").is_none());
         assert!(converted.get("metadata").is_none());
     }
+
+    #[test]
+    fn duplex_claude_to_responses_handles_model_gating_mixed_tool_results_and_file_url() {
+        let request = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "system": [{"type": "text", "text": "Be concise", "cache_control": {"type": "ephemeral"}}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "check", "cache_control": {"type": "ephemeral"}}]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "fetch", "input": {"url": "https://a.test"}}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "lead text"},
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                        {"type": "text", "text": "ok"},
+                        {"type": "document", "source": {"type": "url", "url": "https://a.test/doc.pdf"}}
+                    ]}
+                ]}
+            ],
+            "tools": [{"name": "fetch", "description": "Fetch URL", "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}}}]
+        });
+
+        let gpt4o = build_standard_request_body(
+            &request,
+            "claude:messages",
+            "gpt-4o",
+            "openai",
+            "openai:responses",
+            "/v1/messages",
+            true,
+            None,
+            None,
+        )
+        .expect("claude -> gpt-4o responses");
+        assert!(gpt4o.get("reasoning").is_none());
+        assert!(gpt4o.get("include").is_none());
+        assert!(gpt4o.get("text").is_none());
+        assert_eq!(gpt4o["temperature"], 0.7);
+        assert_eq!(gpt4o["top_p"], 0.9);
+        assert!(!gpt4o["input"].to_string().contains("cache_control"));
+        let input = gpt4o["input"].as_array().expect("input array");
+        let fco_idx = input
+            .iter()
+            .position(|item| item["type"] == "function_call_output")
+            .expect("function_call_output");
+        let trailing_user_idx = input
+            .iter()
+            .rposition(|item| item["type"] == "message" && item["role"] == "user")
+            .expect("trailing user message");
+        assert!(
+            fco_idx < trailing_user_idx,
+            "function_call_output must precede deferred user text and media"
+        );
+        let trailing_str = input[trailing_user_idx].to_string();
+        assert!(trailing_str.contains("lead text"));
+        assert!(trailing_str.contains("\"file_url\":\"https://a.test/doc.pdf\""));
+
+        let mut thinking_req = request.clone();
+        thinking_req["thinking"] = json!({"type": "enabled", "budget_tokens": 12000});
+        let gpt5 = build_standard_request_body(
+            &thinking_req,
+            "claude:messages",
+            "gpt-5.4",
+            "openai",
+            "openai:responses",
+            "/v1/messages",
+            true,
+            None,
+            None,
+        )
+        .expect("claude -> gpt-5.4 responses");
+        assert!(gpt5.get("temperature").is_none());
+        assert!(gpt5.get("top_p").is_none());
+        assert_eq!(gpt5["reasoning"]["effort"], "high");
+        assert_eq!(gpt5["text"]["verbosity"], "medium");
+        assert!(gpt5["include"]
+            .as_array()
+            .expect("include")
+            .iter()
+            .any(|v| v == "reasoning.encrypted_content"));
+
+        let mut disabled_thinking = request;
+        disabled_thinking["thinking"] = json!({"type": "disabled"});
+        let gpt5_no_think = build_standard_request_body(
+            &disabled_thinking,
+            "claude:messages",
+            "gpt-5.4",
+            "openai",
+            "openai:responses",
+            "/v1/messages",
+            true,
+            None,
+            None,
+        )
+        .expect("claude -> gpt-5.4 disabled thinking");
+        assert!(gpt5_no_think.get("reasoning").is_none());
+        assert!(gpt5_no_think.get("include").is_none());
+    }
+
+    #[test]
+    fn duplex_claude_to_chat_reorders_tool_results_after_assistant_tool_calls_and_sanitizes() {
+        let request = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 256,
+            "temperature": 0.5,
+            "top_p": 0.8,
+            "top_k": 40,
+            "stop_sequences": ["", "END", "S2", "S3", "S4", "S5"],
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "ping", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "afterwards"},
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "pong"}
+                ]}
+            ],
+            "tools": [{"name": "ping", "input_schema": {"type": "object", "properties": {}}}]
+        });
+
+        let chat = build_standard_request_body(
+            &request,
+            "claude:messages",
+            "gpt-5.4",
+            "openai",
+            "openai:chat",
+            "/v1/messages",
+            false,
+            None,
+            None,
+        )
+        .expect("claude -> gpt-5.4 chat");
+        assert!(chat.get("top_k").is_none());
+        assert!(chat.get("temperature").is_none());
+        assert!(chat.get("top_p").is_none());
+        assert_eq!(chat["stop"], json!(["END", "S2", "S3", "S4"]));
+        let msgs = chat["messages"].as_array().expect("messages");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "toolu_1");
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"], "afterwards");
+    }
+
+    #[test]
+    fn duplex_responses_and_chat_to_claude_sanitize_metadata_thinking_system_and_tools() {
+        let responses_req = json!({
+            "model": "gpt-5.4",
+            "max_output_tokens": 1500,
+            "reasoning": {"effort": "high"},
+            "metadata": {"user_id": "u_42", "extra_key": "must_strip"},
+            "text": {"format": {"type": "json_object"}},
+            "parallel_tool_calls": false,
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Act as helper."}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "unsigned openai thought"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_image", "file_id": "file_abc123"}
+                ]}
+            ]
+        });
+
+        let claude = build_standard_request_body(
+            &responses_req,
+            "openai:responses",
+            "claude-3-5-sonnet-20241022",
+            "anthropic",
+            "claude:messages",
+            "/v1/responses",
+            true,
+            None,
+            None,
+        )
+        .expect("responses -> claude");
+        assert!(claude.get("tool_choice").is_none());
+        assert_eq!(claude["metadata"], json!({"user_id": "u_42"}));
+        assert_eq!(claude["thinking"]["type"], "enabled");
+        assert_eq!(claude["thinking"]["budget_tokens"], 1024);
+        assert!(claude
+            .get("output_config")
+            .and_then(|v| v.get("effort"))
+            .is_none());
+        let sys = claude["system"].to_string();
+        assert!(sys.contains("Act as helper."));
+        assert!(sys.to_ascii_lowercase().contains("json"));
+        let msgs_str = claude["messages"].to_string();
+        assert!(!msgs_str.contains("unsigned openai thought"));
+        assert!(msgs_str.contains("[Image: file_abc123]"));
+
+        // Forced tool_choice disables thinking on Claude
+        let forced_req = json!({
+            "model": "gpt-5.4",
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "call it"}],
+            "tools": [{"type": "function", "function": {"name": "go", "parameters": {"type": "object", "properties": {}}}}],
+            "tool_choice": "required"
+        });
+        let claude_forced = build_standard_request_body(
+            &forced_req,
+            "openai:chat",
+            "claude-sonnet-4-5",
+            "anthropic",
+            "claude:messages",
+            "/v1/chat/completions",
+            false,
+            None,
+            None,
+        )
+        .expect("chat forced tool -> claude");
+        assert_eq!(claude_forced["thinking"]["type"], "disabled");
+        assert_eq!(claude_forced["tool_choice"]["type"], "any");
+    }
+
+    #[test]
+    fn duplex_streaming_sse_fixes_all_four_directions() {
+        use crate::formats::shared::sse_framing::parse_sse_events;
+        use crate::formats::shared::stream_core::StreamingStandardFormatMatrix;
+
+        // 1. Claude -> Responses: zero-arg tool_use emits "{}" and error wraps response.failed
+        let ctx = json!({"provider_api_format": "claude:messages", "client_api_format": "openai:responses"});
+        let mut matrix = StreamingStandardFormatMatrix::default();
+        let mut out = Vec::new();
+        for (ev, data) in [
+            ("message_start", json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":10,"output_tokens":0}}})),
+            ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_0","name":"ping","input":{}}})),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}})),
+            ("message_stop", json!({"type":"message_stop"})),
+        ] {
+            out.extend(matrix.transform_event(&ctx, Some(ev), &data.to_string()).unwrap());
+        }
+        out.extend(matrix.finish(&ctx).unwrap());
+        let events: Vec<Value> = parse_sse_events(&out)
+            .unwrap()
+            .into_iter()
+            .map(|r| serde_json::from_str(&r.data).unwrap())
+            .collect();
+        let args_done = events
+            .iter()
+            .find(|e| e["type"] == "response.function_call_arguments.done")
+            .expect("args done");
+        assert_eq!(args_done["arguments"], "{}");
+        let completed = events
+            .iter()
+            .find(|e| e["type"] == "response.completed")
+            .expect("completed");
+        assert_eq!(completed["response"]["output"][0]["arguments"], "{}");
+
+        // 2. Claude -> Chat: role only on first chunk, no trailing \n\n on ReasoningSummaryDone, zero-arg tool "{}"
+        let ctx_chat = json!({"provider_api_format": "claude:messages", "client_api_format": "openai:chat"});
+        let mut matrix_chat = StreamingStandardFormatMatrix::default();
+        let mut out_chat = Vec::new();
+        for (ev, data) in [
+            ("message_start", json!({"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":10,"output_tokens":0}}})),
+            ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}})),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            ("content_block_start", json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}})),
+            ("content_block_stop", json!({"type":"content_block_stop","index":1})),
+            ("content_block_start", json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_z","name":"ping","input":{}}})),
+            ("content_block_stop", json!({"type":"content_block_stop","index":2})),
+            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}})),
+            ("message_stop", json!({"type":"message_stop"})),
+        ] {
+            out_chat.extend(matrix_chat.transform_event(&ctx_chat, Some(ev), &data.to_string()).unwrap());
+        }
+        out_chat.extend(matrix_chat.finish(&ctx_chat).unwrap());
+        let chat_chunks: Vec<Value> = parse_sse_events(&out_chat)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.data != "[DONE]")
+            .map(|r| serde_json::from_str(&r.data).unwrap())
+            .collect();
+        let role_count = chat_chunks
+            .iter()
+            .filter(|c| c["choices"][0]["delta"].get("role").is_some())
+            .count();
+        assert_eq!(role_count, 1, "role: assistant must appear only on the first chunk");
+        let reasoning_joined: String = chat_chunks
+            .iter()
+            .filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str())
+            .collect();
+        assert_eq!(reasoning_joined, "step 1", "no trailing \\n\\n after reasoning");
+        assert!(chat_chunks.iter().any(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == "{}"));
+        assert!(chat_chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "tool_calls"));
+
+        // 3. Responses -> Claude: item.id + call_id dual key, no .done args duplication, tool_use stop_reason
+        let ctx_rc = json!({"provider_api_format": "openai:responses", "client_api_format": "claude:messages"});
+        let mut matrix_rc = StreamingStandardFormatMatrix::default();
+        let mut out_rc = Vec::new();
+        for (ev, data) in [
+            ("response.created", json!({"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4","status":"in_progress","output":[]}})),
+            ("response.output_item.added", json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_item_1","type":"function_call","call_id":"call_abc","name":"lookup","arguments":"","status":"in_progress"}})),
+            ("response.function_call_arguments.delta", json!({"type":"response.function_call_arguments.delta","item_id":"fc_item_1","delta":"{\"q\":\"rs\"}"})),
+            ("response.function_call_arguments.done", json!({"type":"response.function_call_arguments.done","item_id":"fc_item_1","arguments":"{\"q\":\"rs\",\"extra\":1}"})),
+            ("response.completed", json!({"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.4","status":"completed","output":[{"id":"fc_item_1","type":"function_call","call_id":"call_abc","name":"lookup","arguments":"{\"q\":\"rs\"}"}],"usage":{"input_tokens":10,"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2}}}})),
+        ] {
+            out_rc.extend(matrix_rc.transform_event(&ctx_rc, Some(ev), &data.to_string()).unwrap());
+        }
+        out_rc.extend(matrix_rc.finish(&ctx_rc).unwrap());
+        let claude_events: Vec<Value> = parse_sse_events(&out_rc)
+            .unwrap()
+            .into_iter()
+            .map(|r| serde_json::from_str(&r.data).unwrap())
+            .collect();
+        let partial_json: String = claude_events
+            .iter()
+            .filter_map(|e| e["delta"]["partial_json"].as_str())
+            .collect();
+        assert_eq!(partial_json, "{\"q\":\"rs\"}", "must not concatenate .done args onto streamed deltas");
+        let msg_delta = claude_events
+            .iter()
+            .find(|e| e["type"] == "message_delta")
+            .expect("message_delta");
+        assert_eq!(msg_delta["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[test]
+    fn duplex_sync_response_and_sync_to_stream_fixes() {
+        use crate::formats::registry::{convert_response, FormatContext};
+        use crate::formats::shared::sync_to_stream::maybe_bridge_standard_sync_json_to_stream;
+
+        // 1. Claude refusal -> Responses incomplete content_filter + sync_to_stream
+        let claude_refusal = json!({
+            "id": "msg_ref_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [{"type": "text", "text": "Cannot assist."}],
+            "stop_reason": "refusal",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 10, "output_tokens": 4}
+        });
+        let resp = convert_response(
+            "claude:messages",
+            "openai:responses",
+            &claude_refusal,
+            &FormatContext::default(),
+        )
+        .expect("claude refusal -> responses");
+        assert_eq!(resp["status"], "incomplete");
+        assert_eq!(resp["incomplete_details"]["reason"], "content_filter");
+        let bridged = maybe_bridge_standard_sync_json_to_stream(
+            &claude_refusal,
+            "claude:messages",
+            "openai:responses",
+            None,
+        )
+        .unwrap()
+        .expect("bridged");
+        assert_eq!(
+            bridged.terminal_summary.as_ref().and_then(|s| s.finish_reason.as_deref()),
+            Some("content_filter")
+        );
+
+        // 2. Responses empty reasoning (summary: []) passes strict conversion to Claude
+        let resp_empty_reasoning = json!({
+            "id": "resp_r_1",
+            "object": "response",
+            "status": "completed",
+            "model": "gpt-5.4",
+            "output": [
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+                {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "42", "annotations": []}]}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+        });
+        let claude_out = convert_response(
+            "openai:responses",
+            "claude:messages",
+            &resp_empty_reasoning,
+            &FormatContext::default().with_strict_format_conversion(true),
+        )
+        .expect("empty reasoning should not fail strict conversion");
+        assert_eq!(claude_out["content"][0]["text"], "42");
+        assert_eq!(claude_out["stop_sequence"], Value::Null);
+
+        // 3. Responses incomplete with tool_use keeps max_tokens instead of tool_use
+        let resp_incomplete_tool = json!({
+            "id": "resp_inc_1",
+            "object": "response",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "model": "gpt-5.4",
+            "output": [{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "f", "arguments": "{}"}],
+            "usage": {"input_tokens": 10, "output_tokens": 100}
+        });
+        let claude_inc = convert_response(
+            "openai:responses",
+            "claude:messages",
+            &resp_incomplete_tool,
+            &FormatContext::default(),
+        )
+        .expect("incomplete responses -> claude");
+        assert_eq!(claude_inc["stop_reason"], "max_tokens");
+
+        // 4. Chat stop + tool_calls -> Claude stop_reason: tool_use
+        let chat_tool_stop = json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        });
+        let claude_from_chat = convert_response(
+            "openai:chat",
+            "claude:messages",
+            &chat_tool_stop,
+            &FormatContext::default(),
+        )
+        .expect("chat stop+tool_calls -> claude");
+        assert_eq!(claude_from_chat["stop_reason"], "tool_use");
+        assert_eq!(claude_from_chat["stop_sequence"], Value::Null);
+    }
+
+    #[test]
+    fn duplex_magpie_parity_tool_pairing_and_interleaved_stream_items() {
+        use crate::formats::shared::sse_framing::parse_sse_events;
+        use crate::formats::shared::stream_core::StreamingStandardFormatMatrix;
+
+        // 1. Claude -> Chat: unanswered tool_use gets synthetic tool message; orphan tool_result becomes user text
+        let broken_claude_req = json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 256,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_unanswered", "name": "lookup", "input": {}}
+                ]},
+                {"role": "user", "content": "never mind"},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_orphan", "content": "stale output"}
+                ]}
+            ]
+        });
+        let chat = build_standard_request_body(
+            &broken_claude_req,
+            "claude:messages",
+            "gpt-4o",
+            "openai",
+            "openai:chat",
+            "/v1/messages",
+            false,
+            None,
+            None,
+        )
+        .expect("broken claude -> chat repaired");
+        let msgs = chat["messages"].as_array().expect("messages");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "toolu_unanswered");
+        assert!(
+            msgs.iter().filter(|m| m["role"] == "tool").count() == 1,
+            "orphan tool_result must be converted to user text, not kept as role:tool"
+        );
+        assert!(msgs.last().unwrap().to_string().contains("stale output"));
+
+        // 2. Claude -> Responses: unanswered function_call gets synthetic output; orphan output becomes user message
+        let resp_req = build_standard_request_body(
+            &broken_claude_req,
+            "claude:messages",
+            "gpt-5.4",
+            "openai",
+            "openai:responses",
+            "/v1/messages",
+            true,
+            None,
+            None,
+        )
+        .expect("broken claude -> responses repaired");
+        let input = resp_req["input"].as_array().expect("input");
+        assert!(
+            input.iter().any(|it| it["type"] == "function_call_output" && it["call_id"] == "toolu_unanswered"),
+            "missing function_call_output must be synthesized"
+        );
+        assert!(
+            !input.iter().any(|it| it["type"] == "function_call_output" && it["call_id"] == "toolu_orphan"),
+            "orphan function_call_output must be converted to user message"
+        );
+
+        // 3. Claude -> Responses interleaved stream: thinking -> text -> tool_use -> text closes each item cleanly
+        let ctx_r = json!({"provider_api_format": "claude:messages", "client_api_format": "openai:responses"});
+        let mut matrix_r = StreamingStandardFormatMatrix::default();
+        let mut out_r = Vec::new();
+        for (ev, data) in [
+            ("message_start", json!({"type":"message_start","message":{"id":"msg_inter","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}})),
+            ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}})),
+            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
+            ("content_block_start", json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"first"}})),
+            ("content_block_stop", json!({"type":"content_block_stop","index":1})),
+            ("content_block_start", json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_i","name":"run","input":{}}})),
+            ("content_block_stop", json!({"type":"content_block_stop","index":2})),
+            ("content_block_start", json!({"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}})),
+            ("content_block_delta", json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"second"}})),
+            ("content_block_stop", json!({"type":"content_block_stop","index":3})),
+            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":9}})),
+            ("message_stop", json!({"type":"message_stop"})),
+        ] {
+            out_r.extend(matrix_r.transform_event(&ctx_r, Some(ev), &data.to_string()).unwrap());
+        }
+        out_r.extend(matrix_r.finish(&ctx_r).unwrap());
+        let evs: Vec<Value> = parse_sse_events(&out_r)
+            .unwrap()
+            .into_iter()
+            .map(|r| serde_json::from_str(&r.data).unwrap())
+            .collect();
+        let completed = evs
+            .iter()
+            .find(|e| e["type"] == "response.completed")
+            .expect("response.completed");
+        let output = completed["response"]["output"].as_array().expect("output");
+        assert_eq!(output.len(), 4, "reasoning + message1 + function_call + message2");
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[1]["type"], "message");
+        assert_eq!(output[1]["content"][0]["text"], "first");
+        assert_eq!(output[2]["type"], "function_call");
+        assert_eq!(output[3]["type"], "message");
+        assert_eq!(output[3]["content"][0]["text"], "second");
+
+        // 4. Responses failed -> Claude SSE emits event: error instead of silent empty success
+        let ctx_err = json!({"provider_api_format": "openai:responses", "client_api_format": "claude:messages"});
+        let mut matrix_err = StreamingStandardFormatMatrix::default();
+        let mut out_err = matrix_err
+            .transform_event(
+                &ctx_err,
+                Some("response.failed"),
+                &json!({"type":"response.failed","response":{"id":"resp_f","status":"failed","error":{"code":"server_error","message":"upstream boom"}}}).to_string(),
+            )
+            .unwrap();
+        out_err.extend(matrix_err.finish(&ctx_err).unwrap());
+        let err_sse = String::from_utf8(out_err).unwrap();
+        assert!(err_sse.contains("event: error\n"), "Claude client must receive event: error, got: {err_sse}");
+        assert!(err_sse.contains("upstream boom"));
+    }
+}
+
+/// Magpie `pairToolMessages` parity for outbound cross-format OpenAI Chat requests:
+/// - Ensures every `assistant.tool_calls` ID is immediately followed by its matching
+///   `role: "tool"` message (in call order), injecting a synthetic interruption message
+///   for any unanswered call.
+/// - Drops duplicate `role: "tool"` answers for the same `tool_call_id`.
+/// - Moves intervening `system`/`developer` messages after the tool responses.
+/// - Converts orphan `role: "tool"` messages into `role: "user"` text messages.
+fn pair_outbound_chat_tool_messages(body: &mut Value) {
+    let Some(messages_val) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_any_tool = messages_val.iter().any(|msg| {
+        msg.get("role").and_then(Value::as_str) == Some("tool")
+            || msg
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+    });
+    if !has_any_tool {
+        return;
+    }
+
+    let orig = std::mem::take(messages_val);
+    let mut out: Vec<Value> = Vec::with_capacity(orig.len());
+    let mut pending: Vec<String> = Vec::new();
+    let mut order: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut answered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut tools: Vec<Value> = Vec::new();
+    let mut held: Vec<Value> = Vec::new();
+
+    let flush_pending = |out: &mut Vec<Value>,
+                         pending: &mut Vec<String>,
+                         order: &mut std::collections::BTreeMap<String, usize>,
+                         answered: &mut std::collections::BTreeSet<String>,
+                         tools: &mut Vec<Value>,
+                         held: &mut Vec<Value>| {
+        if !tools.is_empty() {
+            tools.sort_by_key(|msg| {
+                msg.get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| order.get(id).copied())
+                    .unwrap_or(usize::MAX)
+            });
+            out.append(tools);
+        }
+        for id in pending.drain(..) {
+            if !answered.contains(&id) {
+                out.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": "[The result of this tool call is unavailable: the turn was interrupted.]",
+                }));
+            }
+        }
+        order.clear();
+        answered.clear();
+        out.append(held);
+    };
+
+    let push_tool_as_user = |out: &mut Vec<Value>, msg: &Value| {
+        let text = match msg.get("content") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+            Some(Value::Array(parts)) => {
+                let joined = parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if joined.trim().is_empty() {
+                    "Tool result received.".to_string()
+                } else {
+                    joined
+                }
+            }
+            _ => "Tool result received.".to_string(),
+        };
+        if let Some(last) = out.last_mut() {
+            if last.get("role").and_then(Value::as_str) == Some("user") {
+                if let Some(existing) = last.get("content").and_then(Value::as_str) {
+                    let combined = format!("{existing}\n\n{text}");
+                    last["content"] = Value::String(combined);
+                    return;
+                }
+            }
+        }
+        out.push(serde_json::json!({"role": "user", "content": text}));
+    };
+
+    for msg in orig {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+        match role {
+            "assistant" => {
+                let calls = msg
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .filter(|calls| !calls.is_empty());
+                if let Some(calls) = calls {
+                    flush_pending(
+                        &mut out,
+                        &mut pending,
+                        &mut order,
+                        &mut answered,
+                        &mut tools,
+                        &mut held,
+                    );
+                    for (idx, call) in calls.iter().enumerate() {
+                        if let Some(id) = call.get("id").and_then(Value::as_str) {
+                            pending.push(id.to_string());
+                            order.insert(id.to_string(), idx);
+                        }
+                    }
+                    out.push(msg);
+                } else {
+                    let is_empty_assistant = msg
+                        .get("content")
+                        .is_none_or(|c| c.is_null() || c.as_str().is_some_and(|s| s.trim().is_empty()))
+                        && msg.get("reasoning_content").is_none();
+                    if !pending.is_empty() && is_empty_assistant {
+                        continue;
+                    }
+                    flush_pending(
+                        &mut out,
+                        &mut pending,
+                        &mut order,
+                        &mut answered,
+                        &mut tools,
+                        &mut held,
+                    );
+                    out.push(msg);
+                }
+            }
+            "tool" => {
+                let id = msg
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if !order.contains_key(&id) {
+                    flush_pending(
+                        &mut out,
+                        &mut pending,
+                        &mut order,
+                        &mut answered,
+                        &mut tools,
+                        &mut held,
+                    );
+                    push_tool_as_user(&mut out, &msg);
+                    continue;
+                }
+                if answered.contains(&id) {
+                    continue;
+                }
+                answered.insert(id);
+                tools.push(msg);
+            }
+            "system" | "developer" => {
+                if !pending.is_empty() {
+                    held.push(msg);
+                    continue;
+                }
+                out.push(msg);
+            }
+            _ => {
+                flush_pending(
+                    &mut out,
+                    &mut pending,
+                    &mut order,
+                    &mut answered,
+                    &mut tools,
+                    &mut held,
+                );
+                out.push(msg);
+            }
+        }
+    }
+    flush_pending(
+        &mut out,
+        &mut pending,
+        &mut order,
+        &mut answered,
+        &mut tools,
+        &mut held,
+    );
+    *messages_val = out;
+}
+
+/// Magpie `pairToolItems` parity for outbound cross-format OpenAI Responses requests:
+/// - Synthesizes a missing `function_call_output` / `custom_tool_call_output` for any
+///   unanswered `function_call` / `custom_tool_call`.
+/// - When `previous_response_id` is absent, downgrades orphan tool outputs (whose
+///   `call_id` matches no preceding call) into `role: "user"` messages.
+fn pair_outbound_responses_tool_items(body: &mut Value) {
+    let has_prev = body
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.trim().is_empty());
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_any_tool = input.iter().any(|item| {
+        matches!(
+            item.get("type").and_then(Value::as_str),
+            Some(
+                "function_call"
+                    | "custom_tool_call"
+                    | "function_call_output"
+                    | "custom_tool_call_output"
+            )
+        )
+    });
+    if !has_any_tool {
+        return;
+    }
+
+    let orig = std::mem::take(input);
+    let mut answered_later: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut has_later_answer = vec![false; orig.len()];
+    for (idx, item) in orig.iter().enumerate().rev() {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
+        if call_id.is_empty() {
+            continue;
+        }
+        if matches!(kind, "function_call_output" | "custom_tool_call_output") {
+            answered_later.insert(call_id.to_string());
+        } else if matches!(kind, "function_call" | "custom_tool_call") {
+            has_later_answer[idx] = answered_later.contains(call_id);
+        }
+    }
+
+    let mut seen_calls: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_outputs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut pending_synthetic: Vec<(String, &'static str)> = Vec::new();
+    let mut out = Vec::with_capacity(orig.len());
+
+    let flush_synthetic = |out: &mut Vec<Value>, pending: &mut Vec<(String, &'static str)>| {
+        for (call_id, out_kind) in pending.drain(..) {
+            out.push(serde_json::json!({
+                "type": out_kind,
+                "call_id": call_id,
+                "output": "[The result of this tool call is unavailable: the turn was interrupted.]",
+            }));
+        }
+    };
+
+    for (idx, item) in orig.into_iter().enumerate() {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+
+        match kind.as_str() {
+            "function_call" | "custom_tool_call" => {
+                if !call_id.is_empty() {
+                    seen_calls.insert(call_id.clone());
+                    if !has_later_answer[idx] {
+                        let out_kind = if kind == "custom_tool_call" {
+                            "custom_tool_call_output"
+                        } else {
+                            "function_call_output"
+                        };
+                        pending_synthetic.push((call_id, out_kind));
+                    }
+                }
+                out.push(item);
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                if !call_id.is_empty() && seen_calls.contains(&call_id) {
+                    if seen_outputs.insert(call_id) {
+                        out.push(item);
+                    }
+                } else if has_prev {
+                    out.push(item);
+                } else {
+                    flush_synthetic(&mut out, &mut pending_synthetic);
+                    let text = match item.get("output") {
+                        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => "Tool result received.".to_string(),
+                    };
+                    out.push(serde_json::json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    }));
+                }
+            }
+            _ => {
+                flush_synthetic(&mut out, &mut pending_synthetic);
+                out.push(item);
+            }
+        }
+    }
+    flush_synthetic(&mut out, &mut pending_synthetic);
+    *input = out;
 }

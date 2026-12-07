@@ -250,7 +250,7 @@ pub fn to_raw(
     if let Some(metadata) = canonical.metadata.clone() {
         output.insert("metadata".to_string(), metadata);
     }
-    if let Some(text_config) = canonical_text_config_to_responses(canonical) {
+    if let Some(text_config) = canonical_text_config_to_responses(canonical, mapped_model) {
         output.insert("text".to_string(), text_config);
     }
     if !canonical.tools.is_empty() {
@@ -262,7 +262,7 @@ pub fn to_raw(
     if let Some(tool_choice) = canonical_tool_choice_to_responses_for_request(canonical) {
         output.insert("tool_choice".to_string(), tool_choice);
     }
-    if let Some(reasoning) = canonical_reasoning_config_to_responses(canonical) {
+    if let Some(reasoning) = canonical_reasoning_config_to_responses(canonical, mapped_model) {
         output.insert("reasoning".to_string(), reasoning);
     }
 
@@ -426,7 +426,12 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
             CanonicalRole::Developer => "developer",
         };
         let mut content = Vec::new();
+        let mut deferred_extra_user_content = Vec::new();
         let mut saw_tool_item = false;
+        let has_tool_result = message
+            .content
+            .iter()
+            .any(|block| matches!(block, CanonicalContentBlock::ToolResult { .. }));
         for block in &message.content {
             match block {
                 CanonicalContentBlock::ToolUse {
@@ -469,7 +474,9 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
                     extensions,
                     ..
                 } => {
-                    flush_responses_message(&mut input, role, &mut content, &message.extensions);
+                    if !has_tool_result {
+                        flush_responses_message(&mut input, role, &mut content, &message.extensions);
+                    }
                     saw_tool_item = true;
                     let (tool_output, extra_user_content) = responses_tool_result_payload(
                         output.as_ref(),
@@ -498,11 +505,7 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
                     item.extend(extension_fields);
                     input.push(Value::Object(item));
                     if !extra_user_content.is_empty() {
-                        input.push(json!({
-                            "type": "message",
-                            "role": "user",
-                            "content": extra_user_content,
-                        }));
+                        deferred_extra_user_content.extend(extra_user_content);
                     }
                 }
                 CanonicalContentBlock::Thinking {
@@ -579,6 +582,16 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
             input.push(Value::Object(item));
             continue;
         }
+        if !deferred_extra_user_content.is_empty() {
+            if !content.is_empty() {
+                deferred_extra_user_content.extend(content.drain(..));
+            }
+            input.push(json!({
+                "type": "message",
+                "role": "user",
+                "content": deferred_extra_user_content,
+            }));
+        }
         flush_responses_message(&mut input, role, &mut content, &message.extensions);
     }
     Some(input)
@@ -630,6 +643,54 @@ fn responses_max_output_tokens(canonical: &CanonicalRequest) -> Option<u64> {
     })
 }
 
+fn is_known_non_reasoning_openai_model(model: &str) -> bool {
+    let base = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    base == "gpt-4"
+        || base.starts_with("gpt-4o")
+        || base.starts_with("gpt-4.1")
+        || base.starts_with("gpt-4-")
+        || base.starts_with("gpt-3.5")
+        || base.starts_with("chatgpt-4o")
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let base = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    base.starts_with("gpt-5")
+        || base.starts_with("gpt-6")
+        || base.starts_with("o1")
+        || base.starts_with("o3")
+        || base.starts_with("o4")
+        || base.contains("codex")
+}
+
+fn model_supports_responses_verbosity(model: &str) -> bool {
+    let base = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    !(base == "gpt-4"
+        || base.starts_with("gpt-4o")
+        || base.starts_with("gpt-4.1")
+        || base.starts_with("gpt-4-")
+        || base.starts_with("gpt-3.5")
+        || base.starts_with("chatgpt-4o")
+        || base.starts_with("o1")
+        || base.starts_with("o3")
+        || base.starts_with("o4"))
+}
+
 fn apply_claude_responses_request_defaults(
     canonical: &CanonicalRequest,
     mapped_model: &str,
@@ -638,11 +699,7 @@ fn apply_claude_responses_request_defaults(
     if !is_claude_messages_request(&canonical.extensions) {
         return;
     }
-    if mapped_model
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("gpt-5")
-    {
+    if is_openai_reasoning_model(mapped_model) {
         output.remove("temperature");
         output.remove("top_p");
     }
@@ -652,13 +709,15 @@ fn apply_claude_responses_request_defaults(
     output
         .entry("parallel_tool_calls".to_string())
         .or_insert_with(|| Value::Bool(true));
-    let include = output
-        .entry("include".to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if let Some(include) = include.as_array_mut() {
-        let encrypted_content = Value::String("reasoning.encrypted_content".to_string());
-        if !include.iter().any(|value| value == &encrypted_content) {
-            include.push(encrypted_content);
+    if output.contains_key("reasoning") {
+        let include = output
+            .entry("include".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(include) = include.as_array_mut() {
+            let encrypted_content = Value::String("reasoning.encrypted_content".to_string());
+            if !include.iter().any(|value| value == &encrypted_content) {
+                include.push(encrypted_content);
+            }
         }
     }
 }
@@ -906,13 +965,33 @@ fn canonical_tools_to_responses(canonical: &CanonicalRequest) -> Vec<Value> {
     tools
 }
 
-fn canonical_reasoning_config_to_responses(canonical: &CanonicalRequest) -> Option<Value> {
+fn canonical_reasoning_config_to_responses(
+    canonical: &CanonicalRequest,
+    mapped_model: &str,
+) -> Option<Value> {
     let is_claude_request = is_claude_messages_request(&canonical.extensions);
     if !is_claude_request {
         return canonical
             .thinking
             .as_ref()
             .and_then(reasoning_config_to_responses);
+    }
+
+    if is_known_non_reasoning_openai_model(mapped_model) {
+        return None;
+    }
+    if let Some(thinking) = canonical.thinking.as_ref() {
+        let explicitly_disabled = !thinking.enabled
+            && thinking.budget_tokens.is_none_or(|budget| budget == 0)
+            && thinking
+                .extensions
+                .get("openai")
+                .and_then(|value| value.get("reasoning_effort"))
+                .and_then(Value::as_str)
+                .is_none_or(|effort| effort.eq_ignore_ascii_case("none"));
+        if explicitly_disabled {
+            return None;
+        }
     }
 
     let mut object = canonical
@@ -932,6 +1011,19 @@ fn canonical_reasoning_config_to_responses(canonical: &CanonicalRequest) -> Opti
         .and_then(|value| value.get("effort"))
         .and_then(Value::as_str)
         .and_then(openai_responses_reasoning_effort)
+        .or_else(|| {
+            canonical
+                .thinking
+                .as_ref()
+                .and_then(|thinking| thinking.budget_tokens)
+                .map(|budget| match budget {
+                    0 => "none",
+                    1..=1024 => "low",
+                    1025..=8192 => "medium",
+                    8193..=16384 => "high",
+                    _ => "xhigh",
+                })
+        })
         .unwrap_or("medium");
     object
         .entry("effort".to_string())
@@ -977,7 +1069,10 @@ fn openai_responses_reasoning_effort(effort: &str) -> Option<&str> {
     (!effort.trim().is_empty()).then_some(effort)
 }
 
-fn canonical_text_config_to_responses(canonical: &CanonicalRequest) -> Option<Value> {
+fn canonical_text_config_to_responses(
+    canonical: &CanonicalRequest,
+    mapped_model: &str,
+) -> Option<Value> {
     let mut text = Map::new();
     if let Some(response_format) = &canonical.response_format {
         text.insert(
@@ -999,7 +1094,9 @@ fn canonical_text_config_to_responses(canonical: &CanonicalRequest) -> Option<Va
     {
         text.insert("verbosity".to_string(), verbosity);
     }
-    if is_claude_messages_request(&canonical.extensions) {
+    if is_claude_messages_request(&canonical.extensions)
+        && model_supports_responses_verbosity(mapped_model)
+    {
         text.entry("verbosity".to_string())
             .or_insert_with(|| Value::String("medium".to_string()));
     }
@@ -1464,7 +1561,9 @@ fn claude_image_block_to_responses_input_part(block: &Map<String, Value>) -> Opt
 
 fn claude_document_block_to_responses_input_part(block: &Map<String, Value>) -> Option<Value> {
     let source = block.get("source")?.as_object()?;
-    let file_data = match source
+    let mut part = Map::new();
+    part.insert("type".to_string(), Value::String("input_file".to_string()));
+    match source
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default()
@@ -1472,15 +1571,17 @@ fn claude_document_block_to_responses_input_part(block: &Map<String, Value>) -> 
         "base64" => {
             let media_type = claude_source_media_type(source).unwrap_or("application/octet-stream");
             let data = claude_source_str(source, "data")?;
-            format!("data:{media_type};base64,{data}")
+            part.insert(
+                "file_data".to_string(),
+                Value::String(format!("data:{media_type};base64,{data}")),
+            );
         }
-        "url" => claude_source_str(source, "url")?.to_string(),
+        "url" => {
+            let url = claude_source_str(source, "url")?.to_string();
+            part.insert("file_url".to_string(), Value::String(url));
+        }
         _ => return None,
-    };
-
-    let mut part = Map::new();
-    part.insert("type".to_string(), Value::String("input_file".to_string()));
-    part.insert("file_data".to_string(), Value::String(file_data));
+    }
     if let Some(filename) = block
         .get("title")
         .or_else(|| block.get("name"))

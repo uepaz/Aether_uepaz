@@ -136,8 +136,19 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalResponse> {
                 .collect::<Vec<_>>();
             content.splice(0..0, thinking);
         }
-        let stop_reason =
+        let mut stop_reason =
             openai_finish_reason_to_canonical(choice.get("finish_reason").and_then(Value::as_str));
+        let has_tool_use = content
+            .iter()
+            .any(|block| matches!(block, CanonicalContentBlock::ToolUse { .. }));
+        if has_tool_use
+            && matches!(
+                stop_reason,
+                None | Some(crate::protocol::canonical::CanonicalStopReason::EndTurn)
+            )
+        {
+            stop_reason = Some(crate::protocol::canonical::CanonicalStopReason::ToolUse);
+        }
         let mut extensions = BTreeMap::new();
         if let Some(raw_finish_reason) = choice.get("finish_reason").cloned() {
             extensions.insert(

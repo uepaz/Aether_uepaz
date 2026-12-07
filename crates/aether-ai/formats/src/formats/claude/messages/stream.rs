@@ -399,7 +399,8 @@ impl ClaudeProviderState {
                 self.observed_end = true;
                 let finish_reason = map_claude_stop_reason(
                     delta.get("stop_reason").and_then(Value::as_str),
-                    delta.get("stop_reason").and_then(Value::as_str) == Some("tool_use"),
+                    !self.tool_calls.is_empty()
+                        || delta.get("stop_reason").and_then(Value::as_str) == Some("tool_use"),
                 );
                 let (id, model) = self.identity(report_context);
                 out.push(CanonicalStreamFrame {
@@ -459,7 +460,7 @@ impl ClaudeProviderState {
             model,
             event: CanonicalStreamEvent::Finish {
                 finish_reason: None,
-                usage: None,
+                usage: self.usage.take(),
             },
         }])
     }
@@ -978,7 +979,8 @@ impl ClaudeClientEmitter {
                 // Citations belong to the answer text. If a tool call or a
                 // thinking block closed it, open a fresh text block rather than
                 // hang the evidence off an unrelated one.
-                let mut out = self.ensure_text_block()?;
+                let mut out = self.ensure_started()?;
+                out.extend(self.ensure_text_block()?);
                 let Some(ClaudeOpenBlock::Text { block_index }) = self.open_block else {
                     return Ok(out);
                 };
@@ -996,6 +998,24 @@ impl ClaudeClientEmitter {
                     )?);
                 }
                 Ok(out)
+            }
+            CanonicalStreamEvent::UnknownEvent(payload)
+                if crate::formats::shared::stream_core::common::openai_stream_terminal_error_body(&payload).is_some() =>
+            {
+                self.finished = true;
+                let error_body = crate::formats::shared::stream_core::common::openai_stream_terminal_error_body(&payload)
+                    .unwrap_or(payload);
+                let error = error_body
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "api_error", "message": "Upstream stream failed"}));
+                encode_json_sse(
+                    Some("error"),
+                    &json!({
+                        "type": "error",
+                        "error": error,
+                    }),
+                )
             }
             CanonicalStreamEvent::UnknownEvent(_) => Ok(Vec::new()),
             CanonicalStreamEvent::Finish {
@@ -1033,11 +1053,18 @@ impl ClaudeClientEmitter {
                     "type".to_string(),
                     Value::String("message_delta".to_string()),
                 );
+                let effective_finish_reason = if !self.closed_tools.is_empty()
+                    && matches!(finish_reason.as_deref(), None | Some("stop"))
+                {
+                    Some("tool_calls")
+                } else {
+                    finish_reason.as_deref()
+                };
                 payload.insert(
                     "delta".to_string(),
                     json!({
                         "stop_reason": map_openai_finish_reason_to_claude(
-                            finish_reason.as_deref()
+                            effective_finish_reason
                         ),
                         "stop_sequence": Value::Null,
                     }),
@@ -1058,10 +1085,13 @@ impl ClaudeClientEmitter {
                 Ok(out)
             }
             CanonicalStreamEvent::ReasoningSummaryDone => {
-                // CPA strategy: close the current thinking block so the next
-                // ReasoningDelta opens a fresh one.  Each reasoning paragraph
-                // becomes its own thinking block in Claude's wire format.
-                Ok(self.close_open_block().unwrap_or_default())
+                // Only close an active thinking block so ReasoningSummaryDone can never
+                // prematurely close an open text or tool block.
+                if matches!(self.open_block, Some(ClaudeOpenBlock::Thinking { .. })) {
+                    Ok(self.close_open_block().unwrap_or_default())
+                } else {
+                    Ok(Vec::new())
+                }
             }
         }
     }

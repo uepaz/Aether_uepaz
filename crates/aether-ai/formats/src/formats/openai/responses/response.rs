@@ -71,14 +71,11 @@ pub fn from_raw(body_json: &Value) -> Option<CanonicalResponse> {
     let has_tool_use = content
         .iter()
         .any(|block| matches!(block, CanonicalContentBlock::ToolUse { .. }));
-    let stop_reason = if has_tool_use {
-        Some(CanonicalStopReason::ToolUse)
-    } else {
-        match body.get("status").and_then(Value::as_str) {
-            Some("incomplete") => Some(openai_responses_incomplete_stop_reason(body)),
-            Some("failed") => Some(CanonicalStopReason::Unknown),
-            _ => Some(CanonicalStopReason::EndTurn),
-        }
+    let stop_reason = match body.get("status").and_then(Value::as_str) {
+        Some("incomplete") => Some(openai_responses_incomplete_stop_reason(body)),
+        Some("failed") => Some(CanonicalStopReason::Unknown),
+        _ if has_tool_use => Some(CanonicalStopReason::ToolUse),
+        _ => Some(CanonicalStopReason::EndTurn),
     };
     let mut extensions = openai_responses_extensions(
         body,
@@ -159,7 +156,9 @@ fn openai_responses_incomplete_stop_reason(body: &Map<String, Value>) -> Canonic
 fn canonical_incomplete_reason(canonical: &CanonicalResponse) -> Option<&'static str> {
     match canonical.stop_reason.as_ref()? {
         CanonicalStopReason::MaxTokens => Some("max_output_tokens"),
-        CanonicalStopReason::ContentFiltered => Some("content_filter"),
+        CanonicalStopReason::ContentFiltered | CanonicalStopReason::Refusal => {
+            Some("content_filter")
+        }
         _ => None,
     }
 }

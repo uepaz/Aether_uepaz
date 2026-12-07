@@ -886,7 +886,7 @@ async fn gateway_executes_gemini_chat_sync_upstream_stream_via_local_finalize_re
                         "body_bytes_b64": base64::engine::general_purpose::STANDARD.encode(
                             concat!(
                                 "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"He\"}],\"role\":\"model\"},\"index\":0}],\"modelVersion\":\"gemini-2.5-pro-upstream\"}\n\n",
-                                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello Gemini\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro-upstream\",\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":7,\"totalTokenCount\":12}}\n\n"
+                                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"llo Gemini\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-2.5-pro-upstream\",\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":7,\"totalTokenCount\":12}}\n\n"
                             )
                         )
                     },
@@ -1379,7 +1379,7 @@ async fn gateway_executes_gemini_cli_sync_upstream_stream_via_local_finalize_res
                         "body_bytes_b64": base64::engine::general_purpose::STANDARD.encode(
                             concat!(
                                 "data: {\"response\":{\"responseId\":\"resp_gemini_cli_sync_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"He\"}],\"role\":\"model\"},\"index\":0}],\"modelVersion\":\"gemini-cli-upstream\"}}\n\n",
-                                "data: {\"response\":{\"responseId\":\"resp_gemini_cli_sync_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello Gemini CLI\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-cli-upstream\",\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":5,\"totalTokenCount\":10}}}\n\n"
+                                "data: {\"response\":{\"responseId\":\"resp_gemini_cli_sync_123\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"llo Gemini CLI\"}],\"role\":\"model\"},\"finishReason\":\"STOP\",\"index\":0}],\"modelVersion\":\"gemini-cli-upstream\",\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":5,\"totalTokenCount\":10}}}\n\n"
                             )
                         )
                     },

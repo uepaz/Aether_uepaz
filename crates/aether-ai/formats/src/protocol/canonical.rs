@@ -1154,7 +1154,7 @@ pub(crate) fn canonical_blocks_to_openai_chat_message(content: &[CanonicalConten
     if !reasoning_text.is_empty() {
         message.insert(
             "reasoning_content".to_string(),
-            Value::String(reasoning_text.join("")),
+            Value::String(reasoning_text.join("\n\n")),
         );
     }
     if !reasoning_parts.is_empty() {
@@ -2612,6 +2612,13 @@ pub(crate) fn claude_media_block_to_canonical(
                 extensions: claude_extensions(block, &["type", "source"]),
             })
         }
+        (false, "text") => source
+            .get("data")
+            .and_then(Value::as_str)
+            .map(|data| CanonicalContentBlock::Text {
+                text: data.to_string(),
+                extensions: claude_extensions(block, &["type", "source"]),
+            }),
         (false, "base64") => Some(CanonicalContentBlock::File {
             data: source
                 .get("data")
@@ -2620,7 +2627,11 @@ pub(crate) fn claude_media_block_to_canonical(
             file_id: None,
             file_url: None,
             media_type,
-            filename: None,
+            filename: block
+                .get("title")
+                .or_else(|| block.get("filename"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
             extensions: claude_extensions(block, &["type", "source"]),
         }),
         (false, "url") => Some(CanonicalContentBlock::File {
@@ -2631,7 +2642,11 @@ pub(crate) fn claude_media_block_to_canonical(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
             media_type: None,
-            filename: None,
+            filename: block
+                .get("title")
+                .or_else(|| block.get("filename"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
             extensions: claude_extensions(block, &["type", "source"]),
         }),
         _ => Some(CanonicalContentBlock::Unknown {
@@ -3620,11 +3635,19 @@ pub(crate) fn openai_responses_output_to_canonical(
                     emitted = true;
                 }
                 if !emitted {
-                    blocks.push(CanonicalContentBlock::Unknown {
-                        raw_type: item_type,
-                        payload: item.clone(),
-                        extensions: openai_responses_raw_extensions(BTreeMap::new()),
+                    let has_unknown_fields = item_object.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "type" | "id" | "status" | "summary" | "content" | "encrypted_content"
+                        )
                     });
+                    if has_unknown_fields {
+                        blocks.push(CanonicalContentBlock::Unknown {
+                            raw_type: item_type,
+                            payload: item.clone(),
+                            extensions: openai_responses_raw_extensions(BTreeMap::new()),
+                        });
+                    }
                 }
             }
             "function_call" => {
@@ -4117,18 +4140,28 @@ pub(crate) fn openai_responses_part_to_canonical_block(
                 .get("file_data")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let (media_type, data, file_url) = split_data_url(
-                file_data.or_else(|| {
+            let fallback_mime = file_object
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let (media_type, data, file_url) = if let Some(raw_data) = file_data {
+                if raw_data.starts_with("data:")
+                    || raw_data.starts_with("http://")
+                    || raw_data.starts_with("https://")
+                {
+                    split_data_url(Some(raw_data), fallback_mime)
+                } else {
+                    (fallback_mime, Some(raw_data), None)
+                }
+            } else {
+                split_data_url(
                     file_object
                         .get("file_url")
                         .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                }),
-                file_object
-                    .get("mime_type")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-            );
+                        .map(ToOwned::to_owned),
+                    fallback_mime,
+                )
+            };
             Some(CanonicalContentBlock::File {
                 data,
                 file_id: file_object
@@ -4650,27 +4683,66 @@ pub(crate) fn openai_part_to_canonical_block(part: &Value) -> Option<CanonicalCo
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn canonical_message_to_openai_chat_messages(
     message: &CanonicalMessage,
 ) -> Option<Vec<Value>> {
+    canonical_message_to_openai_chat_messages_with_order(message, false)
+}
+
+pub(crate) fn canonical_message_to_openai_chat_messages_with_order(
+    message: &CanonicalMessage,
+    tool_results_first: bool,
+) -> Option<Vec<Value>> {
+    if tool_results_first {
+        let mut tool_messages = Vec::new();
+        let mut non_tool_blocks = Vec::new();
+        let mut saw_tool_result = false;
+
+        for block in &message.content {
+            if let CanonicalContentBlock::ToolResult { .. } = block {
+                saw_tool_result = true;
+                tool_messages.push(canonical_tool_result_to_openai_chat(block)?);
+            } else {
+                non_tool_blocks.push(block.clone());
+            }
+        }
+
+        if !saw_tool_result {
+            return Some(vec![canonical_message_without_tool_results_to_openai_chat(
+                message,
+            )]);
+        }
+
+        if !non_tool_blocks.is_empty() {
+            if let Some(message_value) =
+                canonical_message_blocks_to_openai_chat(message, &non_tool_blocks, false)
+            {
+                tool_messages.push(message_value);
+            }
+        }
+
+        return Some(tool_messages);
+    }
+
     let mut messages = Vec::new();
-    let mut pending_start = 0usize;
+    let mut pending_blocks = Vec::new();
     let mut saw_tool_result = false;
 
-    for (index, block) in message.content.iter().enumerate() {
+    for block in &message.content {
         if let CanonicalContentBlock::ToolResult { .. } = block {
             saw_tool_result = true;
-            if pending_start < index {
-                if let Some(message_value) = canonical_message_blocks_to_openai_chat(
-                    message,
-                    &message.content[pending_start..index],
-                    false,
-                ) {
+            if !pending_blocks.is_empty() {
+                if let Some(message_value) =
+                    canonical_message_blocks_to_openai_chat(message, &pending_blocks, false)
+                {
                     messages.push(message_value);
                 }
+                pending_blocks.clear();
             }
             messages.push(canonical_tool_result_to_openai_chat(block)?);
-            pending_start = index + 1;
+        } else {
+            pending_blocks.push(block.clone());
         }
     }
 
@@ -4680,12 +4752,10 @@ pub(crate) fn canonical_message_to_openai_chat_messages(
         )]);
     }
 
-    if pending_start < message.content.len() {
-        if let Some(message_value) = canonical_message_blocks_to_openai_chat(
-            message,
-            &message.content[pending_start..],
-            false,
-        ) {
+    if !pending_blocks.is_empty() {
+        if let Some(message_value) =
+            canonical_message_blocks_to_openai_chat(message, &pending_blocks, false)
+        {
             messages.push(message_value);
         }
     }
@@ -6387,14 +6457,22 @@ pub(crate) fn write_openai_generation_config(
         output.insert("top_k".to_string(), Value::from(value));
     }
     if let Some(values) = &config.stop_sequences {
-        output.insert(
-            "stop".to_string(),
-            if values.len() == 1 {
-                Value::String(values[0].clone())
-            } else {
-                Value::Array(values.iter().cloned().map(Value::String).collect())
-            },
-        );
+        let filtered: Vec<String> = values
+            .iter()
+            .filter(|s| !s.is_empty())
+            .take(4)
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            output.insert(
+                "stop".to_string(),
+                if filtered.len() == 1 {
+                    Value::String(filtered[0].clone())
+                } else {
+                    Value::Array(filtered.into_iter().map(Value::String).collect())
+                },
+            );
+        }
     }
     if let Some(value) = config.n {
         output.insert("n".to_string(), Value::from(value));
@@ -7146,12 +7224,25 @@ pub(crate) fn canonical_block_to_claude(
                     "text": assistant_image_placeholder(url.as_deref(), data.is_some()),
                 })));
             }
+            let Some(source) =
+                claude_source_value(media_type.as_deref(), data.as_deref(), url.as_deref())
+            else {
+                let file_id = extensions
+                    .get(OPENAI_RESPONSES_EXTENSION_NAMESPACE)
+                    .and_then(|ext| ext.get("file_id"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty());
+                let label = file_id
+                    .map(|id| format!("[Image: {id}]"))
+                    .unwrap_or_else(|| "[Image]".to_string());
+                return Some(Some(json!({
+                    "type": "text",
+                    "text": label,
+                })));
+            };
             let mut out = Map::new();
             out.insert("type".to_string(), Value::String("image".to_string()));
-            out.insert(
-                "source".to_string(),
-                claude_source_value(media_type.as_deref(), data.as_deref(), url.as_deref())?,
-            );
+            out.insert("source".to_string(), source);
             out.extend(namespace_extension_object(
                 extensions,
                 CLAUDE_EXTENSION_NAMESPACE,
@@ -7216,7 +7307,9 @@ pub(crate) fn canonical_block_to_claude(
             input,
             extensions,
         } => {
-            let input = remove_empty_pages_from_tool_input_value(name, input);
+            let input = coerce_claude_tool_input_object(remove_empty_pages_from_tool_input_value(
+                name, input,
+            ));
             let mut out = Map::new();
             out.insert("type".to_string(), Value::String("tool_use".to_string()));
             out.insert(
@@ -8295,6 +8388,24 @@ pub(crate) fn split_data_url(
         }
     }
     (fallback_media_type, None, Some(value))
+}
+
+fn coerce_claude_tool_input_object(value: Value) -> Value {
+    match value {
+        Value::Object(_) => value,
+        Value::Null => json!({}),
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(trimmed) {
+                Value::Object(parsed)
+            } else {
+                json!({ "raw": raw })
+            }
+        }
+        other => json!({ "value": other }),
+    }
 }
 
 pub(crate) fn media_data_or_url(

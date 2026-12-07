@@ -458,6 +458,10 @@ fn build_cross_format_request_body_with_provider_context_inner(
         &ctx,
         crate::OpenAiResponsesReasoningReplayPolicy::OpenAiItemIds,
     )?;
+    super::standard_matrix::strip_openai_responses_input_content_cache_control(
+        &mut provider_request_body,
+        provider_api_format,
+    );
     super::standard_matrix::apply_restricted_gemini_tool_schema_policy(
         &mut provider_request_body,
         provider_type,
