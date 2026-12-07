@@ -1,4 +1,4 @@
-name: Release Aether
+name: Release UpToken
 
 on:
   push:
@@ -15,8 +15,8 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  GHCR_IMAGE: fawney19/aether
-  DOCKERHUB_IMAGE: fawney19/aether
+  GHCR_IMAGE: uepaz/uptoken
+  DOCKERHUB_IMAGE: uepaz/uptoken
 
 jobs:
   preflight:
@@ -258,6 +258,34 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
+      - name: Resolve image targets
+        id: targets
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY%%/*}"
+          owner="${owner,,}"
+          ghcr_image="${owner}/uptoken"
+          echo "ghcr_image=${ghcr_image}" >> "${GITHUB_OUTPUT}"
+          if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+            dockerhub_image="${DOCKERHUB_USERNAME,,}/uptoken"
+            echo "dockerhub_enabled=true" >> "${GITHUB_OUTPUT}"
+            echo "dockerhub_image=${dockerhub_image}" >> "${GITHUB_OUTPUT}"
+            {
+              echo "images<<EOF"
+              echo "${REGISTRY}/${ghcr_image}"
+              echo "docker.io/${dockerhub_image}"
+              echo "EOF"
+            } >> "${GITHUB_OUTPUT}"
+          else
+            echo "dockerhub_enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "dockerhub_image=" >> "${GITHUB_OUTPUT}"
+            echo "images=${REGISTRY}/${ghcr_image}" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -266,6 +294,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to Docker Hub
+        if: steps.targets.outputs.dockerhub_enabled == 'true'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -275,9 +304,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: |
-            ${{ env.REGISTRY }}/${{ env.GHCR_IMAGE }}
-            docker.io/${{ env.DOCKERHUB_IMAGE }}
+          images: ${{ steps.targets.outputs.images }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}},enable=${{ needs.preflight.outputs.make_latest == 'true' }}
@@ -302,15 +329,16 @@ jobs:
       - name: Attest GHCR image provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.GHCR_IMAGE }}
+          subject-name: ${{ env.REGISTRY }}/${{ steps.targets.outputs.ghcr_image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
 
       - name: Attest Docker Hub image provenance
+        if: steps.targets.outputs.dockerhub_enabled == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: docker.io/${{ env.DOCKERHUB_IMAGE }}
+          subject-name: docker.io/${{ steps.targets.outputs.dockerhub_image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false

@@ -1,4 +1,4 @@
-# Aether 单节点部署配置 - PostgreSQL + Redis
+# UpToken 单节点部署配置 - PostgreSQL + Redis
 # 使用方法: docker compose up -d
 
 services:
@@ -56,7 +56,7 @@ services:
     restart: unless-stopped
 
   app:
-    image: ${APP_IMAGE:-ghcr.io/fawney19/aether:latest}
+    image: ${APP_IMAGE:-ghcr.io/uepaz/uptoken:latest}
     container_name: aether-app
     user: "0:0"
     read_only: true

@@ -55,7 +55,7 @@ jobs:
           echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
           echo "short_sha=${sha:0:7}" >> "${GITHUB_OUTPUT}"
           echo "date=$(date -u +'%Y-%m-%d')" >> "${GITHUB_OUTPUT}"
-          echo "ghcr_image=ghcr.io/${repository_owner}/aether" >> "${GITHUB_OUTPUT}"
+          echo "ghcr_image=ghcr.io/${repository_owner}/uptoken" >> "${GITHUB_OUTPUT}"
           echo "Building main at ${sha}."
 
   # Keep the scheduled backend coverage in one place so it cannot drift from PR CI.
@@ -354,7 +354,7 @@ jobs:
             ${{ env.GHCR_IMAGE }}:nightly
             ${{ env.GHCR_IMAGE }}:nightly-${{ needs.source.outputs.sha }}
           labels: |
-            org.opencontainers.image.title=Aether
+            org.opencontainers.image.title=UpToken
             org.opencontainers.image.version=nightly
             org.opencontainers.image.revision=${{ needs.source.outputs.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
