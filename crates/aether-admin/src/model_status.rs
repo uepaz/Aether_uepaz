@@ -66,9 +66,7 @@ pub fn parse_model_status_bar_config(value: Option<&Value>) -> ModelStatusBarCon
         .get("lookback_hours")
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
-        .filter(|v| {
-            (MIN_MODEL_STATUS_LOOKBACK_HOURS..=MAX_MODEL_STATUS_LOOKBACK_HOURS).contains(v)
-        })
+        .filter(|v| (MIN_MODEL_STATUS_LOOKBACK_HOURS..=MAX_MODEL_STATUS_LOOKBACK_HOURS).contains(v))
         .unwrap_or(DEFAULT_MODEL_STATUS_LOOKBACK_HOURS);
     let segments = object
         .get("segments")
@@ -241,16 +239,14 @@ pub fn evaluate_model_status_payload(
         }
     }
 
-    let overall_status = forced_status
-        .unwrap_or_else(|| classify_latest_traffic_segment(&by_segment, segments));
+    let overall_status =
+        forced_status.unwrap_or_else(|| classify_latest_traffic_segment(&by_segment, segments));
     let full_total = full_succeeded.saturating_add(full_failed);
 
     let mut buckets = Vec::with_capacity(segments as usize);
     for idx in 0..segments {
         let bucket_from = input.from_unix_ms.saturating_add(u64::from(idx) * width_ms);
-        let bucket_to = bucket_from
-            .saturating_add(width_ms)
-            .min(input.to_unix_ms);
+        let bucket_to = bucket_from.saturating_add(width_ms).min(input.to_unix_ms);
         let (bucket_status, req_count, fail_count, rate, avg_lat) =
             if let Some(status) = forced_status {
                 (status, 0, 0, None, None)
@@ -306,7 +302,10 @@ pub fn evaluate_model_status_payload(
                 "unavailable_reason".to_string(),
                 json!(input.unavailable_reason.map(ModelUnavailableReason::as_str)),
             );
-            map.insert("reset_at_unix_ms".to_string(), json!(input.reset_at_unix_ms));
+            map.insert(
+                "reset_at_unix_ms".to_string(),
+                json!(input.reset_at_unix_ms),
+            );
         }
     }
 

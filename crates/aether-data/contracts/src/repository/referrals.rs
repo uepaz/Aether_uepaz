@@ -74,12 +74,7 @@ pub fn is_real_referral_payment(method: &str, kind: &str, amount: f64) -> bool {
         && matches!(kind, "wallet_recharge" | "plan_purchase")
         && !matches!(
             method.trim().to_ascii_lowercase().as_str(),
-            "manual"
-                | "admin_manual"
-                | "redeem_code"
-                | "gift"
-                | "gift_code"
-                | "card_recharge"
+            "manual" | "admin_manual" | "redeem_code" | "gift" | "gift_code" | "card_recharge"
         )
 }
 

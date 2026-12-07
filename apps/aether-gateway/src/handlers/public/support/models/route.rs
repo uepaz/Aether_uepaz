@@ -14,9 +14,8 @@ use super::models_responses::{
     build_codex_models_list_response, build_empty_models_list_response,
     build_gemini_model_detail_response, build_gemini_models_list_response,
     build_models_auth_error_response, build_models_balance_denied_response,
-    build_models_not_found_response,
-    build_openai_model_detail_response, build_openai_models_list_response,
-    build_static_codex_models_list_response,
+    build_models_not_found_response, build_openai_model_detail_response,
+    build_openai_models_list_response, build_static_codex_models_list_response,
 };
 use super::models_shared::{
     filter_eligible_model_rows, filter_rows_for_models, models_api_format, models_detail_id,

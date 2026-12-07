@@ -30,9 +30,9 @@ use crate::ai_serving::planner::standard::{
     build_cross_format_openai_chat_request_body_with_cache_rule_tracking,
     build_cross_format_openai_chat_upstream_url, build_local_openai_chat_request_body,
     build_local_openai_chat_upstream_url, codex_model_capabilities_for_transport,
-    maybe_add_claude_chat_cache_breakpoints,
-    openai_provider_request_contract_failure_extra_data, openai_responses_reasoning_replay_policy,
-    request_body_build_failure_extra_data, request_conversion_failure_extra_data,
+    maybe_add_claude_chat_cache_breakpoints, openai_provider_request_contract_failure_extra_data,
+    openai_responses_reasoning_replay_policy, request_body_build_failure_extra_data,
+    request_conversion_failure_extra_data,
 };
 use crate::ai_serving::transport::antigravity::is_antigravity_provider_transport;
 use crate::ai_serving::transport::auth::resolve_local_openai_bearer_auth;
@@ -2444,19 +2444,19 @@ mod tests {
         let transport = sample_custom_deepseek_responses_transport();
         let mut provider_body =
             crate::ai_serving::planner::standard::build_cross_format_openai_chat_request_body(
-            &original_body,
-            "deepseek-v4-flash",
-            "custom",
-            "openai:responses",
-            false,
-            false,
-            None,
-            None,
-            &http::HeaderMap::new(),
-            false,
-            false,
-        )
-        .expect("Responses-shaped chat request should build");
+                &original_body,
+                "deepseek-v4-flash",
+                "custom",
+                "openai:responses",
+                false,
+                false,
+                None,
+                None,
+                &http::HeaderMap::new(),
+                false,
+                false,
+            )
+            .expect("Responses-shaped chat request should build");
 
         assert!(finalize_openai_chat_provider_request_body(
             &mut provider_body,

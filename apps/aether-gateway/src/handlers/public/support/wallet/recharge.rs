@@ -2587,16 +2587,17 @@ pub(super) async fn handle_wallet_recharge_options(
         }
     }
     let card_shop = match state.find_payment_gateway_config("card_shop").await {
-        Ok(Some(record)) if record.enabled => {
-            crate::handlers::shared::normalize_payment_shop_url(&record.endpoint_url, "endpoint_url")
-                .ok()
-                .map(|shop_url| {
-                    json!({
-                        "enabled": true,
-                        "shop_url": shop_url,
-                    })
-                })
-        }
+        Ok(Some(record)) if record.enabled => crate::handlers::shared::normalize_payment_shop_url(
+            &record.endpoint_url,
+            "endpoint_url",
+        )
+        .ok()
+        .map(|shop_url| {
+            json!({
+                "enabled": true,
+                "shop_url": shop_url,
+            })
+        }),
         _ => None,
     };
     build_auth_json_response(

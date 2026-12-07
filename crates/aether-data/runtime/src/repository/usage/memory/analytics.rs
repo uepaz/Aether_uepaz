@@ -1,7 +1,5 @@
 use super::InMemoryUsageReadRepository;
-use aether_data_contracts::repository::candidates::{
-    StoredRequestCandidate,
-};
+use aether_data_contracts::repository::candidates::StoredRequestCandidate;
 use aether_data_contracts::repository::usage::*;
 use aether_data_contracts::repository::users::StoredUserSummary;
 use aether_data_contracts::DataLayerError;
@@ -965,9 +963,9 @@ impl InMemoryUsageReadRepository {
                 continue;
             }
             let origin = metadata(row, "analytics_failure", "origin");
-            let is_candidate_list_empty =
-                row.routing_local_execution_runtime_miss_reason() == Some("candidate_list_empty")
-                    || metadata(row, "analytics_failure", "reason") == Some("candidate_list_empty");
+            let is_candidate_list_empty = row.routing_local_execution_runtime_miss_reason()
+                == Some("candidate_list_empty")
+                || metadata(row, "analytics_failure", "reason") == Some("candidate_list_empty");
             let excluded = matches!(row.status.as_str(), "failed" | "cancelled")
                 && (is_candidate_list_empty
                     || (row.status == "cancelled" && origin == Some("client"))
@@ -990,7 +988,13 @@ impl InMemoryUsageReadRepository {
             if !is_success && !is_service_failure {
                 continue;
             }
-            eligible.push((started_ms, row.request_id.as_str(), row, is_success, is_service_failure));
+            eligible.push((
+                started_ms,
+                row.request_id.as_str(),
+                row,
+                is_success,
+                is_service_failure,
+            ));
         }
         eligible.sort_by(|a, b| {
             a.2.model

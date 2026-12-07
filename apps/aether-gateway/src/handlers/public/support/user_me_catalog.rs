@@ -64,8 +64,13 @@ fn parse_users_me_available_models_query(
         .filter(|value| (1..=1000).contains(value))
         .unwrap_or(100);
     let search = query_param_value(query, "search");
-    let include_model_status = query_param_value(query, "include_model_status")
-        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let include_model_status =
+        query_param_value(query, "include_model_status").is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes"
+            )
+        });
     (skip, limit, search, include_model_status)
 }
 
@@ -294,12 +299,14 @@ pub(super) async fn handle_users_me_available_models(
         let status_targets = page
             .items
             .iter()
-            .map(|model| crate::handlers::shared::model_status::ModelStatusTarget {
-                id: &model.id,
-                name: &model.name,
-                is_active: model.is_active,
-                config: model.config.as_ref(),
-            })
+            .map(
+                |model| crate::handlers::shared::model_status::ModelStatusTarget {
+                    id: &model.id,
+                    name: &model.name,
+                    is_active: model.is_active,
+                    config: model.config.as_ref(),
+                },
+            )
             .collect::<Vec<_>>();
         crate::handlers::shared::model_status::build_models_runtime_status_map(
             state,

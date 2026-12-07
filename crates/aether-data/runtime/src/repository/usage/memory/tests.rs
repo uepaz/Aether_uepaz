@@ -574,7 +574,10 @@ async fn model_status_timeline_filters_client_errors_and_respects_reset_timestam
         .unwrap();
     let total_failed: u64 = without_reset.iter().map(|row| row.failed_count).sum();
     let total_succeeded: u64 = without_reset.iter().map(|row| row.succeeded_count).sum();
-    let recent_succeeded: u64 = without_reset.iter().map(|row| row.recent_succeeded_count).sum();
+    let recent_succeeded: u64 = without_reset
+        .iter()
+        .map(|row| row.recent_succeeded_count)
+        .sum();
     assert_eq!(total_failed, 1);
     assert_eq!(total_succeeded, 1);
     assert_eq!(recent_succeeded, 1);

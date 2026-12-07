@@ -20,13 +20,13 @@ use super::{
     wallet_recharge_response_is_checkout_placeholder, wallet_refund_proof_is_success,
     AdjustWalletBalanceInput, AdminPaymentOrderListQuery, AdminRedeemCodeBatchListQuery,
     AdminRedeemCodeListQuery, AdminWalletLedgerQuery, AdminWalletListQuery,
-    AdminWalletRefundRequestListQuery, CompareAndSwapPaymentOrderStripeClientSecretInput,
-    CompleteAdminWalletRefundInput, CreateAdminRedeemCodeBatchInput,
-    CreateAdminRedeemCodeBatchResult, CreateManualWalletRechargeInput,
-    CreatePlanPurchaseOrderInput, CreatePlanPurchaseOrderOutcome, CreateWalletRechargeOrderInput,
-    CreateWalletRechargeOrderOutcome, CreateWalletRefundRequestInput,
-    CreateWalletRefundRequestOutcome, CreatedAdminRedeemCodePlaintext,
-    CreditAdminPaymentOrderInput, DeleteAdminRedeemCodeBatchInput,
+    AdminWalletRefundRequestListQuery, AppendAdminRedeemCodesInput,
+    CompareAndSwapPaymentOrderStripeClientSecretInput, CompleteAdminWalletRefundInput,
+    CreateAdminRedeemCodeBatchInput, CreateAdminRedeemCodeBatchResult,
+    CreateManualWalletRechargeInput, CreatePlanPurchaseOrderInput, CreatePlanPurchaseOrderOutcome,
+    CreateWalletRechargeOrderInput, CreateWalletRechargeOrderOutcome,
+    CreateWalletRefundRequestInput, CreateWalletRefundRequestOutcome,
+    CreatedAdminRedeemCodePlaintext, CreditAdminPaymentOrderInput, DeleteAdminRedeemCodeBatchInput,
     DisableAdminRedeemCodeBatchInput, DisableAdminRedeemCodeInput, FailAdminWalletRefundInput,
     FailWalletRechargeCheckoutInput, InitializeAuthWalletOutcome, ProcessAdminWalletRefundInput,
     ProcessPaymentCallbackInput, ProcessPaymentCallbackOutcome, ReclaimWalletRechargeCheckoutInput,
@@ -38,10 +38,9 @@ use super::{
     StoredAdminWalletRefundRequestPage, StoredAdminWalletTransaction,
     StoredAdminWalletTransactionPage, StoredWalletDailyUsageLedger,
     StoredWalletDailyUsageLedgerPage, StoredWalletSnapshot,
-    AppendAdminRedeemCodesInput, UpdateAdminRedeemCodeBatchBalanceBucketInput,
-    UpdateAdminRedeemCodeBatchInput, UpdateAdminWalletRefundGatewayInput,
-    UpdateWalletRechargeCheckoutInput, WalletLookupKey, WalletMutationOutcome,
-    WalletReadRepository, WalletWriteRepository,
+    UpdateAdminRedeemCodeBatchBalanceBucketInput, UpdateAdminRedeemCodeBatchInput,
+    UpdateAdminWalletRefundGatewayInput, UpdateWalletRechargeCheckoutInput, WalletLookupKey,
+    WalletMutationOutcome, WalletReadRepository, WalletWriteRepository,
 };
 use crate::DataLayerError;
 
@@ -4720,10 +4719,7 @@ mod tests {
             )
             .await
             .expect("expired batch update should resolve");
-        assert!(matches!(
-            expired_outcome,
-            WalletMutationOutcome::Invalid(_)
-        ));
+        assert!(matches!(expired_outcome, WalletMutationOutcome::Invalid(_)));
     }
 
     #[tokio::test]

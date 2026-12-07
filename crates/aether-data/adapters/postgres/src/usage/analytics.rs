@@ -371,8 +371,7 @@ impl SqlxUsageReadRepository {
                 " ASC NULLS LAST"
             };
             match query.view {
-                UsageAnalyticsView::Timeseries
-                | UsageAnalyticsView::Breakdown => {
+                UsageAnalyticsView::Timeseries | UsageAnalyticsView::Breakdown => {
                     let timeseries = query.view != UsageAnalyticsView::Breakdown;
                     // 提供商分组的行需要额外带出名称快照，并在最外层关联提供商目录解析展示名。
                     // 只有明细分组（Breakdown）才需要，时间序列仍然直接用 provider_id 作为标签。

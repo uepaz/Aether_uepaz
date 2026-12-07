@@ -5,8 +5,8 @@ use super::{
     AdminBillingRuleRecord, AdminBillingRuleWriteInput, AdminPaymentOrderListQuery,
     AdminRedeemCodeBatchListQuery, AdminRedeemCodeListQuery,
     AdminUserWalletBalanceBatchUserOutcome, AdminWalletLedgerQuery, AdminWalletListQuery,
-    AdminWalletRefundRequestListQuery, AnnouncementListQuery, AuditLogListQuery,
-    BackgroundTaskListQuery, BackgroundTaskSummary, BillingModelContextCacheKey,
+    AdminWalletRefundRequestListQuery, AnnouncementListQuery, AppendAdminRedeemCodesInput,
+    AuditLogListQuery, BackgroundTaskListQuery, BackgroundTaskSummary, BillingModelContextCacheKey,
     BillingModelContextCacheState, BillingModelContextInflightState, BillingPlanRecord,
     BillingPlanWriteInput, CompareAndSwapPaymentOrderStripeClientSecretInput,
     CompleteAdminWalletRefundInput, CreateAdminRedeemCodeBatchInput,
@@ -36,9 +36,8 @@ use super::{
     StoredUsagePolicyCostReservation, StoredUsagePolicyRequestAdmission, StoredUsageSettlement,
     StoredUserAuditLogPage, StoredUserAuthRecord, StoredUserExportRow, StoredUserSummary,
     StoredVideoTask, StoredWalletDailyUsageLedger, StoredWalletDailyUsageLedgerPage,
-    AppendAdminRedeemCodesInput, StoredWalletSnapshot,
-    UpdateAdminRedeemCodeBatchBalanceBucketInput, UpdateAdminRedeemCodeBatchInput,
-    UpdateAdminWalletRefundGatewayInput, UpdateAnnouncementRecord,
+    StoredWalletSnapshot, UpdateAdminRedeemCodeBatchBalanceBucketInput,
+    UpdateAdminRedeemCodeBatchInput, UpdateAdminWalletRefundGatewayInput, UpdateAnnouncementRecord,
     UpdateWalletRechargeCheckoutInput, UpsertBackgroundTaskEvent, UpsertBackgroundTaskRun,
     UpsertUsageRecord, UpsertVideoTask, UsageSettlementInput, UserDailyQuotaAvailabilityRecord,
     UserPlanEntitlementRecord, VideoTaskLookupKey, VideoTaskModelCount, VideoTaskQueryFilter,
@@ -1362,7 +1361,8 @@ impl GatewayDataState {
     pub(crate) async fn append_admin_redeem_codes(
         &self,
         input: AppendAdminRedeemCodesInput,
-    ) -> Result<Option<WalletMutationOutcome<CreateAdminRedeemCodeBatchResult>>, DataLayerError> {
+    ) -> Result<Option<WalletMutationOutcome<CreateAdminRedeemCodeBatchResult>>, DataLayerError>
+    {
         match &self.wallet_writer {
             Some(repository) => repository.append_admin_redeem_codes(input).await.map(Some),
             None => Ok(None),

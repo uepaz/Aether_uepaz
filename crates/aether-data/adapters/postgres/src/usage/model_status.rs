@@ -152,10 +152,7 @@ GROUP BY model_name, segment
         for row in rows {
             results.push(StoredModelStatusSegmentRow {
                 model_name: row.try_get("model_name").map_postgres_err()?,
-                segment: row
-                    .try_get::<i32, _>("segment")
-                    .map_postgres_err()?
-                    .max(0) as u32,
+                segment: row.try_get::<i32, _>("segment").map_postgres_err()?.max(0) as u32,
                 succeeded_count: row
                     .try_get::<i64, _>("succeeded_count")
                     .map_postgres_err()?

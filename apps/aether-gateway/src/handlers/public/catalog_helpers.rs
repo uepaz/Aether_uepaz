@@ -519,7 +519,6 @@ pub(crate) fn admin_requested_force_stream(value: &serde_json::Value) -> bool {
     }
 }
 
-
 pub(crate) fn provider_key_api_formats(key: &StoredProviderCatalogKey) -> Vec<String> {
     provider_key_configured_api_formats(key)
 }
@@ -720,7 +719,6 @@ pub(crate) async fn build_public_catalog_search_models_payload(
     ))
 }
 
-
 fn model_health_event_success(event: &StoredRequestUsageAudit) -> bool {
     !event.status.eq_ignore_ascii_case("failed")
         && event.status_code.is_none_or(|status| status < 400)
@@ -896,7 +894,6 @@ pub(crate) fn build_public_health_timeline_details(
         .collect()
 }
 
-
 pub(crate) fn build_public_health_timeline(
     buckets_by_segment: &BTreeMap<u32, PublicHealthTimelineBucket>,
     segments: u32,
@@ -976,7 +973,6 @@ pub(crate) fn api_format_display_name(api_format: &str) -> String {
     format!("{family_label} {kind_label}")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1025,7 +1021,6 @@ mod tests {
             Some("2023-11-14T22:13:20.123Z")
         );
     }
-
 
     #[test]
     fn public_model_metadata_uses_typed_allowlists() {

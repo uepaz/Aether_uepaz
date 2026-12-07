@@ -112,7 +112,10 @@ fn normalize_optional_text(
 }
 
 fn supported_payment_gateway_provider(provider: &str) -> bool {
-    matches!(provider, "epay" | "alipay" | "wxpay" | "stripe" | "card_shop")
+    matches!(
+        provider,
+        "epay" | "alipay" | "wxpay" | "stripe" | "card_shop"
+    )
 }
 
 fn admin_payment_gateway_provider_from_path(path: &str) -> Option<String> {
@@ -489,24 +492,25 @@ pub(super) async fn maybe_build_local_admin_payment_gateways_response(
                 }
             };
             if provider == "card_shop" {
-                let shop_url = match normalize_optional_text(Some(payload.endpoint_url.clone()), 512)
-                {
-                    Ok(Some(value)) => match normalize_payment_shop_url(&value, "endpoint_url") {
-                        Ok(value) => value,
+                let shop_url =
+                    match normalize_optional_text(Some(payload.endpoint_url.clone()), 512) {
+                        Ok(Some(value)) => match normalize_payment_shop_url(&value, "endpoint_url")
+                        {
+                            Ok(value) => value,
+                            Err(detail) => {
+                                return Ok(Some(build_admin_payments_bad_request_response(detail)))
+                            }
+                        },
+                        Ok(None) if payload.enabled => {
+                            return Ok(Some(build_admin_payments_bad_request_response(
+                                "endpoint_url must not be empty when card_shop is enabled",
+                            )));
+                        }
+                        Ok(None) => String::new(),
                         Err(detail) => {
                             return Ok(Some(build_admin_payments_bad_request_response(detail)))
                         }
-                    },
-                    Ok(None) if payload.enabled => {
-                        return Ok(Some(build_admin_payments_bad_request_response(
-                            "endpoint_url must not be empty when card_shop is enabled",
-                        )));
-                    }
-                    Ok(None) => String::new(),
-                    Err(detail) => {
-                        return Ok(Some(build_admin_payments_bad_request_response(detail)))
-                    }
-                };
+                    };
                 let channels_json = payment_gateway_channels_config_json(
                     json!([]),
                     json!({}),
@@ -514,7 +518,8 @@ pub(super) async fn maybe_build_local_admin_payment_gateways_response(
                     false,
                     false,
                 );
-                let mut existing_record = state.app().find_payment_gateway_config(&provider).await?;
+                let mut existing_record =
+                    state.app().find_payment_gateway_config(&provider).await?;
                 let expected_existing = existing_record.is_some();
                 for _ in 0..PAYMENT_GATEWAY_CONFIG_CAS_MAX_ATTEMPTS {
                     if expected_existing && existing_record.is_none() {

@@ -120,9 +120,7 @@ fn acquire_append_request_lock(request_id: &str) -> std::sync::Arc<tokio::sync::
     entry.1.clone()
 }
 
-fn lookup_append_idempotency(
-    request_id: &str,
-) -> Option<CachedAppendRedeemCodesEntry> {
+fn lookup_append_idempotency(request_id: &str) -> Option<CachedAppendRedeemCodesEntry> {
     let now = std::time::Instant::now();
     let mut store = append_idempotency_store()
         .lock()
@@ -682,9 +680,7 @@ async fn build_admin_append_redeem_codes_response(
         Err(detail) => return Ok(build_admin_payments_bad_request_response(detail)),
     };
     let operator_id = admin_payment_operator_id(request_context);
-    let request_lock = request_id
-        .as_deref()
-        .map(acquire_append_request_lock);
+    let request_lock = request_id.as_deref().map(acquire_append_request_lock);
     let _request_guard = match request_lock.as_ref() {
         Some(lock) => Some(lock.lock().await),
         None => None,
@@ -722,11 +718,7 @@ async fn build_admin_append_redeem_codes_response(
         }
     }
     match state
-        .admin_append_redeem_codes(
-            &batch_id,
-            payload.count,
-            operator_id.as_deref(),
-        )
+        .admin_append_redeem_codes(&batch_id, payload.count, operator_id.as_deref())
         .await?
     {
         crate::AdminWalletMutationOutcome::Applied(result) => {
@@ -801,11 +793,7 @@ async fn build_admin_update_redeem_code_batch_response(
     };
     let amount_usd = match payload.amount_usd {
         Some(value) if value.is_finite() && value > 0.0 => Some(value),
-        Some(_) => {
-            return Ok(build_admin_payments_bad_request_response(
-                "面额必须大于 0",
-            ))
-        }
+        Some(_) => return Ok(build_admin_payments_bad_request_response("面额必须大于 0")),
         None => None,
     };
     if name.is_none() && amount_usd.is_none() {

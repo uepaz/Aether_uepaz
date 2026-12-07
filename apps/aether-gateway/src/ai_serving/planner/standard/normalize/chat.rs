@@ -398,7 +398,8 @@ mod tests {
         });
 
         // 1. Nested drop rule suppresses auto-injection for both stream and non-stream.
-        let nested_drop = json!([{"action": "drop", "path": "messages[*].content[*].cache_control"}]);
+        let nested_drop =
+            json!([{"action": "drop", "path": "messages[*].content[*].cache_control"}]);
         for stream in [false, true] {
             let sent = chat_to_claude(&chat, "custom", stream, Some(&nested_drop));
             assert!(!sent.to_string().contains("cache_control"));
@@ -457,10 +458,7 @@ mod tests {
                 "claude:messages",
                 handled,
             );
-            assert_eq!(
-                count_claude_cache_breakpoints(body.as_object().unwrap()),
-                4
-            );
+            assert_eq!(count_claude_cache_breakpoints(body.as_object().unwrap()), 4);
         }
     }
 

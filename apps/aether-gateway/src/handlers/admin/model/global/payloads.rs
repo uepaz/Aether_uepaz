@@ -58,12 +58,14 @@ pub(crate) async fn build_admin_global_models_payload(
     let mut status_by_id = if include_model_status {
         let status_targets = models
             .iter()
-            .map(|model| crate::handlers::shared::model_status::ModelStatusTarget {
-                id: &model.id,
-                name: &model.name,
-                is_active: model.is_active,
-                config: model.config.as_ref(),
-            })
+            .map(
+                |model| crate::handlers::shared::model_status::ModelStatusTarget {
+                    id: &model.id,
+                    name: &model.name,
+                    is_active: model.is_active,
+                    config: model.config.as_ref(),
+                },
+            )
             .collect::<Vec<_>>();
         crate::handlers::shared::model_status::build_models_runtime_status_map(
             state.app(),

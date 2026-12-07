@@ -362,8 +362,8 @@ pub(crate) fn admin_proxy_local_requires_buffered_body(
                     http::Method::POST,
                     Some(
                         "update_redeem_code_batch_balance_bucket"
-                            | "append_redeem_codes"
-                            | "update_redeem_code_batch",
+                        | "append_redeem_codes"
+                        | "update_redeem_code_batch",
                     ),
                 )
                 | (
