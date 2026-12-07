@@ -54,12 +54,14 @@ export interface AdminPaymentCreditRequest {
   gateway_response?: Record<string, unknown>
 }
 
+export type RedeemCodeBalanceBucket = 'recharge' | 'gift'
+
 export interface RedeemCodeBatch {
   id: string
   name: string
   amount_usd: number
   currency: string
-  balance_bucket: string
+  balance_bucket: RedeemCodeBalanceBucket | string
   total_count: number
   redeemed_count: number
   active_count: number
@@ -95,6 +97,7 @@ export interface CreateRedeemCodeBatchRequest {
   name: string
   amount_usd: number
   total_count: number
+  balance_bucket?: RedeemCodeBalanceBucket
   expires_at?: string
   description?: string
 }
@@ -231,6 +234,40 @@ export const adminPaymentsApi = {
     const response = await apiClient.post<{ batch: RedeemCodeBatch }>(
       `/api/admin/payments/redeem-codes/batches/${batchId}/delete`,
       {}
+    )
+    return response.data
+  },
+
+  async updateRedeemCodeBatchBalanceBucket(
+    batchId: string,
+    balanceBucket: RedeemCodeBalanceBucket
+  ): Promise<{ batch: RedeemCodeBatch }> {
+    const response = await apiClient.post<{ batch: RedeemCodeBatch }>(
+      `/api/admin/payments/redeem-codes/batches/${batchId}/balance-bucket`,
+      { balance_bucket: balanceBucket }
+    )
+    return response.data
+  },
+
+  async appendRedeemCodes(
+    batchId: string,
+    count: number,
+    requestId?: string
+  ): Promise<CreateRedeemCodeBatchResponse> {
+    const response = await apiClient.post<CreateRedeemCodeBatchResponse>(
+      `/api/admin/payments/redeem-codes/batches/${batchId}/codes`,
+      requestId ? { count, request_id: requestId } : { count }
+    )
+    return response.data
+  },
+
+  async updateRedeemCodeBatch(
+    batchId: string,
+    payload: { name?: string; amount_usd?: number }
+  ): Promise<{ batch: RedeemCodeBatch }> {
+    const response = await apiClient.post<{ batch: RedeemCodeBatch }>(
+      `/api/admin/payments/redeem-codes/batches/${batchId}/update`,
+      payload
     )
     return response.data
   },

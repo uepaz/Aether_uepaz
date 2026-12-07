@@ -38,13 +38,16 @@
         >
           <div
             v-if="isOpen"
-            class="relative flex max-h-[100dvh] w-full transform flex-col overflow-hidden border-border bg-background text-left shadow-2xl transition-all pointer-events-auto"
+            ref="dialogPanelRef"
+            tabindex="-1"
+            class="relative flex max-h-[100dvh] w-full transform flex-col overflow-hidden border-border bg-background text-left shadow-2xl transition-all pointer-events-auto focus:outline-none"
             :style="{ zIndex: contentZIndex }"
             :class="[maxWidthClass, isDrawer ? 'h-full border-l' : 'rounded-t-xl border border-x-0 border-b-0 sm:my-8 sm:w-full sm:max-h-[calc(100dvh-4rem)] sm:rounded-lg sm:border']"
             role="dialog"
             aria-modal="true"
             :aria-label="title"
             @click.stop
+            @keydown.tab="handleDialogTab"
           >
             <!-- Header 区域：优先使用 slot，否则使用 title prop -->
             <slot name="header">
@@ -99,7 +102,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, provide, useSlots, type Component } from 'vue'
+import { computed, nextTick, provide, ref, useSlots, watch, type Component } from 'vue'
 import { useEscapeKey } from '@/composables/useEscapeKey'
 import { DIALOG_CONTEXT_KEY } from './context'
 
@@ -118,6 +121,7 @@ const props = defineProps<{
   noPadding?: boolean // Disable default content padding
   persistent?: boolean // Prevent closing on backdrop click
   closeOnBackdrop?: boolean // Allow closing on backdrop click (default: true)
+  trapFocus?: boolean // Trap Tab focus within dialog and restore trigger focus on close
 }>()
 
 // Emits 定义
@@ -187,6 +191,59 @@ const contentBodyClass = computed(() => [
 const containerZIndex = computed(() => props.zIndex || 60)
 const backdropZIndex = computed(() => props.zIndex || 60)
 const contentZIndex = computed(() => (props.zIndex || 60) + 10)
+
+const dialogPanelRef = ref<HTMLElement | null>(null)
+let previouslyFocusedElement: HTMLElement | null = null
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+function handleDialogTab(event: KeyboardEvent) {
+  if (!props.trapFocus) return
+  const panel = dialogPanelRef.value
+  if (!panel) return
+  const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    el => !el.hasAttribute('disabled') && el.tabIndex >= 0
+  )
+  if (focusables.length === 0) {
+    event.preventDefault()
+    panel.focus()
+    return
+  }
+  const first = focusables[0]
+  const last = focusables[focusables.length - 1]
+  const active = document.activeElement as HTMLElement | null
+  if (event.shiftKey) {
+    if (!active || active === first || !panel.contains(active)) {
+      event.preventDefault()
+      last.focus()
+    }
+  } else if (!active || active === last || !panel.contains(active)) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+watch(isOpen, (open, prevOpen) => {
+  if (!props.trapFocus) return
+  if (open && !prevOpen) {
+    previouslyFocusedElement = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  } else if (!open && prevOpen) {
+    const target = previouslyFocusedElement
+    previouslyFocusedElement = null
+    void nextTick(() => {
+      if (target?.isConnected) {
+        target.focus()
+      }
+    })
+  }
+})
 
 // 添加 ESC 键监听
 useEscapeKey(() => {
