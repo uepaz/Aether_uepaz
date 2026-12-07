@@ -633,6 +633,7 @@ pub fn build_openai_chat_usage_chunk_with_cache(
     json!({
         "id": id,
         "object": "chat.completion.chunk",
+        "created": crate::formats::openai::responses::response::openai_responses_current_timestamp(),
         "model": model,
         "choices": [],
         "usage": usage,

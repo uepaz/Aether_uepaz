@@ -462,6 +462,12 @@ fn build_cross_format_request_body_with_provider_context_inner(
         &mut provider_request_body,
         provider_api_format,
     );
+    super::standard_matrix::finalize_outbound_cross_format_request_body(
+        &mut provider_request_body,
+        client_api_format,
+        provider_api_format,
+        strict_format_conversion,
+    );
     super::standard_matrix::apply_restricted_gemini_tool_schema_policy(
         &mut provider_request_body,
         provider_type,

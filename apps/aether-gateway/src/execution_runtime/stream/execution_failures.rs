@@ -726,11 +726,36 @@ pub(super) async fn handle_prefetch_provider_private_stream_error(
         }
         if failure_disposition.preserve_upstream_error {
             if let Some(retry_fallback) = retry_fallback_out {
+                let (fallback_body, fallback_headers) =
+                    if (200..300).contains(&upstream_status_code) {
+                        if let Some(mut rewriter) =
+                            crate::ai_serving::maybe_build_stream_response_rewriter(
+                                payload.report_context.as_ref(),
+                            )
+                        {
+                            let mut translated =
+                                rewriter.push_chunk(buffered_body).unwrap_or_default();
+                            if let Ok(tail) = rewriter.finish() {
+                                translated.extend(tail);
+                            }
+                            if !translated.is_empty() {
+                                let mut headers = upstream_headers.clone();
+                                headers.remove("content-length");
+                                (translated, headers)
+                            } else {
+                                (buffered_body.to_vec(), upstream_headers.clone())
+                            }
+                        } else {
+                            (buffered_body.to_vec(), upstream_headers.clone())
+                        }
+                    } else {
+                        (buffered_body.to_vec(), upstream_headers.clone())
+                    };
                 *retry_fallback = Some(attach_control_metadata_headers(
                     crate::api::response::build_client_response_from_parts(
                         upstream_status_code,
-                        &upstream_headers,
-                        Body::from(buffered_body.to_vec()),
+                        &fallback_headers,
+                        Body::from(fallback_body),
                         trace_id,
                         Some(decision),
                     )?,

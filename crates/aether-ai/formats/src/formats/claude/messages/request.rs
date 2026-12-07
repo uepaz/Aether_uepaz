@@ -156,13 +156,7 @@ fn to_raw_with_history_policy(
         });
     let mut leading_system_texts = Vec::new();
     let mut remaining_messages_start = 0usize;
-    if !is_native_claude
-        && canonical.instructions.is_empty()
-        && canonical
-            .system
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
-    {
+    if !is_native_claude {
         while let Some(message) = canonical.messages.get(remaining_messages_start) {
             if !matches!(
                 message.role,
@@ -217,14 +211,33 @@ fn to_raw_with_history_policy(
         "max_tokens".to_string(),
         Value::from(canonical.generation.max_tokens.unwrap_or(8192)),
     );
-    if let Some(system) = canonical_instructions_to_claude_system(&canonical.instructions) {
+    if let Some(mut system) = canonical_instructions_to_claude_system(&canonical.instructions) {
+        if !leading_system_texts.is_empty() {
+            match &mut system {
+                Value::Array(blocks) => {
+                    for text in &leading_system_texts {
+                        blocks.push(json!({"type": "text", "text": text}));
+                    }
+                }
+                Value::String(existing) => {
+                    existing.push_str("\n\n");
+                    existing.push_str(&leading_system_texts.join("\n\n"));
+                }
+                _ => {}
+            }
+        }
         output.insert("system".to_string(), system);
     } else if let Some(system) = canonical
         .system
         .as_ref()
         .filter(|value| !value.trim().is_empty())
     {
-        output.insert("system".to_string(), Value::String(system.clone()));
+        let mut merged = system.clone();
+        if !leading_system_texts.is_empty() {
+            merged.push_str("\n\n");
+            merged.push_str(&leading_system_texts.join("\n\n"));
+        }
+        output.insert("system".to_string(), Value::String(merged));
     } else if !leading_system_texts.is_empty() {
         output.insert(
             "system".to_string(),

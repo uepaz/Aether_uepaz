@@ -3689,6 +3689,7 @@ impl OpenAIChatClientEmitter {
                         .as_deref()
                         .unwrap_or("chatcmpl-local-stream"),
                     "object": "chat.completion.chunk",
+                    "created": openai_responses_current_timestamp(),
                     "model": self.model.as_deref().unwrap_or("unknown"),
                     "choices": [{
                         "index": 0,
@@ -3708,14 +3709,14 @@ impl OpenAIChatClientEmitter {
                     return Ok(Vec::new());
                 };
                 let mut out = self.ensure_started()?;
-                out.extend(self.encode_chunk(json!({"id":self.response_id.as_deref().unwrap_or("chatcmpl-local-stream"), "object":"chat.completion.chunk", "model":self.model.as_deref().unwrap_or("unknown"), "choices":[{"index":0,"delta":{"reasoning_details":[detail]},"finish_reason":null}]}))?);
+                out.extend(self.encode_chunk(json!({"id":self.response_id.as_deref().unwrap_or("chatcmpl-local-stream"), "object":"chat.completion.chunk", "created":openai_responses_current_timestamp(), "model":self.model.as_deref().unwrap_or("unknown"), "choices":[{"index":0,"delta":{"reasoning_details":[detail]},"finish_reason":null}]}))?);
                 Ok(out)
             }
             CanonicalStreamEvent::AudioOutput { audio, .. } => {
                 let mut out = self.ensure_started()?;
                 out.extend(self.encode_chunk(json!({
                     "id":self.response_id.as_deref().unwrap_or("chatcmpl-local-stream"),
-                    "object":"chat.completion.chunk", "model":self.model.as_deref().unwrap_or("unknown"),
+                    "object":"chat.completion.chunk", "created":openai_responses_current_timestamp(), "model":self.model.as_deref().unwrap_or("unknown"),
                     "choices":[{"index":0,"delta":{"audio":audio},"finish_reason":Value::Null}],
                 }))?);
                 Ok(out)
@@ -3795,7 +3796,7 @@ impl OpenAIChatClientEmitter {
                 }
                 let mut out = self.ensure_started()?;
                 let index = self.chat_tool_call_index(index);
-                out.extend(self.encode_chunk(json!({"id":self.response_id.as_deref().unwrap_or("chatcmpl-local-stream"), "object":"chat.completion.chunk", "model":self.model.as_deref().unwrap_or("unknown"), "choices":[{"index":0,"delta":{"tool_calls":[{"index":index,"extra_content":{"google":{"thought_signature":signature}}}]},"finish_reason":null}]}))?);
+                out.extend(self.encode_chunk(json!({"id":self.response_id.as_deref().unwrap_or("chatcmpl-local-stream"), "object":"chat.completion.chunk", "created":openai_responses_current_timestamp(), "model":self.model.as_deref().unwrap_or("unknown"), "choices":[{"index":0,"delta":{"tool_calls":[{"index":index,"extra_content":{"google":{"thought_signature":signature}}}]},"finish_reason":null}]}))?);
                 Ok(out)
             }
             CanonicalStreamEvent::ToolCallArgumentsDelta { index, arguments } => {
@@ -3845,6 +3846,7 @@ impl OpenAIChatClientEmitter {
                         .as_deref()
                         .unwrap_or("chatcmpl-local-stream"),
                     "object": "chat.completion.chunk",
+                    "created": openai_responses_current_timestamp(),
                     "model": self.model.as_deref().unwrap_or("unknown"),
                     "choices": [{
                         "index": 0,

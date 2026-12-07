@@ -223,30 +223,12 @@ pub fn build_standard_request_body_with_model_directives_and_request_headers_and
         &mut provider_request_body,
         provider_api_format,
     );
-    if provider_api_format == "claude:messages" {
-        if let Some(obj) = provider_request_body.as_object_mut() {
-            let has_tools = obj
-                .get("tools")
-                .and_then(Value::as_array)
-                .is_some_and(|tools| !tools.is_empty());
-            if !has_tools {
-                obj.remove("tool_choice");
-            }
-        }
-    }
-    if !strict_format_conversion
-        && aether_ai_formats::normalize_api_format_alias(client_api_format)
-            != aether_ai_formats::normalize_api_format_alias(provider_api_format)
-    {
-        if provider_api_format == "openai:chat" {
-            pair_outbound_chat_tool_messages(&mut provider_request_body);
-        } else if matches!(
-            provider_api_format,
-            "openai:responses" | "openai:responses:compact"
-        ) {
-            pair_outbound_responses_tool_items(&mut provider_request_body);
-        }
-    }
+    finalize_outbound_cross_format_request_body(
+        &mut provider_request_body,
+        client_api_format,
+        provider_api_format,
+        strict_format_conversion,
+    );
     let require_body_stream_field = body_json
         .as_object()
         .is_some_and(|object| object.contains_key("stream"))
@@ -297,6 +279,38 @@ pub(super) fn convert_standard_request_body(
         return Some(Value::Object(object));
     }
     convert_request(source.as_ref(), provider_api_format, body_json, &context).ok()
+}
+
+pub(super) fn finalize_outbound_cross_format_request_body(
+    provider_request_body: &mut Value,
+    client_api_format: &str,
+    provider_api_format: &str,
+    strict_format_conversion: bool,
+) {
+    let normalized_provider = aether_ai_formats::normalize_api_format_alias(provider_api_format);
+    if normalized_provider == "claude:messages" {
+        if let Some(obj) = provider_request_body.as_object_mut() {
+            let has_tools = obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty());
+            if !has_tools {
+                obj.remove("tool_choice");
+            }
+        }
+    }
+    if !strict_format_conversion
+        && aether_ai_formats::normalize_api_format_alias(client_api_format) != normalized_provider
+    {
+        if normalized_provider == "openai:chat" {
+            pair_outbound_chat_tool_messages(provider_request_body);
+        } else if matches!(
+            normalized_provider.as_str(),
+            "openai:responses" | "openai:responses:compact"
+        ) {
+            pair_outbound_responses_tool_items(provider_request_body);
+        }
+    }
 }
 
 pub(super) fn apply_restricted_gemini_tool_schema_policy(
@@ -3138,6 +3152,49 @@ mod tests {
         let err_sse = String::from_utf8(out_err).unwrap();
         assert!(err_sse.contains("event: error\n"), "Claude client must receive event: error, got: {err_sse}");
         assert!(err_sse.contains("upstream boom"));
+    }
+
+    #[test]
+    fn duplex_standard_normalize_strips_empty_claude_tool_choice_folds_leading_developer_and_chat_usage_has_created() {
+        let req = json!({
+            "model": "claude-sonnet-4-6",
+            "instructions": "Base instructions.",
+            "metadata": {"user_id": "u_42", "extra": "drop"},
+            "tool_choice": "auto",
+            "input": [
+                {"role": "developer", "content": "Extra developer rule."},
+                {"role": "user", "content": "Hello"}
+            ]
+        });
+        let out = crate::formats::shared::standard_normalize::build_cross_format_openai_responses_request_body(
+            &req,
+            "claude-sonnet-4-6",
+            "openai:responses",
+            "claude:messages",
+            false,
+        )
+        .expect("normalize should convert responses -> claude");
+        assert!(out.get("tool_choice").is_none(), "tool_choice must be stripped when tools empty: {out}");
+        assert_eq!(out["metadata"], json!({"user_id": "u_42"}));
+        let sys_str = out["system"].to_string();
+        assert!(sys_str.contains("Base instructions."), "missing instructions: {sys_str}");
+        assert!(sys_str.contains("Extra developer rule."), "leading developer must fold into system: {sys_str}");
+        assert!(!out["messages"].to_string().contains("system-reminder"), "leading developer should not become reminder: {out}");
+
+        let usage_chunk = crate::formats::shared::stream_core::common::build_openai_chat_usage_chunk_with_cache(
+            "chatcmpl_1",
+            "claude-sonnet-4-6",
+            10,
+            5,
+            15,
+            0,
+            0,
+            0,
+        );
+        assert!(
+            usage_chunk.get("created").and_then(Value::as_i64).is_some_and(|v| v > 0),
+            "usage chunk must include positive created timestamp: {usage_chunk}"
+        );
     }
 }
 
