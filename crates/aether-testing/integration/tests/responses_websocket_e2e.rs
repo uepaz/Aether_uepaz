@@ -809,7 +809,7 @@ async fn provider_quota_exhaustion_transparently_retries_onto_another_key() -> R
         .read()
         .wallets()
         .ok_or("wallet reader unavailable")?
-        .find(WalletLookupKey::ApiKeyId(API_KEY_ID))
+        .find(WalletLookupKey::ApiKeyId(&harness.api_key_id))
         .await?
         .ok_or("wallet unavailable")?;
     assert_eq!(wallet.total_consumed, REQUEST_FEE);
@@ -1169,6 +1169,7 @@ struct Harness {
     database: TemporaryPostgres,
     upstream: Arc<MockUpstreamState>,
     websocket_url: String,
+    api_key_id: String,
     _upstream_server: SpawnedServer,
     _gateway_server: SpawnedServer,
 }
@@ -1254,7 +1255,7 @@ impl Harness {
     }
 
     async fn enable_plan_usage_policy(&mut self, rules: Value) -> Result<(), BoxError> {
-        seed_weekly_plan_usage_policy(&self.database.config, rules).await?;
+        seed_weekly_plan_usage_policy(&self.database.config, &self.api_key_id, rules).await?;
         // The gateway may have cached the pre-entitlement auth context during
         // startup, so restart it after seeding the user-owned key and plan.
         let data_config = GatewayDataConfig::from_database_config(self.database.config.clone())
@@ -1294,11 +1295,13 @@ impl Harness {
             SpawnedServer::start(mock_upstream_router(Arc::clone(&upstream))).await?;
 
         let database = TemporaryPostgres::new().await?;
+        let api_key_id = format!("{API_KEY_ID}-{}", uuid::Uuid::new_v4());
         prepare_and_seed_database(
             &database.config,
             upstream_server.base_url(),
             fixture,
             redaction,
+            &api_key_id,
         )
         .await?;
 
@@ -1361,6 +1364,7 @@ impl Harness {
             database,
             upstream,
             websocket_url,
+            api_key_id,
             _upstream_server: upstream_server,
             _gateway_server: gateway_server,
         })
@@ -1433,9 +1437,10 @@ impl Harness {
                     .iter()
                     .map(|audit| {
                         format!(
-                            "{} status={} code={:?} tokens={} websocket={}",
+                            "{} status={} billing={} code={:?} tokens={} websocket={}",
                             audit.request_id,
                             audit.status,
+                            audit.billing_status,
                             audit.status_code,
                             audit.total_tokens,
                             audit.is_websocket()
@@ -1537,7 +1542,7 @@ impl Harness {
             .write()
             .auth_api_keys()
             .ok_or("auth API key writer unavailable")?
-            .set_standalone_api_key_active(API_KEY_ID, is_active)
+            .set_standalone_api_key_active(&self.api_key_id, is_active)
             .await?
             .ok_or("the E2E client API key disappeared before its live-control update")?;
         drop(backends);
@@ -2048,6 +2053,7 @@ async fn prepare_and_seed_database(
     upstream_base_url: &str,
     fixture: ProviderFixture,
     redaction: PiiRedaction,
+    api_key_id: &str,
 ) -> Result<(), BoxError> {
     let backends = DataBackends::from_config(DataLayerConfig::from_database(database.clone()))?;
     let pending = backends
@@ -2061,9 +2067,9 @@ async fn prepare_and_seed_database(
     seed_provider_catalog(&backends, upstream_base_url, fixture).await?;
     seed_models(&backends).await?;
     let user_id = seed_user(&backends).await?;
-    seed_client_api_key(&backends, &user_id).await?;
+    seed_client_api_key(&backends, &user_id, api_key_id).await?;
     if redaction.is_enabled() {
-        seed_chat_pii_redaction(&backends).await?;
+        seed_chat_pii_redaction(&backends, api_key_id).await?;
     }
 
     let candidates = backends
@@ -2272,14 +2278,18 @@ async fn seed_user(backends: &DataBackends) -> Result<String, BoxError> {
     Ok(user.id)
 }
 
-async fn seed_client_api_key(backends: &DataBackends, user_id: &str) -> Result<(), BoxError> {
+async fn seed_client_api_key(
+    backends: &DataBackends,
+    user_id: &str,
+    api_key_id: &str,
+) -> Result<(), BoxError> {
     backends
         .write()
         .auth_api_keys()
         .ok_or("auth API key writer unavailable")?
         .create_standalone_api_key(CreateStandaloneApiKeyRecord {
             user_id: user_id.to_string(),
-            api_key_id: API_KEY_ID.to_string(),
+            api_key_id: api_key_id.to_string(),
             key_hash: sha256_hex(CLIENT_API_KEY),
             key_encrypted: Some(CLIENT_API_KEY.to_string()),
             name: Some("Responses WebSocket E2E".to_string()),
@@ -2302,13 +2312,13 @@ async fn seed_client_api_key(backends: &DataBackends, user_id: &str) -> Result<(
         .read()
         .wallets()
         .ok_or("wallet reader unavailable")?
-        .initialize_auth_api_key_wallet(API_KEY_ID, 0.0, true)
+        .initialize_auth_api_key_wallet(api_key_id, 0.0, true)
         .await?;
     if backends
         .read()
         .wallets()
         .ok_or("wallet reader unavailable")?
-        .find(WalletLookupKey::ApiKeyId(API_KEY_ID))
+        .find(WalletLookupKey::ApiKeyId(api_key_id))
         .await?
         .is_none()
     {
@@ -2319,6 +2329,7 @@ async fn seed_client_api_key(backends: &DataBackends, user_id: &str) -> Result<(
 
 async fn seed_weekly_plan_usage_policy(
     database: &SqlDatabaseConfig,
+    api_key_id: &str,
     rules: Value,
 ) -> Result<(), BoxError> {
     let backends = DataBackends::from_config(DataLayerConfig::from_database(database.clone()))?;
@@ -2334,7 +2345,7 @@ async fn seed_weekly_plan_usage_policy(
         .write()
         .auth_api_keys()
         .ok_or("auth API key writer unavailable")?
-        .delete_standalone_api_key(API_KEY_ID)
+        .delete_standalone_api_key(api_key_id)
         .await?;
     backends
         .write()
@@ -2342,7 +2353,7 @@ async fn seed_weekly_plan_usage_policy(
         .ok_or("auth API key writer unavailable")?
         .create_user_api_key(CreateUserApiKeyRecord {
             user_id: user_id.clone(),
-            api_key_id: API_KEY_ID.to_string(),
+            api_key_id: api_key_id.to_string(),
             key_hash: sha256_hex(CLIENT_API_KEY),
             key_encrypted: Some(CLIENT_API_KEY.to_string()),
             name: Some("Responses WebSocket plan-policy E2E".to_string()),
@@ -2457,7 +2468,10 @@ INSERT INTO user_plan_entitlements (
 ///
 /// 规则集刻意不写：缺省即内置规则（含 email 规则），和生产上「只打开开关」的最小
 /// 配置一致。
-async fn seed_chat_pii_redaction(backends: &DataBackends) -> Result<(), BoxError> {
+async fn seed_chat_pii_redaction(
+    backends: &DataBackends,
+    api_key_id: &str,
+) -> Result<(), BoxError> {
     backends
         .upsert_system_config_entry("module.chat_pii_redaction.enabled", &json!(true), None)
         .await?;
@@ -2466,7 +2480,7 @@ async fn seed_chat_pii_redaction(backends: &DataBackends) -> Result<(), BoxError
         .auth_api_keys()
         .ok_or("auth API key writer unavailable")?
         .set_standalone_api_key_feature_settings(
-            API_KEY_ID,
+            api_key_id,
             Some(json!({"chat_pii_redaction": {"enabled": true}})),
         )
         .await?

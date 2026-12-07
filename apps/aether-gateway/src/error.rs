@@ -185,10 +185,8 @@ impl GatewayError {
             }
             | Self::AdmissionTimeout {
                 trace_id: existing, ..
-            } => {
-                if existing.as_str() != trace_id {
-                    trace_id.clone_into(existing);
-                }
+            } if existing.as_str() != trace_id => {
+                trace_id.clone_into(existing);
             }
             _ => {}
         }

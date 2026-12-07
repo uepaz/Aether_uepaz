@@ -1052,20 +1052,16 @@ impl ResponsesProviderAttempt {
     }
 
     pub(super) fn deadline(&self) -> ResponsesWebSocketTurnDeadline {
-        let (phase, timeout) =
-            if self.first_event_elapsed_ms.is_some() || self.first_event_timeout.is_none() {
-                (
-                    ResponsesWebSocketTurnTimeoutPhase::AwaitingTerminal,
-                    self.terminal_timeout,
-                )
-            } else {
-                (
-                    ResponsesWebSocketTurnTimeoutPhase::AwaitingFirstEvent,
-                    self.first_event_timeout
-                        .expect("first event deadline enabled")
-                        .min(self.terminal_timeout),
-                )
-            };
+        let (phase, timeout) = match (self.first_event_elapsed_ms, self.first_event_timeout) {
+            (None, Some(first_event_timeout)) => (
+                ResponsesWebSocketTurnTimeoutPhase::AwaitingFirstEvent,
+                first_event_timeout.min(self.terminal_timeout),
+            ),
+            _ => (
+                ResponsesWebSocketTurnTimeoutPhase::AwaitingTerminal,
+                self.terminal_timeout,
+            ),
+        };
         ResponsesWebSocketTurnDeadline {
             phase,
             deadline: self.started_at + timeout,
