@@ -4332,8 +4332,10 @@ fn first_byte_upsert_sql_is_single_row_guarded_and_preserves_existing_metadata()
         .map(|(_, update)| update)
         .expect("first-byte SQL should have an update clause");
     assert!(update_clause.contains(
-        "request_metadata = COALESCE(\"usage\".request_metadata, EXCLUDED.request_metadata)"
+        "jsonb_set(COALESCE(\"usage\".request_metadata, EXCLUDED.request_metadata)::jsonb"
     ));
+    assert!(update_clause
+        .contains("ELSE COALESCE(\"usage\".request_metadata, EXCLUDED.request_metadata)"));
     assert!(update_clause.contains(
         "WHEN \"usage\".first_byte_time_ms IS NOT NULL AND \"usage\".first_byte_time_ms <> 0"
     ));

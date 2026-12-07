@@ -78,12 +78,12 @@ pub async fn enrich_usage_event_with_billing(
         clear_usage_costs(event);
         return Ok(());
     }
-    if !matches!(
+    let should_bill_event = matches!(
         event.event_type,
         UsageEventType::Completed | UsageEventType::Cancelled
-    ) && !(event.event_type == UsageEventType::Failed
-        && failed_usage_is_billable(event.data.request_metadata.as_ref()))
-    {
+    ) || (event.event_type == UsageEventType::Failed
+        && failed_usage_is_billable(event.data.request_metadata.as_ref()));
+    if !should_bill_event {
         event.data.total_cost_usd = Some(0.0);
         event.data.actual_total_cost_usd = Some(0.0);
         return Ok(());

@@ -1319,7 +1319,7 @@ mod tests {
             include_str!("global_models.rs")
                 .matches(&supported_capabilities_projection)
                 .count(),
-            4
+            5
         );
     }
 
