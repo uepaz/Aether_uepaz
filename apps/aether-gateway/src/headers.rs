@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     io::Read,
     net::{IpAddr, SocketAddr},
@@ -365,6 +365,169 @@ pub(crate) fn should_skip_response_header(name: &str) -> bool {
                 | "x-sendfile"
                 | "x-sendfile2"
         )
+}
+
+/// Validates an HTTP header field name as an RFC 9110 token (mirrors Magpie's
+/// `validHeaderName`): non-empty ASCII visible token bytes with no whitespace,
+/// control characters, or HTTP delimiter characters.
+pub(crate) fn is_valid_response_header_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.bytes().all(|byte| {
+            byte > b' '
+                && byte < 0x7f
+                && !matches!(
+                    byte,
+                    b'"' | b'('
+                        | b')'
+                        | b','
+                        | b'/'
+                        | b':'
+                        | b';'
+                        | b'<'
+                        | b'='
+                        | b'>'
+                        | b'?'
+                        | b'@'
+                        | b'['
+                        | b'\\'
+                        | b']'
+                        | b'{'
+                        | b'}'
+                )
+        })
+}
+
+/// Hard-deny boundary for client-facing responses (inspired by Magpie's
+/// `replyHeadersNever` / `replyHeadersNeverPrefix` combined with Aether's
+/// gateway security boundary).
+///
+/// Upstream headers matching this check are NEVER forwarded to end users,
+/// even if listed in endpoint `reply_headers` or targeted by operator
+/// `response_header_rules`.
+pub(crate) fn is_never_passed_client_response_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    if !is_valid_response_header_name(trimmed) {
+        return true;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    should_skip_response_header(&normalized)
+        || normalized.starts_with("proxy-")
+        || normalized.starts_with("sec-")
+        || matches!(
+            normalized.as_str(),
+            // A provider Location is relative to the provider, not to the gateway.
+            // Forwarding it lets redirect-following clients bypass the gateway and
+            // can disclose their gateway Authorization header to another origin.
+            "location"
+                | "link"
+                | "origin"
+                | "host"
+                | "server"
+                | "via"
+                | "x-powered-by"
+                | "date"
+                | "set-cookie2"
+                | "cookie"
+                | "authorization"
+                | "www-authenticate"
+                | "x-api-key"
+                | "api-key"
+        )
+}
+
+/// Reports whether an operator is permitted to explicitly pass or author a
+/// client-facing response header (mirrors Magpie's `ReplyHeaderPassable`).
+pub(crate) fn is_passable_client_response_header(name: &str) -> bool {
+    !is_never_passed_client_response_header(name)
+}
+
+/// Strict default allowlist for upstream HTTP response headers forwarded to
+/// end users (Magpie-style default-deny policy).
+///
+/// Only standard HTTP representation, caching, flow-control, and opaque
+/// protocol-functional state tokens are forwarded from upstream by default.
+/// Vendor/CDN/relay fingerprint headers (`server`, `cf-*`, `openai-*`,
+/// `anthropic-*`, `x-ds-*`, `x-codex-primary-*`, `x-oneapi-*`, `x-request-id`,
+/// `request-id`, upstream `x-ratelimit-*`, etc.) are stripped automatically at
+/// the client boundary while remaining available internally for observation,
+/// quota tracking, and failover.
+pub(crate) fn is_default_allowed_upstream_client_response_header(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        // Representation / transfer framing (content-length is hard-blocked)
+        "content-type"
+            | "content-encoding"
+            | "content-disposition"
+            | "content-language"
+            | "accept-ranges"
+            | "content-range"
+            // Standard HTTP caching / validators (SSE overrides cache-control)
+            | "cache-control"
+            | "etag"
+            | "last-modified"
+            | "expires"
+            | "pragma"
+            | "vary"
+            // Standard HTTP negotiation / backoff
+            | "allow"
+            | "retry-after"
+            // Opaque protocol-functional tokens required by clients
+            | "x-codex-turn-state"
+            | "x-models-etag"
+    )
+}
+
+/// Filters a map of upstream response headers down to the client-facing
+/// allowlist (`default allowlist ∪ extra_allowed`) while unconditionally
+/// stripping `Connection`-declared hop-by-hop headers and hard-never headers.
+pub(crate) fn filter_upstream_client_response_headers(
+    headers: &mut BTreeMap<String, String>,
+    extra_allowed: &BTreeSet<String>,
+) {
+    let connection_declared = aether_http::connection_declared_header_names(
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(http::header::CONNECTION.as_str()))
+            .map(|(_, value)| value.as_str()),
+    );
+    headers.retain(|name, _| {
+        let normalized = name.trim().to_ascii_lowercase();
+        !connection_declared.contains(&normalized)
+            && !is_never_passed_client_response_header(&normalized)
+            && (is_default_allowed_upstream_client_response_header(&normalized)
+                || extra_allowed.contains(&normalized))
+    });
+}
+
+/// Collects client-safe upstream response headers from a raw HTTP `HeaderMap`
+/// using the strict default allowlist and hard-never security filter.
+pub(crate) fn collect_safe_upstream_client_response_headers(
+    headers: &http::HeaderMap,
+) -> BTreeMap<String, String> {
+    let connection_declared = aether_http::connection_declared_header_names(
+        headers
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok()),
+    );
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let normalized = name.as_str().to_ascii_lowercase();
+            if connection_declared.contains(&normalized)
+                || is_never_passed_client_response_header(&normalized)
+                || !is_default_allowed_upstream_client_response_header(&normalized)
+            {
+                return None;
+            }
+            value
+                .to_str()
+                .ok()
+                .map(|value| (normalized, value.to_string()))
+        })
+        .collect()
 }
 
 pub(crate) fn collect_control_headers(headers: &http::HeaderMap) -> BTreeMap<String, String> {
@@ -927,11 +1090,14 @@ pub(crate) fn header_equals(
 #[cfg(test)]
 mod tests {
     use super::{
-        decoded_request_body_bytes, effective_client_ip, normalize_request_body_headers_and_bytes,
-        request_origin_from_headers, request_origin_from_headers_and_remote_addr,
-        request_origin_from_trusted_headers, should_skip_response_header,
-        tls_fingerprint_from_headers, RequestBodyNormalizationError, RequestOrigin,
+        decoded_request_body_bytes, effective_client_ip, filter_upstream_client_response_headers,
+        is_never_passed_client_response_header, is_passable_client_response_header,
+        normalize_request_body_headers_and_bytes, request_origin_from_headers,
+        request_origin_from_headers_and_remote_addr, request_origin_from_trusted_headers,
+        should_skip_response_header, tls_fingerprint_from_headers, RequestBodyNormalizationError,
+        RequestOrigin,
     };
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn upstream_response_header_filter_blocks_privileged_server_control_headers() {
@@ -981,6 +1147,103 @@ mod tests {
         // provider APIs (for example Bearer realm/error challenges). It is not
         // a proxy control header and must remain available to SDK clients.
         assert!(!should_skip_response_header("WWW-Authenticate"));
+    }
+
+    #[test]
+    fn client_response_header_policy_uses_magpie_style_default_allowlist_and_hard_deny() {
+        for blocked in [
+            "",
+            "bad header",
+            "x:colon",
+            "Server",
+            "Via",
+            "X-Powered-By",
+            "Date",
+            "Location",
+            "Link",
+            "Origin",
+            "Host",
+            "Set-Cookie",
+            "Set-Cookie2",
+            "Cookie",
+            "Authorization",
+            "WWW-Authenticate",
+            "X-Api-Key",
+            "Api-Key",
+            "Proxy-Authenticate",
+            "Proxy-Connection",
+            "Sec-Fetch-Site",
+            "Sec-CH-UA",
+            "Access-Control-Allow-Origin",
+            "Content-Security-Policy",
+            "X-Aether-Gateway",
+            "X-Accel-Redirect",
+            "Content-Length",
+        ] {
+            assert!(
+                is_never_passed_client_response_header(blocked),
+                "hard-never header must be blocked: {blocked}"
+            );
+            assert!(
+                !is_passable_client_response_header(blocked),
+                "hard-never header must not be passable: {blocked}"
+            );
+        }
+
+        let mut upstream = BTreeMap::from([
+            ("content-type".to_string(), "application/json".to_string()),
+            ("content-encoding".to_string(), "gzip".to_string()),
+            ("retry-after".to_string(), "30".to_string()),
+            ("x-codex-turn-state".to_string(), "turn-state-1".to_string()),
+            ("x-models-etag".to_string(), "etag-1".to_string()),
+            ("server".to_string(), "cloudflare".to_string()),
+            ("cf-ray".to_string(), "9123456789abcdef-LAX".to_string()),
+            ("cf-cache-status".to_string(), "DYNAMIC".to_string()),
+            ("via".to_string(), "1.1 google".to_string()),
+            ("x-powered-by".to_string(), "Express".to_string()),
+            ("openai-organization".to_string(), "org-secret".to_string()),
+            ("openai-project".to_string(), "proj-secret".to_string()),
+            ("openai-version".to_string(), "2020-10-01".to_string()),
+            (
+                "anthropic-organization-id".to_string(),
+                "org-ant".to_string(),
+            ),
+            (
+                "anthropic-ratelimit-requests-remaining".to_string(),
+                "99".to_string(),
+            ),
+            ("x-codex-primary-used-percent".to_string(), "42".to_string()),
+            ("x-ds-trace-id".to_string(), "ds-trace-123".to_string()),
+            ("x-oneapi-request-id".to_string(), "oneapi-123".to_string()),
+            ("x-request-id".to_string(), "req-upstream-1".to_string()),
+            ("request-id".to_string(), "req_011abcdef".to_string()),
+            ("x-ratelimit-limit-requests".to_string(), "5000".to_string()),
+            (
+                "x-upstream-debug".to_string(),
+                "internal-node-7".to_string(),
+            ),
+            ("connection".to_string(), "content-language".to_string()),
+            ("content-language".to_string(), "en".to_string()),
+        ]);
+
+        let extra_allowed = BTreeSet::from([
+            "x-request-id".to_string(),
+            "server".to_string(),
+            "set-cookie".to_string(),
+        ]);
+        filter_upstream_client_response_headers(&mut upstream, &extra_allowed);
+
+        assert_eq!(
+            upstream.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "content-encoding",
+                "content-type",
+                "retry-after",
+                "x-codex-turn-state",
+                "x-models-etag",
+                "x-request-id",
+            ]
+        );
     }
     use flate2::{
         write::{DeflateEncoder, GzEncoder, ZlibEncoder},

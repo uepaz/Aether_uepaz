@@ -681,27 +681,7 @@ fn upstream_response_is_sse(headers: &reqwest::header::HeaderMap) -> bool {
 fn collect_upstream_response_headers(
     headers: &reqwest::header::HeaderMap,
 ) -> BTreeMap<String, String> {
-    let connection_declared = aether_http::connection_declared_header_names(
-        headers
-            .get_all(http::header::CONNECTION)
-            .iter()
-            .filter_map(|value| value.to_str().ok()),
-    );
-    headers
-        .iter()
-        .filter_map(|(name, value)| {
-            let normalized = name.as_str().to_ascii_lowercase();
-            if crate::headers::should_skip_response_header(&normalized)
-                || connection_declared.contains(&normalized)
-            {
-                return None;
-            }
-            value
-                .to_str()
-                .ok()
-                .map(|value| (normalized, value.to_string()))
-        })
-        .collect()
+    crate::headers::collect_safe_upstream_client_response_headers(headers)
 }
 
 fn collect_response_headers(headers: &http::HeaderMap) -> BTreeMap<String, String> {

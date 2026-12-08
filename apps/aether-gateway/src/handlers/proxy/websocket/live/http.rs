@@ -722,7 +722,10 @@ fn sanitized_live_response_headers(
     preserves_wire_encoding: bool,
 ) -> BTreeMap<String, String> {
     let mut sanitized = headers.clone();
-    remove_headers(&mut sanitized, &["location", "set-cookie", "set-cookie2"]);
+    crate::headers::filter_upstream_client_response_headers(
+        &mut sanitized,
+        &std::collections::BTreeSet::new(),
+    );
     if !preserves_wire_encoding {
         remove_headers(&mut sanitized, &["content-length", "content-encoding"]);
     }
@@ -995,8 +998,11 @@ mod tests {
             ),
             ("SET-COOKIE".to_string(), "session=secret".to_string()),
             ("Set-Cookie2".to_string(), "legacy=secret".to_string()),
+            ("Content-Type".to_string(), "application/sdp".to_string()),
             ("Content-Length".to_string(), "128".to_string()),
             ("Content-Encoding".to_string(), "gzip".to_string()),
+            ("Server".to_string(), "cloudflare".to_string()),
+            ("CF-Ray".to_string(), "1234-SJC".to_string()),
             ("x-future".to_string(), "opaque".to_string()),
         ]);
 
@@ -1004,9 +1010,15 @@ mod tests {
         assert_eq!(header_value(&sanitized, "location"), None);
         assert_eq!(header_value(&sanitized, "set-cookie"), None);
         assert_eq!(header_value(&sanitized, "set-cookie2"), None);
-        assert_eq!(header_value(&sanitized, "content-length"), Some("128"));
+        assert_eq!(header_value(&sanitized, "content-length"), None);
+        assert_eq!(header_value(&sanitized, "server"), None);
+        assert_eq!(header_value(&sanitized, "cf-ray"), None);
+        assert_eq!(header_value(&sanitized, "x-future"), None);
+        assert_eq!(
+            header_value(&sanitized, "content-type"),
+            Some("application/sdp")
+        );
         assert_eq!(header_value(&sanitized, "content-encoding"), Some("gzip"));
-        assert_eq!(header_value(&sanitized, "x-future"), Some("opaque"));
     }
 
     #[test]

@@ -10,7 +10,10 @@ use crate::ai_serving::{build_core_error_body_for_client_format, LocalCoreSyncEr
 use crate::constants::*;
 use crate::control::GatewayControlDecision;
 use crate::control::GatewayLocalAuthRejection;
-use crate::headers::should_skip_response_header;
+use crate::headers::{
+    collect_safe_upstream_client_response_headers, is_never_passed_client_response_header,
+    should_skip_response_header,
+};
 use crate::plan_usage_policy::PlanUsagePolicyRejection;
 use crate::rate_limit::FrontdoorUserRpmRejection;
 use crate::{insert_header_if_missing, GatewayError};
@@ -91,7 +94,32 @@ pub(crate) fn build_client_response(
     )
 }
 
+/// Builds an internal gateway-to-gateway tunnel relay response, preserving
+/// non-security upstream headers (such as provider rate-limit / quota headers)
+/// so the receiving gateway can observe them before filtering at its own
+/// client-facing response boundary.
+pub(crate) fn build_internal_relay_response(
+    upstream_response: reqwest::Response,
+    trace_id: &str,
+    control_decision: Option<&GatewayControlDecision>,
+) -> Result<Response<Body>, GatewayError> {
+    let status = upstream_response.status();
+    let upstream_headers = collect_internal_relay_response_headers(upstream_response.headers());
+    let upstream_stream = upstream_response.bytes_stream();
+    build_client_response_from_parts(
+        status.as_u16(),
+        &upstream_headers,
+        Body::from_stream(upstream_stream),
+        trace_id,
+        control_decision,
+    )
+}
+
 fn collect_safe_response_headers(headers: &http::HeaderMap) -> BTreeMap<String, String> {
+    collect_safe_upstream_client_response_headers(headers)
+}
+
+fn collect_internal_relay_response_headers(headers: &http::HeaderMap) -> BTreeMap<String, String> {
     let connection_declared = aether_http::connection_declared_header_names(
         headers
             .get_all(http::header::CONNECTION)
@@ -102,7 +130,8 @@ fn collect_safe_response_headers(headers: &http::HeaderMap) -> BTreeMap<String, 
         .iter()
         .filter_map(|(name, value)| {
             let normalized = name.as_str().to_ascii_lowercase();
-            if should_skip_client_response_header(&normalized)
+            if should_skip_response_header(&normalized)
+                || normalized == http::header::LOCATION.as_str()
                 || connection_declared.contains(&normalized)
             {
                 return None;
@@ -116,13 +145,7 @@ fn collect_safe_response_headers(headers: &http::HeaderMap) -> BTreeMap<String, 
 }
 
 fn should_skip_client_response_header(name: &str) -> bool {
-    should_skip_response_header(name)
-        // A provider Location is relative to the provider, not to the gateway.
-        // Forwarding it lets redirect-following clients bypass the gateway and
-        // can disclose their gateway Authorization header to another origin.
-        // Keep Location available inside execution reports, but never expose
-        // it on the client-facing response boundary.
-        || name.eq_ignore_ascii_case(http::header::LOCATION.as_str())
+    is_never_passed_client_response_header(name)
 }
 
 pub(crate) fn build_client_response_from_parts(
@@ -779,6 +802,59 @@ mod tests {
         assert!(response.headers().get("connection").is_none());
         assert!(response.headers().get("x-first-hop").is_none());
         assert!(response.headers().get("x-second-hop").is_none());
+    }
+
+    #[tokio::test]
+    async fn build_client_response_strips_vendor_headers_by_default_allowlist() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("connection");
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await.expect("request read");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nRetry-After: 5\r\nX-Codex-Turn-State: ts-ok\r\nServer: cloudflare\r\nCF-Ray: 12345-LAX\r\nOpenAI-Organization: org-secret\r\nAnthropic-Organization-Id: ant-secret\r\nX-DS-Trace-Id: ds-123\r\nX-Oneapi-Request-Id: oneapi-456\r\nX-Request-Id: upstream-req\r\nWWW-Authenticate: Bearer realm=\"vendor\"\r\nConnection: content-language\r\nContent-Language: en\r\nContent-Length: 2\r\n\r\n{}",
+                )
+                .await
+                .expect("response write");
+        });
+        let upstream = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client")
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("upstream response");
+
+        let response =
+            build_client_response(upstream, "trace-vendor-strip", None).expect("client response");
+        server.await.expect("server");
+
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()["retry-after"], "5");
+        assert_eq!(response.headers()["x-codex-turn-state"], "ts-ok");
+        for stripped in [
+            "server",
+            "cf-ray",
+            "openai-organization",
+            "anthropic-organization-id",
+            "x-ds-trace-id",
+            "x-oneapi-request-id",
+            "x-request-id",
+            "www-authenticate",
+            "content-language",
+            "content-length",
+        ] {
+            assert!(
+                response.headers().get(stripped).is_none(),
+                "upstream header must be stripped from client response: {stripped}"
+            );
+        }
     }
 
     fn claude_decision() -> GatewayControlDecision {

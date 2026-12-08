@@ -39,7 +39,7 @@ use tracing::warn;
 
 use self::embedded::{AppState as TunnelAppState, ConnConfig, ControlPlaneClient};
 pub(crate) use self::embedded::{ControlPlaneAuthError, RelayAuthError};
-use super::api::response::{build_client_response, build_local_http_error_response};
+use super::api::response::{build_internal_relay_response, build_local_http_error_response};
 use super::constants::TRACE_ID_HEADER;
 use super::data::GatewayDataState;
 use super::error::GatewayError;
@@ -2257,7 +2257,7 @@ async fn forward_relay_request_to_owner(
             }
         };
 
-    build_client_response(upstream_response, trace_id, None)
+    build_internal_relay_response(upstream_response, trace_id, None)
 }
 
 pub(crate) fn is_tunnel_relay_auth_header(name: &str) -> bool {
