@@ -35,11 +35,9 @@ fn late_instructions_stay_after_the_answer_in_direct_and_production_three_hop_pa
         {"role":"user","content":"first"},{"role":"assistant","content":"answer"},
         {"role":"developer","content":"late reminder"},{"role":"user","content":"next"}]});
     let responses = convert("openai:chat", "openai:responses", &chat);
-    assert!(
-        !responses["instructions"]
-            .to_string()
-            .contains("late reminder")
-    );
+    assert!(!responses["instructions"]
+        .to_string()
+        .contains("late reminder"));
     assert!(responses["input"].to_string().contains("late reminder"));
     for target in ["claude:messages", "gemini:generate_content"] {
         let direct = convert("openai:chat", target, &chat);
@@ -112,11 +110,9 @@ fn ordinary_gemini_preserves_schema_and_private_boundary_receives_original_schem
         normal["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"],
         schema
     );
-    assert!(
-        normal["tools"][0]["functionDeclarations"][0]
-            .get("parameters")
-            .is_none()
-    );
+    assert!(normal["tools"][0]["functionDeclarations"][0]
+        .get("parameters")
+        .is_none());
     let ctx = FormatContext {
         preserve_gemini_tool_schemas: true,
         ..Default::default()
@@ -132,11 +128,9 @@ fn ordinary_gemini_preserves_schema_and_private_boundary_receives_original_schem
     let private =
         convert_request("openai:chat", "gemini:generate_content", &structured, &ctx).unwrap();
     assert!(private["generationConfig"].get("responseSchema").is_some());
-    assert!(
-        private["generationConfig"]
-            .get("responseJsonSchema")
-            .is_none()
-    );
+    assert!(private["generationConfig"]
+        .get("responseJsonSchema")
+        .is_none());
 }
 
 #[test]
@@ -208,30 +202,25 @@ fn claude_history_repairs_missing_results_stubs_with_none_and_roundtrips_escaped
     assert_eq!(claude["tool_choice"]["type"], "none");
     let calls = claude["messages"][1]["content"].as_array().unwrap();
     let id = calls[0]["id"].as_str().unwrap();
-    assert!(
-        id.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-    );
+    assert!(id
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'));
     assert_eq!(calls[1]["id"], "already_legal");
     let results = claude["messages"][2]["content"].as_array().unwrap();
     assert_eq!(results[0]["tool_use_id"], id);
     assert_eq!(results[1]["tool_use_id"], "already_legal");
     assert_eq!(results[1]["is_error"], true);
-    assert!(
-        results[1]["content"]
-            .as_str()
-            .unwrap()
-            .contains("interrupted")
-    );
+    assert!(results[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("interrupted"));
     let back = convert("claude:messages", "openai:chat", &claude);
     assert_eq!(back["messages"][1]["tool_calls"][0]["id"], "Bash:0#abc");
-    assert!(
-        back["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["tool_call_id"] == "Bash:0#abc")
-    );
+    assert!(back["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["tool_call_id"] == "Bash:0#abc"));
 }
 
 #[test]
@@ -239,27 +228,24 @@ fn single_answer_request_policy_is_cross_format_only() {
     let body = json!({"model":"m","n":2,"messages":[{"role":"user","content":"hi"}]});
     assert_eq!(convert("openai:chat", "openai:chat", &body)["n"], 2);
     assert_eq!(
-        convert("openai:chat", "gemini:generate_content", &body)["generationConfig"]["candidateCount"],
+        convert("openai:chat", "gemini:generate_content", &body)["generationConfig"]
+            ["candidateCount"],
         1
     );
-    assert!(
-        convert_request(
-            "openai:chat",
-            "claude:messages",
-            &body,
-            &FormatContext::default()
-        )
-        .is_ok()
-    );
-    assert!(
-        convert_request(
-            "openai:chat",
-            "claude:messages",
-            &body,
-            &FormatContext::default().with_strict_format_conversion(true)
-        )
-        .is_err()
-    );
+    assert!(convert_request(
+        "openai:chat",
+        "claude:messages",
+        &body,
+        &FormatContext::default()
+    )
+    .is_ok());
+    assert!(convert_request(
+        "openai:chat",
+        "claude:messages",
+        &body,
+        &FormatContext::default().with_strict_format_conversion(true)
+    )
+    .is_err());
     assert!(convert_request_pure("openai:chat", "claude:messages", &body).is_err());
 }
 
@@ -288,15 +274,13 @@ fn claude_history_keeps_first_result_orphan_media_and_does_not_expand_live_tools
     assert!(blocks.iter().any(|block| block["text"] == "orphan text"));
     let again = convert("claude:messages", "claude:messages", &out);
     assert_eq!(again["messages"], out["messages"], "repair is idempotent");
-    assert!(
-        convert_request(
-            "claude:messages",
-            "claude:messages",
-            &body,
-            &FormatContext::default().with_strict_format_conversion(true)
-        )
-        .is_err()
-    );
+    assert!(convert_request(
+        "claude:messages",
+        "claude:messages",
+        &body,
+        &FormatContext::default().with_strict_format_conversion(true)
+    )
+    .is_err());
 }
 
 #[test]
@@ -312,11 +296,9 @@ fn claude_id_encoding_preserves_legacy_and_roundtrips_reserved_or_unicode_ids() 
     ] {
         let encoded = claude_compatible_tool_use_id(id);
         assert_eq!(claude_original_tool_use_id(&encoded), id);
-        assert!(
-            encoded
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-        );
+        assert!(encoded
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'));
         if !id.starts_with("toolu_aether_") && id.is_ascii() && !id.contains([':', '#']) {
             assert_eq!(encoded, id);
         }
@@ -326,15 +308,13 @@ fn claude_id_encoding_preserves_legacy_and_roundtrips_reserved_or_unicode_ids() 
 #[test]
 fn malformed_video_is_rejected_and_inline_video_keeps_its_mime_type() {
     let mut body = json!({"model":"m","messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":""}}]}]});
-    assert!(
-        convert_request(
-            "openai:chat",
-            "gemini:generate_content",
-            &body,
-            &FormatContext::default()
-        )
-        .is_err()
-    );
+    assert!(convert_request(
+        "openai:chat",
+        "gemini:generate_content",
+        &body,
+        &FormatContext::default()
+    )
+    .is_err());
     body["messages"][0]["content"][0]["video_url"]["url"] = json!("data:video/webm;base64,aA==");
     let out = convert("openai:chat", "gemini:generate_content", &body);
     assert_eq!(
@@ -344,15 +324,13 @@ fn malformed_video_is_rejected_and_inline_video_keeps_its_mime_type() {
     let parsed = parse_request("openai:chat", &body, &FormatContext::default()).unwrap();
     assert!(emit_request("claude:messages", &parsed, &FormatContext::default()).is_err());
     body["messages"][0]["content"][0]["video_url"]["url"] = json!("data:audio/mpeg;base64,aA==");
-    assert!(
-        convert_request(
-            "openai:chat",
-            "gemini:generate_content",
-            &body,
-            &FormatContext::default()
-        )
-        .is_err()
-    );
+    assert!(convert_request(
+        "openai:chat",
+        "gemini:generate_content",
+        &body,
+        &FormatContext::default()
+    )
+    .is_err());
 }
 
 #[test]
@@ -445,14 +423,12 @@ fn responses_include_omission_is_reported_as_dropped() {
         .fields
         .iter()
         .any(|field| field.field == "include" && field.status == ConversionFieldStatus::Dropped));
-    assert!(
-        !converted
-            .report
-            .fields
-            .iter()
-            .any(|field| field.field == "include"
-                && field.status == ConversionFieldStatus::ExtensionPreserved)
-    );
+    assert!(!converted
+        .report
+        .fields
+        .iter()
+        .any(|field| field.field == "include"
+            && field.status == ConversionFieldStatus::ExtensionPreserved));
 }
 
 #[test]
@@ -490,33 +466,27 @@ fn invalid_source_messages_and_roles_fail_before_emitting_a_request() {
     }
     for role in [json!("unknown-role"), json!(7)] {
         let body = json!({"model":"m","input":[{"type":"message","role":role,"content":"hi"}]});
-        assert!(
-            convert_request(
-                "openai:responses",
-                "openai:chat",
-                &body,
-                &FormatContext::default()
-            )
-            .is_err()
-        );
+        assert!(convert_request(
+            "openai:responses",
+            "openai:chat",
+            &body,
+            &FormatContext::default()
+        )
+        .is_err());
     }
     // The existing legacy function role and Gemini's omitted user role remain valid.
-    assert!(
-        parse_request(
-            "openai:chat",
-            &json!({"messages":[{"role":"function","name":"f","content":"ok"}]}),
-            &FormatContext::default()
-        )
-        .is_ok()
-    );
-    assert!(
-        parse_request(
-            "gemini:generate_content",
-            &json!({"contents":[{"parts":[{"text":"hi"}]}]}),
-            &FormatContext::default()
-        )
-        .is_ok()
-    );
+    assert!(parse_request(
+        "openai:chat",
+        &json!({"messages":[{"role":"function","name":"f","content":"ok"}]}),
+        &FormatContext::default()
+    )
+    .is_ok());
+    assert!(parse_request(
+        "gemini:generate_content",
+        &json!({"contents":[{"parts":[{"text":"hi"}]}]}),
+        &FormatContext::default()
+    )
+    .is_ok());
 }
 
 #[test]
@@ -538,15 +508,13 @@ fn claude_target_model_controls_adaptive_thinking_and_strict_blocks_budget_reduc
     assert!(
         matches!(convert_request("openai:chat", "claude:messages", &body, &ctx), Err(FormatError::LossyConversionBlocked { field, .. }) if field == "thinking.budget_tokens")
     );
-    assert!(
-        convert_request(
-            "openai:chat",
-            "claude:messages",
-            &body,
-            &FormatContext::default().with_mapped_model("claude-sonnet-4-5")
-        )
-        .is_ok()
-    );
+    assert!(convert_request(
+        "openai:chat",
+        "claude:messages",
+        &body,
+        &FormatContext::default().with_mapped_model("claude-sonnet-4-5")
+    )
+    .is_ok());
 }
 
 #[test]
@@ -649,11 +617,9 @@ fn gemini_small_output_limit_does_not_change_unspecified_or_native_thinking() {
     )
     .unwrap();
     assert_eq!(converted["generationConfig"]["maxOutputTokens"], 64);
-    assert!(
-        converted["generationConfig"]
-            .get("thinkingConfig")
-            .is_none()
-    );
+    assert!(converted["generationConfig"]
+        .get("thinkingConfig")
+        .is_none());
     let native = json!({"model":"gemini-2.5-pro",
         "contents":[{"role":"user","parts":[{"text":"hello"}]}],
         "generationConfig":{"maxOutputTokens":64,"thinkingConfig":{"thinkingBudget":0}}});

@@ -1,7 +1,7 @@
 //! Fit a refused request by omitting old media, never current inputs or tool data.
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const OMITTED: &str =
     "[An earlier image was omitted to keep this request within the model's limit.]";
@@ -481,14 +481,12 @@ mod tests {
             "keep tool output"
         );
         assert!(fit_bytes("claude:messages", &body, 1024).is_none());
-        assert!(
-            fit_count(
-                "claude:messages",
-                &json!({"messages":[body["messages"][1].clone(),body["messages"][1].clone()]}),
-                1
-            )
-            .is_some()
-        );
+        assert!(fit_count(
+            "claude:messages",
+            &json!({"messages":[body["messages"][1].clone(),body["messages"][1].clone()]}),
+            1
+        )
+        .is_some());
     }
 
     #[test]
@@ -520,10 +518,18 @@ mod tests {
         }
         let key = if file {
             media[if snake { "file_uri" } else { "fileUri" }] = data.into();
-            if snake { "file_data" } else { "fileData" }
+            if snake {
+                "file_data"
+            } else {
+                "fileData"
+            }
         } else {
             media["data"] = data.into();
-            if snake { "inline_data" } else { "inlineData" }
+            if snake {
+                "inline_data"
+            } else {
+                "inlineData"
+            }
         };
         let mut part = json!({});
         part[key] = media;

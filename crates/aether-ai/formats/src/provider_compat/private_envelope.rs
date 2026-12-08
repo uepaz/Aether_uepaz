@@ -892,9 +892,11 @@ fn restore_private_gemini_tool_inputs(data: &mut Value, report_context: &Value) 
         changed
     }
     if let Some(chunks) = data.get_mut("chunks").and_then(Value::as_array_mut) {
-        chunks.iter_mut().fold(false, |changed, chunk| {
-            restore_response(chunk, report_context) || changed
-        })
+        let mut changed = false;
+        for chunk in chunks {
+            changed |= restore_response(chunk, report_context);
+        }
+        changed
     } else {
         restore_response(data, report_context)
     }

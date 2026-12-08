@@ -315,9 +315,14 @@ fn bridge_native_sync_json_to_stream(
         }
         "gemini:generate_content"
             if body.as_object().is_some_and(|object| {
-                let object = crate::formats::gemini::generate_content::response::gemini_response_object(object);
+                let object =
+                    crate::formats::gemini::generate_content::response::gemini_response_object(
+                        object,
+                    );
                 object.get("candidates").is_some_and(Value::is_array)
-                    || object.get("promptFeedback").or_else(|| object.get("prompt_feedback"))
+                    || object
+                        .get("promptFeedback")
+                        .or_else(|| object.get("prompt_feedback"))
                         .is_some_and(Value::is_object)
             }) =>
         {
@@ -399,8 +404,8 @@ fn adapt_bridge_response(
         .and_then(Value::as_str)
         .unwrap_or_default();
     if !crate::formats::shared::json_fence::requests_json(report_context)
-        && !(matches!(client_format, "claude:messages" | "gemini:generate_content")
-            && !ctx.strict_format_conversion)
+        && (ctx.strict_format_conversion
+            || !matches!(client_format, "claude:messages" | "gemini:generate_content"))
         && !crate::provider_compat::tool_args_cr::enabled(
             model,
             report_context,

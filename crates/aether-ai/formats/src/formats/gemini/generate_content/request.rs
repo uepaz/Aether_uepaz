@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::{
     formats::{
@@ -11,21 +11,20 @@ use crate::{
             map_thinking_budget_to_openai_reasoning_effort,
         },
         shared::model_directives::{
-            ReasoningEffort, gemini_minimum_thinking_budget, gemini_model_supports_mixed_tools,
-            gemini_model_uses_thinking_level,
+            gemini_minimum_thinking_budget, gemini_model_supports_mixed_tools,
+            gemini_model_uses_thinking_level, ReasoningEffort,
         },
     },
     protocol::canonical::{
-        CanonicalContentBlock, CanonicalMessage, CanonicalRequest, CanonicalResponseFormat,
-        CanonicalRole, CanonicalToolChoice, CanonicalToolDefinition,
-        OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE, apply_gemini_request_extensions,
-        canonical_extension_object_mut, canonical_instruction_reminder,
-        canonical_openai_reasoning_effort, extract_gemini_model_from_path,
-        gemini_contents_to_canonical_messages, gemini_extensions, gemini_generation_config,
-        gemini_generation_config_extra, gemini_google_search_grounding,
+        apply_gemini_request_extensions, canonical_extension_object_mut,
+        canonical_instruction_reminder, canonical_openai_reasoning_effort,
+        extract_gemini_model_from_path, gemini_contents_to_canonical_messages, gemini_extensions,
+        gemini_generation_config, gemini_generation_config_extra, gemini_google_search_grounding,
         gemini_response_format_to_canonical, gemini_system_to_canonical_instructions,
         gemini_thinking_to_canonical, gemini_tool_choice_to_canonical, gemini_tools_to_canonical,
-        gemini_value_by_case, is_cross_format_tool_result,
+        gemini_value_by_case, is_cross_format_tool_result, CanonicalContentBlock, CanonicalMessage,
+        CanonicalRequest, CanonicalResponseFormat, CanonicalRole, CanonicalToolChoice,
+        CanonicalToolDefinition, OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE,
     },
 };
 

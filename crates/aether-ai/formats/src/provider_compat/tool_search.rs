@@ -34,12 +34,20 @@ pub fn normalize_tool_search_arguments(item: &mut Value) -> bool {
                 *number = replacement;
                 true
             }
-            Value::Array(values) => values.iter_mut().fold(false, |changed, value| {
-                normalize(value, depth + 1, remaining) || changed
-            }),
-            Value::Object(object) => object.values_mut().fold(false, |changed, value| {
-                normalize(value, depth + 1, remaining) || changed
-            }),
+            Value::Array(values) => {
+                let mut changed = false;
+                for value in values {
+                    changed |= normalize(value, depth + 1, remaining);
+                }
+                changed
+            }
+            Value::Object(object) => {
+                let mut changed = false;
+                for value in object.values_mut() {
+                    changed |= normalize(value, depth + 1, remaining);
+                }
+                changed
+            }
             _ => false,
         }
     }
@@ -48,13 +56,13 @@ pub fn normalize_tool_search_arguments(item: &mut Value) -> bool {
 }
 
 pub fn normalize_response_arguments(body: &mut Value) -> bool {
-    body.get_mut("output")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .fold(false, |changed, item| {
-            normalize_tool_search_arguments(item) || changed
-        })
+    let mut changed = false;
+    if let Some(output) = body.get_mut("output").and_then(Value::as_array_mut) {
+        for item in output {
+            changed |= normalize_tool_search_arguments(item);
+        }
+    }
+    changed
 }
 
 pub(crate) fn is_additional_tools_item(value: &Value) -> bool {
@@ -81,10 +89,10 @@ fn loaded_tools(item: &Value) -> Option<&Vec<Value>> {
     // search call or change the result's call_id while reading those identities.
     let object = item.as_object()?;
     if object.get("type")?.as_str()? != "tool_search_output"
-        || !object
+        || object
             .get("call_id")
             .and_then(Value::as_str)
-            .is_some_and(|id| !id.trim().is_empty())
+            .is_none_or(|id| id.trim().is_empty())
         || object
             .get("status")
             .is_some_and(|status| status != "completed")
@@ -325,7 +333,7 @@ pub(crate) fn lift_additional_tools(body: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::registry::{FormatContext, convert_request, convert_response};
+    use crate::formats::registry::{convert_request, convert_response, FormatContext};
     use serde_json::json;
 
     #[test]
@@ -359,11 +367,9 @@ mod tests {
                 .count(),
             1
         );
-        assert!(
-            actual
-                .iter()
-                .any(|tool| tool_identity(tool) == Some(("function", "exec")))
-        );
+        assert!(actual
+            .iter()
+            .any(|tool| tool_identity(tool) == Some(("function", "exec"))));
     }
 
     #[test]
@@ -525,15 +531,13 @@ mod tests {
         .unwrap();
         assert_eq!(emitted["output"], response["output"]);
         for target in ["openai:chat", "claude:messages", "gemini:generate_content"] {
-            assert!(
-                convert_response(
-                    "openai:responses",
-                    target,
-                    &response,
-                    &FormatContext::default()
-                )
-                .is_err()
-            );
+            assert!(convert_response(
+                "openai:responses",
+                target,
+                &response,
+                &FormatContext::default()
+            )
+            .is_err());
         }
     }
 
@@ -566,15 +570,13 @@ mod tests {
                     !serialized.contains("tool_search"),
                     "server trace must not become a client function: {emitted}"
                 );
-                assert!(
-                    convert_response(
-                        "openai:responses",
-                        target,
-                        &response,
-                        &FormatContext::default().with_strict_format_conversion(true)
-                    )
-                    .is_err()
-                );
+                assert!(convert_response(
+                    "openai:responses",
+                    target,
+                    &response,
+                    &FormatContext::default().with_strict_format_conversion(true)
+                )
+                .is_err());
             }
         }
     }
@@ -608,15 +610,13 @@ mod tests {
                 !serialized.contains("tool_search") && !serialized.contains("defer_loading"),
                 "{target}: {emitted}"
             );
-            assert!(
-                convert_request(
-                    "openai:responses",
-                    target,
-                    &history,
-                    &FormatContext::default().with_strict_format_conversion(true)
-                )
-                .is_err()
-            );
+            assert!(convert_request(
+                "openai:responses",
+                target,
+                &history,
+                &FormatContext::default().with_strict_format_conversion(true)
+            )
+            .is_err());
         }
     }
 
@@ -690,11 +690,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(
-            String::from_utf8(native.sse_body)
-                .unwrap()
-                .contains("tool_search_call")
-        );
+        assert!(String::from_utf8(native.sse_body)
+            .unwrap()
+            .contains("tool_search_call"));
         for target in ["openai:chat", "claude:messages", "gemini:generate_content"] {
             match maybe_bridge_standard_sync_json_to_stream(
                 &response,

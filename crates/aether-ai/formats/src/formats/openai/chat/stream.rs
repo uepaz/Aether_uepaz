@@ -598,7 +598,10 @@ enum OpenAIResponsesOutputItemKey {
 
 impl OpenAIChatProviderState {
     pub(crate) fn citation_observation() -> Self {
-        Self { citations_observation_only: true, ..Self::default() }
+        Self {
+            citations_observation_only: true,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn terminal_observation() -> Self {
@@ -813,7 +816,9 @@ impl OpenAIChatProviderState {
             if let Some(annotations) = delta.get("annotations") {
                 recognized_delta = true;
                 if !annotations.is_null() && !self.citations_observation_only {
-                    for annotation in annotations.as_array().ok_or_else(|| AiSurfaceFinalizeError::new("Chat annotations must be an array"))? {
+                    for annotation in annotations.as_array().ok_or_else(|| {
+                        AiSurfaceFinalizeError::new("Chat annotations must be an array")
+                    })? {
                         self.citations.observe("chat", annotation, true);
                     }
                 }
@@ -1438,20 +1443,41 @@ impl OpenAIChatProviderState {
         self.flush_audio(report_context, &mut frames)?;
         frames.extend(self.finish_frames(report_context));
         self.close_custom_frames(report_context, &mut frames)?;
-        if !self.citations_observation_only {self.citations.take_ready(true)?;}
+        if !self.citations_observation_only {
+            self.citations.take_ready(true)?;
+        }
         Ok(frames)
     }
 
-    fn flush_citations(&mut self, report_context: &Value, frames: &mut Vec<CanonicalStreamFrame>, finished: bool) -> Result<(), AiSurfaceFinalizeError> {
-        if self.citations_observation_only {return Ok(());}
+    fn flush_citations(
+        &mut self,
+        report_context: &Value,
+        frames: &mut Vec<CanonicalStreamFrame>,
+        finished: bool,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        if self.citations_observation_only {
+            return Ok(());
+        }
         for frame in frames.iter() {
-            if let CanonicalStreamEvent::TextDelta(text) = &frame.event { self.citations.text("chat", text); }
+            if let CanonicalStreamEvent::TextDelta(text) = &frame.event {
+                self.citations.text("chat", text);
+            }
         }
         let citations = self.citations.take_ready(finished)?;
         if !citations.is_empty() {
             let (id, model) = self.identity(report_context);
-            let position = frames.iter().position(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. })).unwrap_or(frames.len());
-            frames.insert(position, CanonicalStreamFrame {id, model, event: CanonicalStreamEvent::Citations(citations)});
+            let position = frames
+                .iter()
+                .position(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. }))
+                .unwrap_or(frames.len());
+            frames.insert(
+                position,
+                CanonicalStreamFrame {
+                    id,
+                    model,
+                    event: CanonicalStreamEvent::Citations(citations),
+                },
+            );
         }
         Ok(())
     }
@@ -1459,7 +1485,10 @@ impl OpenAIChatProviderState {
 
 impl OpenAIResponsesProviderState {
     pub(crate) fn citation_observation() -> Self {
-        Self { citations_observation_only: true, ..Self::default() }
+        Self {
+            citations_observation_only: true,
+            ..Self::default()
+        }
     }
     pub(crate) fn observed_end(&self) -> bool {
         self.finished
@@ -1582,7 +1611,9 @@ impl OpenAIResponsesProviderState {
             self.ensure_started(report_context, out);
             return;
         }
-        if !self.citations_observation_only {self.citations.text(&key, text);}
+        if !self.citations_observation_only {
+            self.citations.text(&key, text);
+        }
         self.text_parts.entry(key).or_default().push_str(text);
         self.ensure_started(report_context, out);
         let (id, model) = self.identity(report_context);
@@ -1613,7 +1644,9 @@ impl OpenAIResponsesProviderState {
             } else if current.as_str() == text || current.starts_with(text) {
                 String::new()
             } else {
-                if !self.citations_observation_only {self.citations.invalidate_part(&key);}
+                if !self.citations_observation_only {
+                    self.citations.invalidate_part(&key);
+                }
                 text.to_string()
             };
             if !missing.is_empty() {
@@ -1624,7 +1657,9 @@ impl OpenAIResponsesProviderState {
         if missing.is_empty() {
             return;
         }
-        if !self.citations_observation_only {self.citations.text(&key, &missing);}
+        if !self.citations_observation_only {
+            self.citations.text(&key, &missing);
+        }
         self.ensure_started(report_context, out);
         let (id, model) = self.identity(report_context);
         out.push(CanonicalStreamFrame {
@@ -2395,9 +2430,16 @@ impl OpenAIResponsesProviderState {
                     }
                 }
                 if !self.citations_observation_only {
-                    if let Some(annotations) = content.get("annotations").and_then(Value::as_array) {
-                        let key = Self::text_part_key_from_message_item(output_index, item, content_index);
-                        for annotation in annotations {self.citations.observe(&key, annotation, false);}
+                    if let Some(annotations) = content.get("annotations").and_then(Value::as_array)
+                    {
+                        let key = Self::text_part_key_from_message_item(
+                            output_index,
+                            item,
+                            content_index,
+                        );
+                        for annotation in annotations {
+                            self.citations.observe(&key, annotation, false);
+                        }
                     }
                 }
             } else if content.get("type").and_then(Value::as_str) == Some("refusal") {
@@ -2830,8 +2872,16 @@ impl OpenAIResponsesProviderState {
             "response.output_text.annotation.added" => {
                 self.ensure_started(report_context, &mut out);
                 if !self.citations_observation_only {
-                    let annotation = value.get("annotation").ok_or_else(|| AiSurfaceFinalizeError::new("Responses annotation event is missing its annotation"))?;
-                    self.citations.observe(&Self::text_part_key_from_event(value), annotation, false);
+                    let annotation = value.get("annotation").ok_or_else(|| {
+                        AiSurfaceFinalizeError::new(
+                            "Responses annotation event is missing its annotation",
+                        )
+                    })?;
+                    self.citations.observe(
+                        &Self::text_part_key_from_event(value),
+                        annotation,
+                        false,
+                    );
                 }
             }
             "response.content_part.added" | "response.content_part.done" => {
@@ -2844,9 +2894,13 @@ impl OpenAIResponsesProviderState {
                             }
                         }
                         if !self.citations_observation_only {
-                            if let Some(annotations) = part.get("annotations").and_then(Value::as_array) {
+                            if let Some(annotations) =
+                                part.get("annotations").and_then(Value::as_array)
+                            {
                                 let key = Self::text_part_key_from_event(value);
-                                for annotation in annotations {self.citations.observe(&key, annotation, false);}
+                                for annotation in annotations {
+                                    self.citations.observe(&key, annotation, false);
+                                }
                             }
                         }
                     } else if part.get("type").and_then(Value::as_str) == Some("refusal") {
@@ -3041,12 +3095,10 @@ impl OpenAIResponsesProviderState {
                         .unwrap_or("custom_tool")
                         .to_string();
                 }
-                if !self.terminal_only {
-                    if !Self::append_custom_input(state, delta, false, false) {
-                        return Err(AiSurfaceFinalizeError::new(
-                            "invalid or oversized custom tool input",
-                        ));
-                    }
+                if !self.terminal_only && !Self::append_custom_input(state, delta, false, false) {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "invalid or oversized custom tool input",
+                    ));
                 }
                 self.emit_ready_tool_call(report_context, &mut out, index);
             }
@@ -3075,12 +3127,10 @@ impl OpenAIResponsesProviderState {
                         .unwrap_or("custom_tool")
                         .to_string();
                 }
-                if !self.terminal_only {
-                    if !Self::append_custom_input(state, input, true, true) {
-                        return Err(AiSurfaceFinalizeError::new(
-                            "custom tool input disagrees with streamed fragments",
-                        ));
-                    }
+                if !self.terminal_only && !Self::append_custom_input(state, input, true, true) {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "custom tool input disagrees with streamed fragments",
+                    ));
                 }
                 self.emit_ready_tool_call(report_context, &mut out, index);
             }
@@ -3351,13 +3401,30 @@ impl OpenAIResponsesProviderState {
         Ok(out)
     }
 
-    fn flush_citations(&mut self, report_context: &Value, out: &mut Vec<CanonicalStreamFrame>, finished: bool) -> Result<(), AiSurfaceFinalizeError> {
-        if self.citations_observation_only {return Ok(());}
+    fn flush_citations(
+        &mut self,
+        report_context: &Value,
+        out: &mut Vec<CanonicalStreamFrame>,
+        finished: bool,
+    ) -> Result<(), AiSurfaceFinalizeError> {
+        if self.citations_observation_only {
+            return Ok(());
+        }
         let citations = self.citations.take_ready(finished)?;
         if !citations.is_empty() {
             let (id, model) = self.identity(report_context);
-            let position = out.iter().position(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. })).unwrap_or(out.len());
-            out.insert(position, CanonicalStreamFrame {id, model, event: CanonicalStreamEvent::Citations(citations)});
+            let position = out
+                .iter()
+                .position(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. }))
+                .unwrap_or(out.len());
+            out.insert(
+                position,
+                CanonicalStreamFrame {
+                    id,
+                    model,
+                    event: CanonicalStreamEvent::Citations(citations),
+                },
+            );
         }
         Ok(())
     }
@@ -3677,8 +3744,14 @@ impl OpenAIChatClientEmitter {
             }
             CanonicalStreamEvent::Citations(citations) => {
                 let annotations = crate::formats::shared::citations::canonical_citations_to_openai_chat_annotations(&citations);
-                if annotations.iter().any(|annotation| !crate::formats::shared::citations::openai_url_annotation_has_span(annotation, None)) {
-                    return Err(AiSurfaceFinalizeError::new("Chat URL citations require a reliable answer span"));
+                if annotations.iter().any(|annotation| {
+                    !crate::formats::shared::citations::openai_url_annotation_has_span(
+                        annotation, None,
+                    )
+                }) {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "Chat URL citations require a reliable answer span",
+                    ));
                 }
                 if annotations.is_empty() {
                     return Ok(Vec::new());
@@ -4036,13 +4109,15 @@ impl OpenAIChatClientEmitter {
         } else {
             Some("stop")
         };
-        bytes.extend(self.encode_chunk(build_openai_chat_finish_chunk(
-            self.response_id
-                .as_deref()
-                .unwrap_or("chatcmpl-local-stream"),
-            self.model.as_deref().unwrap_or("unknown"),
-            fallback_reason,
-        ))?);
+        bytes.extend(
+            self.encode_chunk(build_openai_chat_finish_chunk(
+                self.response_id
+                    .as_deref()
+                    .unwrap_or("chatcmpl-local-stream"),
+                self.model.as_deref().unwrap_or("unknown"),
+                fallback_reason,
+            ))?,
+        );
         self.finished = true;
         bytes.extend(encode_done_sse());
         Ok(bytes)
@@ -5037,8 +5112,14 @@ impl OpenAIResponsesClientEmitter {
             }
             CanonicalStreamEvent::Citations(citations) => {
                 let annotations = canonical_citations_to_openai_annotations(&citations);
-                if annotations.iter().any(|annotation| !crate::formats::shared::citations::openai_url_annotation_has_span(annotation, None)) {
-                    return Err(AiSurfaceFinalizeError::new("Responses URL citations require a reliable answer span"));
+                if annotations.iter().any(|annotation| {
+                    !crate::formats::shared::citations::openai_url_annotation_has_span(
+                        annotation, None,
+                    )
+                }) {
+                    return Err(AiSurfaceFinalizeError::new(
+                        "Responses URL citations require a reliable answer span",
+                    ));
                 }
                 if annotations.is_empty() {
                     return Ok(Vec::new());
@@ -5550,10 +5631,9 @@ impl OpenAIResponsesClientEmitter {
                     openai_stream_terminal_error_body(&payload).unwrap_or(payload)
                 };
                 if event == "response.failed" && payload.get("response").is_none() {
-                    let error = payload
-                        .get("error")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type": "server_error", "message": "Upstream stream failed"}));
+                    let error = payload.get("error").cloned().unwrap_or_else(
+                        || json!({"type": "server_error", "message": "Upstream stream failed"}),
+                    );
                     payload = json!({
                         "type": "response.failed",
                         "error": error.clone(),
@@ -6736,7 +6816,7 @@ mod tests {
                 } => Some((finish_reason, usage)),
                 _ => None,
             })
-            .last()
+            .next_back()
             .unwrap();
         assert_eq!(reason.as_deref(), Some("length"));
         let usage = usage.as_ref().unwrap();

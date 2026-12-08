@@ -162,9 +162,8 @@ impl JsonFenceStream {
         let text = std::mem::take(&mut self.held);
         let text = if complete {
             unfence(&text)
-                .map(|unwrapped| {
+                .inspect(|_| {
                     self.removed = self.removed.saturating_add(1);
-                    unwrapped
                 })
                 .unwrap_or(text)
         } else {

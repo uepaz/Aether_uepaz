@@ -123,59 +123,6 @@ pub(crate) fn merge_chat_stream_usage(current: &mut Option<Value>, update: Optio
     true
 }
 
-#[cfg(test)]
-mod stream_merge_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn round11_chat_usage_merge_keeps_zero_alias_priority_and_extension_snapshot() {
-        let mut usage = None;
-        assert!(merge_chat_stream_usage(
-            &mut usage,
-            Some(&json!({"prompt_tokens":2,"total_tokens":2,"vendor":{"trace":"first"}}))
-        ));
-        assert!(merge_chat_stream_usage(
-            &mut usage,
-            Some(
-                &json!({"output_tokens":3,"output_tokens_details":{"reasoning_tokens":2},"vendor":{"trace":"last"}})
-            )
-        ));
-        assert_eq!(
-            usage.as_ref().unwrap(),
-            &json!({"prompt_tokens":2,"completion_tokens":3,"total_tokens":5,"completion_tokens_details":{"reasoning_tokens":2},"vendor":{"trace":"last"}})
-        );
-        assert!(merge_chat_stream_usage(
-            &mut usage,
-            Some(
-                &json!({"prompt_tokens":0,"input_tokens":99,"completion_tokens":0,"total_tokens":17})
-            )
-        ));
-        let usage = usage.unwrap();
-        assert_eq!(usage["prompt_tokens"], 0);
-        assert_eq!(usage["completion_tokens"], 0);
-        assert_eq!(usage["total_tokens"], 17);
-        assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 2);
-    }
-
-    #[test]
-    fn round11_chat_usage_merge_ignores_empty_and_invalid_snapshots() {
-        let mut usage = Some(json!({"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}));
-        let expected = usage.clone();
-        for invalid in [
-            Value::Null,
-            json!({}),
-            json!({"prompt_tokens":null}),
-            json!({"completion_tokens":"3"}),
-            json!({"prompt_tokens":-1}),
-            json!({"vendor":{"prompt_tokens":7}}),
-        ] {
-            assert!(!merge_chat_stream_usage(&mut usage, Some(&invalid)));
-            assert_eq!(usage, expected);
-        }
-    }
-}
-
 impl OpenAiUsageFormat {
     pub fn input_tokens(self, usage: &Map<String, Value>) -> Option<&Value> {
         self.field(usage, "prompt_tokens", "input_tokens")
@@ -239,6 +186,59 @@ impl OpenAiUsageFormat {
         match self {
             Self::Chat => (chat, responses),
             Self::Responses => (responses, chat),
+        }
+    }
+}
+
+#[cfg(test)]
+mod stream_merge_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn round11_chat_usage_merge_keeps_zero_alias_priority_and_extension_snapshot() {
+        let mut usage = None;
+        assert!(merge_chat_stream_usage(
+            &mut usage,
+            Some(&json!({"prompt_tokens":2,"total_tokens":2,"vendor":{"trace":"first"}}))
+        ));
+        assert!(merge_chat_stream_usage(
+            &mut usage,
+            Some(
+                &json!({"output_tokens":3,"output_tokens_details":{"reasoning_tokens":2},"vendor":{"trace":"last"}})
+            )
+        ));
+        assert_eq!(
+            usage.as_ref().unwrap(),
+            &json!({"prompt_tokens":2,"completion_tokens":3,"total_tokens":5,"completion_tokens_details":{"reasoning_tokens":2},"vendor":{"trace":"last"}})
+        );
+        assert!(merge_chat_stream_usage(
+            &mut usage,
+            Some(
+                &json!({"prompt_tokens":0,"input_tokens":99,"completion_tokens":0,"total_tokens":17})
+            )
+        ));
+        let usage = usage.unwrap();
+        assert_eq!(usage["prompt_tokens"], 0);
+        assert_eq!(usage["completion_tokens"], 0);
+        assert_eq!(usage["total_tokens"], 17);
+        assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 2);
+    }
+
+    #[test]
+    fn round11_chat_usage_merge_ignores_empty_and_invalid_snapshots() {
+        let mut usage = Some(json!({"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}));
+        let expected = usage.clone();
+        for invalid in [
+            Value::Null,
+            json!({}),
+            json!({"prompt_tokens":null}),
+            json!({"completion_tokens":"3"}),
+            json!({"prompt_tokens":-1}),
+            json!({"vendor":{"prompt_tokens":7}}),
+        ] {
+            assert!(!merge_chat_stream_usage(&mut usage, Some(&invalid)));
+            assert_eq!(usage, expected);
         }
     }
 }

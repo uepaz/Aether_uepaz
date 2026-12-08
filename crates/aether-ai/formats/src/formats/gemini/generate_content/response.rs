@@ -1,4 +1,4 @@
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::{
     formats::context::FormatContext,
@@ -6,12 +6,12 @@ use crate::{
         canonical_citations_to_claude_citations, canonical_citations_to_openai_annotations,
     },
     protocol::canonical::{
-        CLAUDE_EXTENSION_NAMESPACE, CanonicalContentBlock, CanonicalResponse,
-        CanonicalResponseOutput, CanonicalRole, CanonicalStopReason, CanonicalUsage,
-        OPENAI_RESPONSES_EXTENSION_NAMESPACE, canonical_extension_object_mut,
-        canonical_usage_total_input_tokens, canonical_usage_total_tokens_for_inclusive_input,
-        gemini_extensions, gemini_part_to_canonical_block, gemini_stop_reason_to_canonical,
-        gemini_usage_to_canonical,
+        canonical_extension_object_mut, canonical_usage_total_input_tokens,
+        canonical_usage_total_tokens_for_inclusive_input, gemini_extensions,
+        gemini_part_to_canonical_block, gemini_stop_reason_to_canonical, gemini_usage_to_canonical,
+        CanonicalContentBlock, CanonicalResponse, CanonicalResponseOutput, CanonicalRole,
+        CanonicalStopReason, CanonicalUsage, CLAUDE_EXTENSION_NAMESPACE,
+        OPENAI_RESPONSES_EXTENSION_NAMESPACE,
     },
 };
 
@@ -1093,15 +1093,13 @@ mod tests {
         // Retaining unanchored evidence internally does not make an OpenAI
         // annotation without its mandatory answer indices valid on the wire.
         for target in ["openai:chat", "openai:responses"] {
-            assert!(
-                crate::convert_response(
-                    "gemini:generate_content",
-                    target,
-                    &body,
-                    &FormatContext::default(),
-                )
-                .is_err()
-            );
+            assert!(crate::convert_response(
+                "gemini:generate_content",
+                target,
+                &body,
+                &FormatContext::default(),
+            )
+            .is_err());
         }
     }
 

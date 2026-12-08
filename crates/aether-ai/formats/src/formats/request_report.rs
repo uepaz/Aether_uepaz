@@ -468,7 +468,7 @@ fn custom_tools_as_function_count(
     after: &CanonicalRequest,
     target: FormatId,
 ) -> usize {
-    use super::openai::namespace::{NamespaceToolAliases, gemini_tool_name};
+    use super::openai::namespace::{gemini_tool_name, NamespaceToolAliases};
     use crate::protocol::canonical::canonical_tool_is_openai_custom;
     use std::collections::BTreeMap;
 
@@ -725,7 +725,7 @@ fn misplaced_tool_results(request: &CanonicalRequest) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FormatContext, convert_request_with_report};
+    use crate::{convert_request_with_report, FormatContext};
     use serde_json::json;
 
     #[test]
@@ -792,12 +792,10 @@ mod tests {
             &emitted,
         )
         .unwrap();
-        assert!(
-            !report
-                .actions
-                .iter()
-                .any(|action| action.rule == RequestConversionRule::RefusalAsText)
-        );
+        assert!(!report
+            .actions
+            .iter()
+            .any(|action| action.rule == RequestConversionRule::RefusalAsText));
     }
 
     #[test]
@@ -892,18 +890,16 @@ mod tests {
         let mut absent = emitted.clone();
         absent["tools"].as_array_mut().unwrap().remove(0);
         assert!(action(&source, &absent).is_none());
-        assert!(
-            !request_conversion_report_for_emitted_body(
-                "openai:responses",
-                "openai:responses",
-                &source,
-                &source
-            )
-            .unwrap()
-            .actions
-            .iter()
-            .any(|action| action.rule == RequestConversionRule::CustomToolsAsFunctions)
-        );
+        assert!(!request_conversion_report_for_emitted_body(
+            "openai:responses",
+            "openai:responses",
+            &source,
+            &source
+        )
+        .unwrap()
+        .actions
+        .iter()
+        .any(|action| action.rule == RequestConversionRule::CustomToolsAsFunctions));
     }
 
     #[test]
@@ -991,22 +987,18 @@ mod tests {
         assert!(!raw.contains("discarded bad result"));
         assert!(raw.contains("kept good result"));
         assert!(raw.contains("kept orphan text"));
-        assert!(
-            converted
-                .report
-                .actions
-                .iter()
-                .any(|action| action.rule == RequestConversionRule::ToolHistoryRepaired)
-        );
-        assert!(
-            crate::convert_request(
-                "openai:responses",
-                "claude:messages",
-                &body,
-                &FormatContext::default().with_strict_format_conversion(true)
-            )
-            .is_err()
-        );
+        assert!(converted
+            .report
+            .actions
+            .iter()
+            .any(|action| action.rule == RequestConversionRule::ToolHistoryRepaired));
+        assert!(crate::convert_request(
+            "openai:responses",
+            "claude:messages",
+            &body,
+            &FormatContext::default().with_strict_format_conversion(true)
+        )
+        .is_err());
         let alone = json!({"model":"gpt","input":[{"role":"user","content":"start"},{"type":"function_call","call_id":"bad","name":" ","arguments":"{}"}]});
         let converted = convert_request_with_report(
             "openai:responses",
@@ -1015,13 +1007,11 @@ mod tests {
             &FormatContext::default(),
         )
         .unwrap();
-        assert!(
-            converted
-                .report
-                .actions
-                .iter()
-                .any(|action| action.rule == RequestConversionRule::ToolHistoryRepaired)
-        );
+        assert!(converted
+            .report
+            .actions
+            .iter()
+            .any(|action| action.rule == RequestConversionRule::ToolHistoryRepaired));
     }
 
     #[test]
@@ -1073,19 +1063,20 @@ mod tests {
             &FormatContext::default().with_mapped_model("claude-sonnet-4"),
         )
         .unwrap();
-        assert!(
-            converted
-                .report
-                .actions
-                .iter()
-                .any(|action| action.rule == RequestConversionRule::ThinkingBudgetReduced)
-        );
-        assert!(
-            request_conversion_report_for_emitted_body("openai:chat", "openai:chat", &body, &body)
-                .unwrap()
-                .actions
-                .is_empty()
-        );
+        assert!(converted
+            .report
+            .actions
+            .iter()
+            .any(|action| action.rule == RequestConversionRule::ThinkingBudgetReduced));
+        assert!(request_conversion_report_for_emitted_body(
+            "openai:chat",
+            "openai:chat",
+            &body,
+            &body
+        )
+        .unwrap()
+        .actions
+        .is_empty());
     }
 
     #[test]
@@ -1112,12 +1103,10 @@ mod tests {
             &json!({"request":gemini}),
         )
         .unwrap();
-        assert!(
-            report
-                .actions
-                .iter()
-                .any(|action| action.rule == RequestConversionRule::LateInstructionReminder)
-        );
+        assert!(report
+            .actions
+            .iter()
+            .any(|action| action.rule == RequestConversionRule::LateInstructionReminder));
     }
 
     #[test]
@@ -1130,7 +1119,8 @@ mod tests {
         };
         let actual = build("antigravity", "gemini-2.5-pro", false, None).unwrap();
         assert_eq!(
-            actual["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["data"]["type"],
+            actual["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["data"]
+                ["type"],
             "string"
         );
         let report = request_conversion_report_for_emitted_body(
@@ -1140,17 +1130,15 @@ mod tests {
             &actual,
         )
         .unwrap();
-        assert!(
-            report
-                .actions
-                .iter()
-                .any(|action| action.rule == RequestConversionRule::GeminiFreeObjectString)
-        );
+        assert!(report
+            .actions
+            .iter()
+            .any(|action| action.rule == RequestConversionRule::GeminiFreeObjectString));
         assert!(build("antigravity", "gemini-2.5-pro", true, None).is_none());
         let ordinary = build("gemini", "gemini-2.5-pro", false, None).unwrap();
         assert_eq!(
-            ordinary["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["data"]
-                ["type"],
+            ordinary["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]
+                ["data"]["type"],
             "object"
         );
         let private = request_conversion_report_for_emitted_body(
@@ -1160,30 +1148,27 @@ mod tests {
             &json!({"request":actual}),
         )
         .unwrap();
-        assert!(
-            private
-                .actions
-                .iter()
-                .any(|action| action.rule == RequestConversionRule::GeminiFreeObjectString)
-        );
-        assert!(
-            !request_conversion_report_for_emitted_body(
-                "openai:chat",
-                "gemini:generate_content",
-                &body,
-                &ordinary
-            )
-            .unwrap()
+        assert!(private
             .actions
             .iter()
-            .any(|action| action.rule == RequestConversionRule::GeminiFreeObjectString)
-        );
+            .any(|action| action.rule == RequestConversionRule::GeminiFreeObjectString));
+        assert!(!request_conversion_report_for_emitted_body(
+            "openai:chat",
+            "gemini:generate_content",
+            &body,
+            &ordinary
+        )
+        .unwrap()
+        .actions
+        .iter()
+        .any(|action| action.rule == RequestConversionRule::GeminiFreeObjectString));
         let rules = json!([{"action":"set","path":"tools","value":ordinary["tools"]}]);
         let operator = build("antigravity", "gemini-2.5-pro", true, Some(&rules)).unwrap();
         assert_eq!(operator["tools"], ordinary["tools"]);
         let claude = build("antigravity", "claude-sonnet-4", false, None).unwrap();
         assert_eq!(
-            claude["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["data"]["type"],
+            claude["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]["data"]
+                ["type"],
             "object"
         );
     }
@@ -1218,30 +1203,26 @@ mod tests {
         assert_eq!(report.actions[0].count, 3);
         assert!(!report.actions[0].lossy);
         emitted["tools"][0]["name"] = json!("different_namespace");
-        assert!(
-            request_conversion_report_for_emitted_body(
-                "openai:responses",
-                "openai:responses",
-                &original,
-                &emitted
-            )
-            .unwrap()
-            .actions
-            .is_empty()
-        );
+        assert!(request_conversion_report_for_emitted_body(
+            "openai:responses",
+            "openai:responses",
+            &original,
+            &emitted
+        )
+        .unwrap()
+        .actions
+        .is_empty());
         emitted["tools"][0]["name"] = original["tools"][0]["name"].clone();
         emitted["input"][1]["tools"][0]["parameters"]["title"] = json!("unexplained change");
-        assert!(
-            request_conversion_report_for_emitted_body(
-                "openai:responses",
-                "openai:responses",
-                &original,
-                &emitted
-            )
-            .unwrap()
-            .actions
-            .is_empty()
-        );
+        assert!(request_conversion_report_for_emitted_body(
+            "openai:responses",
+            "openai:responses",
+            &original,
+            &emitted
+        )
+        .unwrap()
+        .actions
+        .is_empty());
     }
 
     #[test]
@@ -1286,23 +1267,24 @@ mod tests {
         );
         emitted["tools"][0]["function"]["parameters"]["title"] =
             json!("unexplained operator change");
-        assert!(
-            request_conversion_report_for_emitted_body(
-                "openai:chat",
-                "openai:chat",
-                &body,
-                &emitted
-            )
-            .unwrap()
-            .actions
-            .is_empty()
-        );
-        assert!(
-            request_conversion_report_for_emitted_body("openai:chat", "openai:chat", &body, &body)
-                .unwrap()
-                .actions
-                .is_empty()
-        );
+        assert!(request_conversion_report_for_emitted_body(
+            "openai:chat",
+            "openai:chat",
+            &body,
+            &emitted
+        )
+        .unwrap()
+        .actions
+        .is_empty());
+        assert!(request_conversion_report_for_emitted_body(
+            "openai:chat",
+            "openai:chat",
+            &body,
+            &body
+        )
+        .unwrap()
+        .actions
+        .is_empty());
 
         let before = json!({"messages":[],"tools":[{"type":"function","function":{"name":"pick","parameters":{"oneOf":[{"type":"object","properties":{"x":{"type":"string"}}}]}}}]});
         let after = json!({"messages":[],"tools":[{"type":"function","function":{"name":"pick","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}}]});
@@ -1353,10 +1335,8 @@ mod tests {
         assert!(report.actions.iter().any(|action| action.rule
             == crate::RequestConversionRule::ToolSchemaRequiredFilled
             && !action.lossy));
-        assert!(
-            !serde_json::to_string(&report)
-                .unwrap()
-                .contains("private prompt")
-        );
+        assert!(!serde_json::to_string(&report)
+            .unwrap()
+            .contains("private prompt"));
     }
 }

@@ -1356,9 +1356,11 @@ fn validate_response_conversion(
             .iter()
             .flat_map(|output| output.content.iter()),
     ) {
-        if target == FormatId::ClaudeMessages && matches!(block,
+        if target == FormatId::ClaudeMessages
+            && matches!(block,
             CanonicalContentBlock::Text { extensions, .. } if extensions.get("aether")
-                .and_then(|value| value.get("synthetic_claude_citations")).and_then(Value::as_bool) == Some(true)) {
+                .and_then(|value| value.get("synthetic_claude_citations")).and_then(Value::as_bool) == Some(true))
+        {
             return Err(FormatError::LossyConversionBlocked {
                 source_format: source.as_str().into(), target_format: target.as_str().into(),
                 field: "citations.encrypted_index".into(),
@@ -4308,8 +4310,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        FormatContext, FormatError, convert_request, convert_request_pure,
-        convert_request_pure_with_context, convert_response, convert_response_pure,
+        convert_request, convert_request_pure, convert_request_pure_with_context, convert_response,
+        convert_response_pure, FormatContext, FormatError,
     };
     use crate::formats::id::FormatId;
 
@@ -4323,15 +4325,13 @@ mod tests {
                 ..Default::default()
             };
             let result = convert_response("openai:chat", "openai:responses", &body, &ctx).unwrap();
-            assert!(
-                result["output"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(|item| item["content"].as_array())
-                    .flatten()
-                    .any(|part| part["type"] == "refusal" && part["refusal"] == "cannot comply")
-            );
+            assert!(result["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["content"].as_array())
+                .flatten()
+                .any(|part| part["type"] == "refusal" && part["refusal"] == "cannot comply"));
         }
         for target in ["claude:messages", "gemini:generate_content"] {
             let result = super::convert_response_with_report(
@@ -4342,13 +4342,11 @@ mod tests {
             )
             .unwrap();
             let report = serde_json::to_value(&result.report).unwrap();
-            assert!(
-                report["response_actions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|action| action["rule"] == "refusal_as_text" && action["lossy"] == true)
-            );
+            assert!(report["response_actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|action| action["rule"] == "refusal_as_text" && action["lossy"] == true));
             if target == "claude:messages" {
                 assert_eq!(result.value["stop_reason"], "refusal");
                 assert_eq!(
@@ -4373,18 +4371,16 @@ mod tests {
                 );
             }
             assert!(convert_response_pure("openai:chat", target, &body).is_err());
-            assert!(
-                convert_response(
-                    "openai:chat",
-                    target,
-                    &body,
-                    &FormatContext {
-                        strict_format_conversion: true,
-                        ..Default::default()
-                    }
-                )
-                .is_err()
-            );
+            assert!(convert_response(
+                "openai:chat",
+                target,
+                &body,
+                &FormatContext {
+                    strict_format_conversion: true,
+                    ..Default::default()
+                }
+            )
+            .is_err());
         }
     }
 
@@ -4408,13 +4404,11 @@ mod tests {
             )
             .unwrap();
             let report = serde_json::to_value(&result.report).unwrap();
-            assert!(
-                report["actions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|action| action["rule"] == "refusal_as_text" && action["lossy"] == true)
-            );
+            assert!(report["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|action| action["rule"] == "refusal_as_text" && action["lossy"] == true));
             let parsed = super::parse_request_pure(target, &result.value).unwrap();
             let assistants = parsed
                 .messages
@@ -4436,18 +4430,16 @@ mod tests {
                 .collect::<String>();
             assert_eq!(actual, "cannot comply");
             assert!(convert_request_pure("openai:chat", target, &body).is_err());
-            assert!(
-                convert_request(
-                    "openai:chat",
-                    target,
-                    &body,
-                    &FormatContext {
-                        strict_format_conversion: true,
-                        ..Default::default()
-                    }
-                )
-                .is_err()
-            );
+            assert!(convert_request(
+                "openai:chat",
+                target,
+                &body,
+                &FormatContext {
+                    strict_format_conversion: true,
+                    ..Default::default()
+                }
+            )
+            .is_err());
         }
     }
 
@@ -5068,15 +5060,13 @@ mod tests {
                     assert_eq!(tool["call_id"], "call_plot");
                     (tool["output"].as_array().unwrap(), "input_image")
                 };
-                assert!(
-                    parts
-                        .iter()
-                        .filter_map(|part| part["text"].as_str())
-                        .any(|text| serde_json::from_str::<serde_json::Value>(text)
-                            .ok()
-                            .as_ref()
-                            == Some(&response))
-                );
+                assert!(parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .any(|text| serde_json::from_str::<serde_json::Value>(text)
+                        .ok()
+                        .as_ref()
+                        == Some(&response)));
                 let media = parts
                     .iter()
                     .enumerate()
@@ -5115,11 +5105,9 @@ mod tests {
                 &context,
             )
             .unwrap();
-            assert!(
-                serde_json::to_string(&native)
-                    .unwrap()
-                    .contains("audio/wav")
-            );
+            assert!(serde_json::to_string(&native)
+                .unwrap()
+                .contains("audio/wav"));
             for invalid in [
                 json!({"inlineData":{"mimeType":"image/png","data":"AQID"},"text":"not a FunctionResponsePart"}),
                 json!({"inlineData":{"mimeType":"image/png","data":"AQID"},"fileData":{"mimeType":"image/png","fileUri":"https://example.invalid/image.png"}}),
@@ -5141,15 +5129,13 @@ mod tests {
             {"role":"assistant","content":[{"type":"tool_use","id":"call_plot","name":"plot","input":{}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_plot","content":[{"type":"image","source":{"type":"unsupported","data":"AQID"}}]}]}
         ]});
-        assert!(
-            convert_request(
-                "claude:messages",
-                "gemini:generate_content",
-                &invalid_claude,
-                &FormatContext::default()
-            )
-            .is_err()
-        );
+        assert!(convert_request(
+            "claude:messages",
+            "gemini:generate_content",
+            &invalid_claude,
+            &FormatContext::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -5243,15 +5229,13 @@ mod tests {
             "parts":[{"fileData":{"mimeType":"audio/wav","fileUri":"https://example.invalid/audio.wav"}}]}),
         );
         for target in ["claude:messages", "openai:responses"] {
-            assert!(
-                convert_request(
-                    "gemini:generate_content",
-                    target,
-                    &audio_url,
-                    &FormatContext::default()
-                )
-                .is_err()
-            );
+            assert!(convert_request(
+                "gemini:generate_content",
+                target,
+                &audio_url,
+                &FormatContext::default()
+            )
+            .is_err());
         }
     }
 
@@ -5349,16 +5333,14 @@ mod tests {
                 &ctx,
             );
             assert_eq!(report, repaired.then(|| json!({"schema_version":1,"actions":[{"rule":"glm_flash_tool_args_cr","count":2,"lossy":true}]})));
-            assert!(
-                super::response_adaptation_report_for_converted_body(
-                    "openai:chat",
-                    "claude:messages",
-                    &body,
-                    &json!({"unrelated":true}),
-                    &ctx
-                )
-                .is_none()
-            );
+            assert!(super::response_adaptation_report_for_converted_body(
+                "openai:chat",
+                "claude:messages",
+                &body,
+                &json!({"unrelated":true}),
+                &ctx
+            )
+            .is_none());
             let native = convert_response("openai:chat", "openai:chat", &body, &ctx).unwrap();
             assert_eq!(
                 native["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
@@ -5423,13 +5405,11 @@ mod tests {
 
         assert_eq!(converted.value["model"], "gpt-source");
         assert!(converted.value.get("stream").is_none());
-        assert!(
-            converted
-                .report
-                .fields
-                .iter()
-                .any(|field| field.field == "messages")
-        );
+        assert!(converted
+            .report
+            .fields
+            .iter()
+            .any(|field| field.field == "messages"));
     }
 
     /// Gemini runs `googleSearch` server-side, so the only trace of the search
@@ -5446,24 +5426,31 @@ mod tests {
             let annotations = find_first_array(&converted.value, "annotations")
                 .unwrap_or_else(|| panic!("{target} dropped the grounding metadata: {body}"));
             let annotation = json!({
-                    "type": "url_citation",
-                    "url": "https://time.gov/",
-                    "title": "time.gov",
-                    "start_index": 0,
-                    "end_index": 9,
-                });
+                "type": "url_citation",
+                "url": "https://time.gov/",
+                "title": "time.gov",
+                "start_index": 0,
+                "end_index": 9,
+            });
             assert_eq!(
                 annotations,
                 &json!([if target == "openai:chat" {
-                    crate::formats::shared::citations::responses_annotation_to_chat(&annotation).unwrap()
-                } else { annotation }]),
+                    crate::formats::shared::citations::responses_annotation_to_chat(&annotation)
+                        .unwrap()
+                } else {
+                    annotation
+                }]),
                 "{target} annotations"
             );
         }
 
-        let converted =
-            convert_response("gemini:generate_content", "claude:messages", &gemini, &FormatContext::default())
-                .expect("claude:messages");
+        let converted = convert_response(
+            "gemini:generate_content",
+            "claude:messages",
+            &gemini,
+            &FormatContext::default(),
+        )
+        .expect("claude:messages");
         let body = serde_json::to_string(&converted).expect("serialize");
         let citations = find_first_array(&converted, "citations")
             .unwrap_or_else(|| panic!("claude:messages dropped the grounding metadata: {body}"));
@@ -5482,101 +5469,226 @@ mod tests {
     #[test]
     fn round16_url_citations_use_each_openai_target_wire_shape() {
         let source = grounded_gemini_response();
-        let expected = json!({"url":"https://time.gov/","title":"time.gov","start_index":0,"end_index":9});
+        let expected =
+            json!({"url":"https://time.gov/","title":"time.gov","start_index":0,"end_index":9});
         for target in ["openai:chat", "openai:responses"] {
-            let converted = convert_response("gemini:generate_content", target, &source, &FormatContext::default()).unwrap();
+            let converted = convert_response(
+                "gemini:generate_content",
+                target,
+                &source,
+                &FormatContext::default(),
+            )
+            .unwrap();
             let annotations = find_first_array(&converted, "annotations").unwrap();
             if target == "openai:chat" {
-                assert_eq!(annotations[0], json!({"type":"url_citation","url_citation":expected}));
+                assert_eq!(
+                    annotations[0],
+                    json!({"type":"url_citation","url_citation":expected})
+                );
             } else {
-                assert_eq!(annotations[0], json!({"type":"url_citation","url":"https://time.gov/","title":"time.gov","start_index":0,"end_index":9}));
+                assert_eq!(
+                    annotations[0],
+                    json!({"type":"url_citation","url":"https://time.gov/","title":"time.gov","start_index":0,"end_index":9})
+                );
             }
             let report = json!({"provider_api_format":"gemini:generate_content","client_api_format":target,"needs_conversion":true});
-            let mut rewriter = crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(Some(&report)).unwrap();
-            let mut bytes = rewriter.push_chunk(format!("data: {source}\n\n").as_bytes()).unwrap();
+            let mut rewriter =
+                crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(
+                    Some(&report),
+                )
+                .unwrap();
+            let mut bytes = rewriter
+                .push_chunk(format!("data: {source}\n\n").as_bytes())
+                .unwrap();
             bytes.extend(rewriter.finish().unwrap());
             let events = crate::formats::shared::sse_framing::parse_sse_events(&bytes).unwrap();
-            let annotations = events.iter().filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok())
+            let annotations = events
+                .iter()
+                .filter_map(|event| serde_json::from_str::<serde_json::Value>(&event.data).ok())
                 .find_map(|event| find_first_array(&event, "annotations").cloned());
             if target == "openai:chat" {
-                assert_eq!(annotations.unwrap()[0], json!({"type":"url_citation","url_citation":expected}));
+                assert_eq!(
+                    annotations.unwrap()[0],
+                    json!({"type":"url_citation","url_citation":expected})
+                );
             }
         }
     }
 
     #[test]
     fn round16_generated_claude_citation_has_required_fields_without_forging_seal() {
-        let converted = convert_response("gemini:generate_content", "claude:messages", &grounded_gemini_response(), &FormatContext::default()).unwrap();
+        let converted = convert_response(
+            "gemini:generate_content",
+            "claude:messages",
+            &grounded_gemini_response(),
+            &FormatContext::default(),
+        )
+        .unwrap();
         let citation = &find_first_array(&converted, "citations").unwrap()[0];
         assert_eq!(citation["type"], "web_search_result_location");
         assert_eq!(citation["encrypted_index"], "");
-        assert!(citation.get("title").is_some_and(|title| title.is_string() || title.is_null()));
-        assert!(citation.get("cited_text").is_some_and(serde_json::Value::is_string));
-        assert!(convert_response_pure("gemini:generate_content", "claude:messages", &grounded_gemini_response()).is_err());
+        assert!(citation
+            .get("title")
+            .is_some_and(|title| title.is_string() || title.is_null()));
+        assert!(citation
+            .get("cited_text")
+            .is_some_and(serde_json::Value::is_string));
+        assert!(convert_response_pure(
+            "gemini:generate_content",
+            "claude:messages",
+            &grounded_gemini_response()
+        )
+        .is_err());
     }
 
     #[test]
     fn round16_native_chat_annotation_source_and_sync_aggregation_preserve_contract() {
         let annotation = json!({"type":"url_citation","url_citation":{"url":"https://example.com/","title":"source","start_index":0,"end_index":2}});
         let source = json!({"id":"cited","model":"model","choices":[{"index":0,"message":{"role":"assistant","content":"答案","annotations":[annotation]},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}});
-        let converted = convert_response("openai:chat", "openai:responses", &source, &FormatContext::default()).unwrap();
-        assert_eq!(converted["output"][0]["content"][0]["annotations"][0], json!({"type":"url_citation","url":"https://example.com/","title":"source","start_index":0,"end_index":2}));
-        let stream = format!("data: {}\n\ndata: [DONE]\n\n", json!({"id":"cited","model":"model","choices":[{"index":0,"delta":{"role":"assistant","content":"答案","annotations":[annotation]},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}));
-        let aggregated = crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response(stream.as_bytes()).unwrap();
-        assert_eq!(aggregated["choices"][0]["message"]["annotations"], json!([annotation]));
+        let converted = convert_response(
+            "openai:chat",
+            "openai:responses",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            converted["output"][0]["content"][0]["annotations"][0],
+            json!({"type":"url_citation","url":"https://example.com/","title":"source","start_index":0,"end_index":2})
+        );
+        let stream = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"id":"cited","model":"model","choices":[{"index":0,"delta":{"role":"assistant","content":"答案","annotations":[annotation]},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}})
+        );
+        let aggregated =
+            crate::formats::shared::sync_products::aggregate_openai_chat_stream_sync_response(
+                stream.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            aggregated["choices"][0]["message"]["annotations"],
+            json!([annotation])
+        );
     }
 
     #[test]
     fn round16_url_citation_text_whitespace_and_claude_strict_boundary() {
         let source = json!({"id":"cited","model":"model","choices":[{"index":0,"message":{"role":"assistant","content":" 原文 ","annotations":[{"type":"url_citation","url_citation":{"url":"https://example.com/","title":" title ","start_index":0,"end_index":4}}]},"finish_reason":"stop"}]});
-        let claude = convert_response("openai:chat", "claude:messages", &source, &FormatContext::default()).unwrap();
+        let claude = convert_response(
+            "openai:chat",
+            "claude:messages",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
         let citation = &claude["content"][0]["citations"][0];
         assert_eq!(citation["title"], " title ");
         assert_eq!(citation["cited_text"], " 原文 ");
         assert_eq!(citation["encrypted_index"], "");
         assert!(convert_response_pure("openai:chat", "claude:messages", &source).is_err());
-        let responses = convert_response("openai:chat", "openai:responses", &source, &FormatContext::default()).unwrap();
-        assert_eq!(responses["output"][0]["content"][0]["annotations"][0]["title"], " title ");
-        let claude = convert_response("openai:responses", "claude:messages", &responses, &FormatContext::default()).unwrap();
+        let responses = convert_response(
+            "openai:chat",
+            "openai:responses",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            responses["output"][0]["content"][0]["annotations"][0]["title"],
+            " title "
+        );
+        let claude = convert_response(
+            "openai:responses",
+            "claude:messages",
+            &responses,
+            &FormatContext::default(),
+        )
+        .unwrap();
         assert_eq!(claude["content"][0]["citations"][0]["cited_text"], " 原文 ");
     }
 
     #[test]
     fn round16_responses_file_annotation_stays_native_and_is_not_forged_as_url() {
-        let citation = json!({"type":"file_citation","file_id":"file-1","filename":"source.txt","index":0});
+        let citation =
+            json!({"type":"file_citation","file_id":"file-1","filename":"source.txt","index":0});
         let source = json!({"id":"cited","model":"model","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"答案","annotations":[citation]}]}]});
         for target in ["openai:chat", "claude:messages", "gemini:generate_content"] {
-            assert!(convert_response("openai:responses", target, &source, &FormatContext::default()).is_err(), "{target} must reject a file citation it cannot represent");
+            assert!(
+                convert_response(
+                    "openai:responses",
+                    target,
+                    &source,
+                    &FormatContext::default()
+                )
+                .is_err(),
+                "{target} must reject a file citation it cannot represent"
+            );
         }
-        let native = convert_response("openai:responses", "openai:responses", &source, &FormatContext::default()).unwrap();
-        assert_eq!(native["output"][0]["content"][0]["annotations"][0], citation);
-        let stream = format!("data: {}\n\n", json!({"type":"response.completed","response":source}));
-        let native = crate::formats::shared::sync_products::aggregate_openai_responses_stream_sync_response(stream.as_bytes()).unwrap();
-        assert_eq!(native["output"][0]["content"][0]["annotations"][0], citation);
+        let native = convert_response(
+            "openai:responses",
+            "openai:responses",
+            &source,
+            &FormatContext::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            native["output"][0]["content"][0]["annotations"][0],
+            citation
+        );
+        let stream = format!(
+            "data: {}\n\n",
+            json!({"type":"response.completed","response":source})
+        );
+        let native =
+            crate::formats::shared::sync_products::aggregate_openai_responses_stream_sync_response(
+                stream.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            native["output"][0]["content"][0]["annotations"][0],
+            citation
+        );
     }
 
     #[test]
     fn round16_openai_stream_annotation_sources_reach_other_openai_client() {
         for source in ["openai:chat", "openai:responses"] {
-            let target = if source == "openai:chat" {"openai:responses"} else {"openai:chat"};
+            let target = if source == "openai:chat" {
+                "openai:responses"
+            } else {
+                "openai:chat"
+            };
             let flat = json!({"type":"url_citation","url":"https://example.com/","title":"source","start_index":0,"end_index":2});
             let nested = json!({"type":"url_citation","url_citation":{"url":"https://example.com/","title":"source","start_index":0,"end_index":2}});
-            let frames = if source == "openai:chat" {vec![
-                json!({"id":"cited","model":"model","choices":[{"index":0,"delta":{"role":"assistant","content":"答案"},"finish_reason":null}]}),
-                json!({"choices":[{"index":0,"delta":{"annotations":[nested]},"finish_reason":null}]}),
-                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
-            ]} else {vec![
-                json!({"type":"response.created","response":{"id":"cited","model":"model","status":"in_progress","output":[]}}),
-                json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"前"}),
-                json!({"type":"response.output_text.delta","output_index":0,"content_index":1,"delta":"答案"}),
-                json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":1,"annotation_index":0,"annotation":flat}),
-                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"前","annotations":[]},{"type":"output_text","text":"答案","annotations":[flat]}]}}),
-                json!({"type":"response.completed","response":{"id":"cited","model":"model","status":"completed","output":[]}})
-            ]};
-            let mut input = frames.iter().map(|v| format!("data: {v}\n\n")).collect::<String>();
-            if source == "openai:chat" {input.push_str("data: [DONE]\n\n");}
+            let frames = if source == "openai:chat" {
+                vec![
+                    json!({"id":"cited","model":"model","choices":[{"index":0,"delta":{"role":"assistant","content":"答案"},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{"annotations":[nested]},"finish_reason":null}]}),
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                ]
+            } else {
+                vec![
+                    json!({"type":"response.created","response":{"id":"cited","model":"model","status":"in_progress","output":[]}}),
+                    json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"前"}),
+                    json!({"type":"response.output_text.delta","output_index":0,"content_index":1,"delta":"答案"}),
+                    json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":1,"annotation_index":0,"annotation":flat}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"前","annotations":[]},{"type":"output_text","text":"答案","annotations":[flat]}]}}),
+                    json!({"type":"response.completed","response":{"id":"cited","model":"model","status":"completed","output":[]}}),
+                ]
+            };
+            let mut input = frames
+                .iter()
+                .map(|v| format!("data: {v}\n\n"))
+                .collect::<String>();
+            if source == "openai:chat" {
+                input.push_str("data: [DONE]\n\n");
+            }
             let report = json!({"provider_api_format":source,"client_api_format":target,"needs_conversion":true});
-            let mut rewriter = crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(Some(&report)).unwrap();
+            let mut rewriter =
+                crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(
+                    Some(&report),
+                )
+                .unwrap();
             let mut bytes = rewriter.push_chunk(input.as_bytes()).unwrap();
             bytes.extend(rewriter.finish().unwrap());
             let events = crate::formats::shared::sse_framing::parse_sse_events(&bytes).unwrap();
@@ -5584,21 +5696,31 @@ mod tests {
                 if target == "openai:chat" { event["choices"][0]["delta"]["annotations"][0] == json!({"type":"url_citation","url_citation":{"url":"https://example.com/","title":"source","start_index":1,"end_index":3}}) }
                 else { event["type"] == "response.output_text.annotation.added" && event["annotation"] == flat }
             });
-            assert!(found, "{source} citations absent from {target}: {}", String::from_utf8_lossy(&bytes));
+            assert!(
+                found,
+                "{source} citations absent from {target}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
         }
     }
 
     #[test]
     fn round16_changed_responses_text_after_emitted_citation_is_rejected() {
         let report = json!({"provider_api_format":"openai:responses","client_api_format":"openai:chat","needs_conversion":true});
-        let mut rewriter = crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(Some(&report)).unwrap();
+        let mut rewriter =
+            crate::formats::shared::stream_rewrite::maybe_build_ai_surface_stream_rewriter(Some(
+                &report,
+            ))
+            .unwrap();
         let initial = [
             json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"abc"}),
             json!({"type":"response.output_text.annotation.added","output_index":0,"content_index":0,"annotation_index":0,"annotation":{"type":"url_citation","url":"https://example.com/","title":"source","start_index":0,"end_index":3}})
         ].iter().map(|value| format!("data: {value}\n\n")).collect::<String>();
         rewriter.push_chunk(initial.as_bytes()).unwrap();
         let changed = json!({"type":"response.output_text.done","output_index":0,"content_index":0,"text":"XYZ"});
-        assert!(rewriter.push_chunk(format!("data: {changed}\n\n").as_bytes()).is_err());
+        assert!(rewriter
+            .push_chunk(format!("data: {changed}\n\n").as_bytes())
+            .is_err());
     }
 
     /// The grounded span is reported in UTF-8 bytes but every target counts
@@ -5871,15 +5993,13 @@ mod tests {
         });
 
         assert!(convert_request_pure("openai:responses", "openai:chat", &body).is_err());
-        assert!(
-            convert_request(
-                "openai:responses",
-                "openai:chat",
-                &body,
-                &FormatContext::default(),
-            )
-            .is_err()
-        );
+        assert!(convert_request(
+            "openai:responses",
+            "openai:chat",
+            &body,
+            &FormatContext::default(),
+        )
+        .is_err());
     }
 
     #[test]
@@ -6137,12 +6257,10 @@ mod tests {
         }]});
         let ctx = FormatContext::default();
         let chat = convert_request("openai:responses", "openai:chat", &request, &ctx).unwrap();
-        assert!(
-            chat["tools"][0]["function"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("start: WORD")
-        );
+        assert!(chat["tools"][0]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("start: WORD"));
         assert!(
             matches!(convert_request("openai:responses","openai:chat",&request,&ctx.with_strict_format_conversion(true)), Err(FormatError::LossyConversionBlocked{field,..}) if field == "tools[0]")
         );
@@ -6174,15 +6292,13 @@ mod tests {
         });
 
         assert!(convert_request_pure("openai:responses", "openai:chat", &body).is_err());
-        assert!(
-            convert_request(
-                "openai:responses",
-                "openai:chat",
-                &body,
-                &FormatContext::default(),
-            )
-            .is_err()
-        );
+        assert!(convert_request(
+            "openai:responses",
+            "openai:chat",
+            &body,
+            &FormatContext::default(),
+        )
+        .is_err());
     }
 
     #[test]
@@ -6212,15 +6328,13 @@ mod tests {
         });
 
         assert!(convert_request_pure("openai:responses", "openai:chat", &body).is_err());
-        assert!(
-            convert_request(
-                "openai:responses",
-                "openai:chat",
-                &body,
-                &FormatContext::default(),
-            )
-            .is_err()
-        );
+        assert!(convert_request(
+            "openai:responses",
+            "openai:chat",
+            &body,
+            &FormatContext::default(),
+        )
+        .is_err());
     }
 
     #[test]
@@ -7780,11 +7894,9 @@ mod tests {
             .as_array()
             .expect("chat content should remain structured");
         assert_eq!(parts.len(), 3);
-        assert!(
-            parts
-                .iter()
-                .all(|part| { part["prompt_cache_breakpoint"] == json!({"mode": "explicit"}) })
-        );
+        assert!(parts
+            .iter()
+            .all(|part| { part["prompt_cache_breakpoint"] == json!({"mode": "explicit"}) }));
     }
 
     #[test]
@@ -7830,11 +7942,9 @@ mod tests {
             .as_array()
             .expect("Responses content should remain structured");
         assert_eq!(parts.len(), 3);
-        assert!(
-            parts
-                .iter()
-                .all(|part| { part["prompt_cache_breakpoint"] == json!({"mode": "explicit"}) })
-        );
+        assert!(parts
+            .iter()
+            .all(|part| { part["prompt_cache_breakpoint"] == json!({"mode": "explicit"}) }));
     }
 
     #[test]
@@ -9384,15 +9494,13 @@ mod tests {
             "input": [1, 2, 3]
         });
 
-        assert!(
-            convert_request(
-                "openai:embedding",
-                "aliyun:multimodal_embedding",
-                &body,
-                &FormatContext::default().with_mapped_model("qwen3-vl-embedding"),
-            )
-            .is_err()
-        );
+        assert!(convert_request(
+            "openai:embedding",
+            "aliyun:multimodal_embedding",
+            &body,
+            &FormatContext::default().with_mapped_model("qwen3-vl-embedding"),
+        )
+        .is_err());
     }
 
     #[test]
@@ -9410,15 +9518,13 @@ mod tests {
         assert!(convert_request("openai:embedding", "jina:embedding", &body, &ctx).is_err());
         assert!(convert_request("openai:embedding", "gemini:embedding", &body, &ctx).is_err());
         assert!(convert_request("openai:embedding", "doubao:embedding", &body, &ctx).is_err());
-        assert!(
-            convert_request(
-                "openai:embedding",
-                "aliyun:multimodal_embedding",
-                &body,
-                &ctx
-            )
-            .is_ok()
-        );
+        assert!(convert_request(
+            "openai:embedding",
+            "aliyun:multimodal_embedding",
+            &body,
+            &ctx
+        )
+        .is_ok());
     }
 
     #[test]

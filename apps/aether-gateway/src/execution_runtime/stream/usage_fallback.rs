@@ -641,11 +641,9 @@ mod tests {
             assert_eq!(projected, json!({"usageMetadata":authoritative}));
             let mut fallback = StreamUsageFallback::new(4096);
             fallback.observe(&context, format!("data: {original}\n\n").as_bytes());
-            assert!(
-                fallback
-                    .finish(&context)
-                    .is_none_or(|usage| !usage.has_token_signal())
-            );
+            assert!(fallback
+                .finish(&context)
+                .is_none_or(|usage| !usage.has_token_signal()));
         }
         let mut fallback = StreamUsageFallback::new(4096);
         let business = json!({"metadata":{"usage_metadata":native},"candidates":[{"content":{"parts":[{"functionCall":{"args":{"usage_metadata":native}}}]}}]});

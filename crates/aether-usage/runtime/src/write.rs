@@ -2,20 +2,21 @@ use std::collections::BTreeMap;
 
 use aether_ai_formats::UPSTREAM_IS_STREAM_KEY;
 use aether_contracts::{ExecutionPlan, ExecutionTelemetry};
-use aether_data_contracts::DataLayerError;
 use aether_data_contracts::repository::usage::{
+    project_usage_client_family, UpsertUsageRecord, UsageBodyCaptureState,
     BILLING_MULTIPLIER_SNAPSHOT_METADATA_KEY, LIVE_SESSION_METADATA_KEY,
     ROUTING_GROUP_BILLING_MULTIPLIER_METADATA_KEY, ROUTING_GROUP_ID_METADATA_KEY,
     ROUTING_GROUP_NAME_METADATA_KEY, USAGE_AVAILABLE_METADATA_KEY,
-    USAGE_PRICING_AVAILABLE_METADATA_KEY, UpsertUsageRecord, UsageBodyCaptureState,
-    WEBSOCKET_MODE_METADATA_KEY, WEBSOCKET_TRANSPORT_METADATA_KEY, project_usage_client_family,
+    USAGE_PRICING_AVAILABLE_METADATA_KEY, WEBSOCKET_MODE_METADATA_KEY,
+    WEBSOCKET_TRANSPORT_METADATA_KEY,
 };
-use serde_json::{Map, Value, json};
+use aether_data_contracts::DataLayerError;
+use serde_json::{json, Map, Value};
 
 use crate::body_capture::{
-    RuntimeBodyCaptureMetadataInput, append_runtime_body_capture_metadata,
-    build_payload_body_capture_metadata, build_plan_body_capture_metadata,
-    build_runtime_body_capture_states, decoded_base64_len_hint,
+    append_runtime_body_capture_metadata, build_payload_body_capture_metadata,
+    build_plan_body_capture_metadata, build_runtime_body_capture_states, decoded_base64_len_hint,
+    RuntimeBodyCaptureMetadataInput,
 };
 use crate::request_metadata::{
     attach_client_request_body_metadata, attach_provider_actual_service_tier_metadata,
@@ -26,11 +27,11 @@ use crate::request_metadata::{
     sanitize_usage_request_metadata_ref,
 };
 use crate::{
-    GatewayStreamReportRequest, GatewaySyncReportRequest, STREAM_MISSING_TERMINAL_EVENT_CATEGORY,
-    STREAM_MISSING_TERMINAL_EVENT_MESSAGE, STREAM_TERMINAL_ERROR_CATEGORY,
-    STREAM_TERMINAL_ERROR_MESSAGE, StandardizedUsage, StreamCapturedTerminalState, UsageEvent,
-    UsageEventData, UsageEventType, decode_internal_report_body_base64, map_usage_from_response,
-    stream_capture_terminal_state,
+    decode_internal_report_body_base64, map_usage_from_response, stream_capture_terminal_state,
+    GatewayStreamReportRequest, GatewaySyncReportRequest, StandardizedUsage,
+    StreamCapturedTerminalState, UsageEvent, UsageEventData, UsageEventType,
+    STREAM_MISSING_TERMINAL_EVENT_CATEGORY, STREAM_MISSING_TERMINAL_EVENT_MESSAGE,
+    STREAM_TERMINAL_ERROR_CATEGORY, STREAM_TERMINAL_ERROR_MESSAGE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3819,8 +3820,6 @@ fn empty_to_none(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LifecycleUsageSeed, MAX_USAGE_CAPTURE_BYTES, MAX_USAGE_CAPTURE_DEPTH, TerminalUsageSeed,
-        UsageBodyRefsSeed, UsageBodyStatesSeed, UsageRoutingSeed, UsageTerminalState,
         build_pending_usage_event_from_owned_seed, build_pending_usage_record,
         build_pending_usage_record_from_seed, build_stream_terminal_usage_event,
         build_streaming_usage_event_from_owned_seed, build_streaming_usage_record,
@@ -3830,18 +3829,20 @@ mod tests {
         build_usage_event_data_seed_describing_request_bodies, decode_body_for_storage,
         extract_token_counts_from_json, extract_token_counts_from_value, headers_to_json,
         mask_sensitive_body_fields, parse_sse_body_for_storage, resolve_error_message,
-        trim_owned_non_empty_string, validate_usage_headers_in_json_value,
+        trim_owned_non_empty_string, validate_usage_headers_in_json_value, LifecycleUsageSeed,
+        TerminalUsageSeed, UsageBodyRefsSeed, UsageBodyStatesSeed, UsageRoutingSeed,
+        UsageTerminalState, MAX_USAGE_CAPTURE_BYTES, MAX_USAGE_CAPTURE_DEPTH,
     };
     use crate::{
-        GatewayStreamReportRequest, GatewaySyncReportRequest, UsageEvent, UsageEventData,
-        UsageEventType, build_upsert_usage_record_from_event,
+        build_upsert_usage_record_from_event, GatewayStreamReportRequest, GatewaySyncReportRequest,
+        UsageEvent, UsageEventData, UsageEventType,
     };
     use aether_contracts::{
         ExecutionPlan, ExecutionStreamTerminalSummary, RequestBody, StandardizedUsage,
     };
     use aether_data_contracts::repository::usage::UsageBodyCaptureState;
     use base64::Engine as _;
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use std::collections::BTreeMap;
 
     #[test]
@@ -6547,30 +6548,26 @@ mod tests {
                 event.data.request_metadata.as_ref().unwrap()["analytics_measurement"]["source"],
                 source
             );
-            assert!(
-                event
-                    .data
-                    .request_metadata
-                    .as_ref()
-                    .unwrap()
-                    .get("usage_token_source")
-                    .is_none()
-            );
+            assert!(event
+                .data
+                .request_metadata
+                .as_ref()
+                .unwrap()
+                .get("usage_token_source")
+                .is_none());
 
             payload.status_code = 500;
             payload.body_json = Some(json!({"error": {"message": "no token measurement"}}));
             let failed =
                 build_sync_terminal_usage_event(&plan, payload.report_context.as_ref(), &payload)
                     .unwrap();
-            assert!(
-                failed
-                    .data
-                    .request_metadata
-                    .as_ref()
-                    .unwrap()
-                    .get("analytics_measurement")
-                    .is_none()
-            );
+            assert!(failed
+                .data
+                .request_metadata
+                .as_ref()
+                .unwrap()
+                .get("analytics_measurement")
+                .is_none());
         }
         assert_eq!(
             event.data.response_headers,
@@ -6801,12 +6798,10 @@ mod tests {
                 .and_then(Value::as_str),
             Some("internal")
         );
-        assert!(
-            aether_data_contracts::repository::usage::reported_usage(
-                event.data.request_metadata.as_ref()
-            )
-            .is_none()
-        );
+        assert!(aether_data_contracts::repository::usage::reported_usage(
+            event.data.request_metadata.as_ref()
+        )
+        .is_none());
 
         // The error body contains no counts. A separate upstream usage observation can settle it.
         let context = build_terminal_usage_context_seed(&plan, payload.report_context.as_ref());
@@ -6953,13 +6948,11 @@ mod tests {
             event.data.provider_request_body_ref.as_deref(),
             Some("blob://provider-request-1")
         );
-        assert!(
-            event
-                .data
-                .request_metadata
-                .as_ref()
-                .is_none_or(|value| { value.get("provider_request_body_ref").is_none() })
-        );
+        assert!(event
+            .data
+            .request_metadata
+            .as_ref()
+            .is_none_or(|value| { value.get("provider_request_body_ref").is_none() }));
     }
 
     #[test]

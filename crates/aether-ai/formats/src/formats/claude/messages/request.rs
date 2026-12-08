@@ -373,10 +373,11 @@ fn to_raw_with_history_policy(
                 }
             }
         }
-        if let Some(output_effort) = (thinking_enabled && claude_model_supports_output_effort(target_model))
-            .then_some(openai_effort)
-            .flatten()
-            .and_then(map_openai_reasoning_effort_to_claude_output)
+        if let Some(output_effort) = (thinking_enabled
+            && claude_model_supports_output_effort(target_model))
+        .then_some(openai_effort)
+        .flatten()
+        .and_then(map_openai_reasoning_effort_to_claude_output)
         {
             output_config.insert(
                 "effort".to_string(),
@@ -427,10 +428,7 @@ fn to_raw_with_history_policy(
                     }
                 }
                 _ => {
-                    output.insert(
-                        "system".to_string(),
-                        Value::String(instruction.to_string()),
-                    );
+                    output.insert("system".to_string(), Value::String(instruction.to_string()));
                 }
             }
         }
@@ -452,7 +450,9 @@ fn claude_model_supports_output_effort(model: &str) -> bool {
         .next()
         .unwrap_or(model)
         .to_ascii_lowercase();
-    !(base.starts_with("claude-3") || base.starts_with("claude-2") || base.starts_with("claude-instant"))
+    !(base.starts_with("claude-3")
+        || base.starts_with("claude-2")
+        || base.starts_with("claude-instant"))
 }
 
 // Strip unsigned thinking blocks originating from non-Claude APIs (OpenAI Chat

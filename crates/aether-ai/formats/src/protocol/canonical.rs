@@ -2612,13 +2612,15 @@ pub(crate) fn claude_media_block_to_canonical(
                 extensions: claude_extensions(block, &["type", "source"]),
             })
         }
-        (false, "text") => source
-            .get("data")
-            .and_then(Value::as_str)
-            .map(|data| CanonicalContentBlock::Text {
-                text: data.to_string(),
-                extensions: claude_extensions(block, &["type", "source"]),
-            }),
+        (false, "text") => {
+            source
+                .get("data")
+                .and_then(Value::as_str)
+                .map(|data| CanonicalContentBlock::Text {
+                    text: data.to_string(),
+                    extensions: claude_extensions(block, &["type", "source"]),
+                })
+        }
         (false, "base64") => Some(CanonicalContentBlock::File {
             data: source
                 .get("data")
@@ -2937,19 +2939,32 @@ pub(crate) fn openai_message_content_blocks(
     if role == CanonicalRole::Assistant {
         if let Some(annotations) = message.get("annotations").filter(|value| !value.is_null()) {
             for annotation in annotations.as_array()? {
-                let mut citation = crate::formats::shared::citations::openai_url_annotation_to_canonical(annotation, true)?;
+                let mut citation =
+                    crate::formats::shared::citations::openai_url_annotation_to_canonical(
+                        annotation, true,
+                    )?;
                 let start = citation["start_index"].as_u64()? as usize;
                 let end = citation["end_index"].as_u64()? as usize;
                 let mut offset = 0;
                 let mut attached = false;
                 for block in &mut blocks {
-                    let CanonicalContentBlock::Text { text, extensions } = block else {continue;};
+                    let CanonicalContentBlock::Text { text, extensions } = block else {
+                        continue;
+                    };
                     let len = text.chars().count();
                     if start >= offset && end <= offset + len {
                         citation["start_index"] = Value::from((start - offset) as u64);
                         citation["end_index"] = Value::from((end - offset) as u64);
-                        citation["cited_text"] = Value::String(text.chars().skip(start-offset).take(end-start).collect());
-                        crate::formats::shared::citations::attach_canonical_citations(extensions, &[citation.clone()]);
+                        citation["cited_text"] = Value::String(
+                            text.chars()
+                                .skip(start - offset)
+                                .take(end - start)
+                                .collect(),
+                        );
+                        crate::formats::shared::citations::attach_canonical_citations(
+                            extensions,
+                            &[citation.clone()],
+                        );
                         attached = true;
                         break;
                     }
@@ -2957,7 +2972,9 @@ pub(crate) fn openai_message_content_blocks(
                 }
                 // A Chat-wide span that crosses canonical parts cannot be
                 // assigned to one Responses/Claude text part without loss.
-                if !attached {return None;}
+                if !attached {
+                    return None;
+                }
             }
         }
     }
@@ -4053,8 +4070,12 @@ pub(crate) fn openai_responses_part_to_canonical_block(
             extensions: {
                 let mut extensions = openai_responses_extensions(part_object, &["type", "text"]);
                 mark_openai_responses_content_block(&mut extensions);
-                if let Some(annotations) = part_object.get("annotations").and_then(Value::as_array) {
-                    let text = part_object.get("text").and_then(Value::as_str).unwrap_or_default();
+                if let Some(annotations) = part_object.get("annotations").and_then(Value::as_array)
+                {
+                    let text = part_object
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
                     let citations = annotations.iter().filter_map(|annotation| {
                         let mut citation = crate::formats::shared::citations::openai_url_annotation_to_canonical(annotation, false)?;
                         let start = citation["start_index"].as_u64()? as usize;
@@ -5667,8 +5688,13 @@ pub(crate) fn openai_content_value_from_parts(parts: Vec<Value>, tool_only: bool
 fn coalesce_openai_responses_text_content(content: Vec<Value>) -> Vec<Value> {
     // Annotation indices belong to their own output_text part. Retain those
     // part boundaries instead of attaching a later part's spans to the first.
-    if content.len() <= 1 || content.iter().any(|part| part.get("annotations")
-        .and_then(Value::as_array).is_some_and(|annotations| !annotations.is_empty())) {
+    if content.len() <= 1
+        || content.iter().any(|part| {
+            part.get("annotations")
+                .and_then(Value::as_array)
+                .is_some_and(|annotations| !annotations.is_empty())
+        })
+    {
         return content;
     }
     let mut text = String::new();
@@ -10519,8 +10545,14 @@ mod tests {
             rebuilt_chat["choices"][0]["message"]["annotations"],
             Value::Null
         );
-        assert!(crate::formats::openai::chat::response::to(&canonical, &crate::formats::context::FormatContext::default()).is_none(),
-            "the checked Chat writer rejects Responses-only file citations");
+        assert!(
+            crate::formats::openai::chat::response::to(
+                &canonical,
+                &crate::formats::context::FormatContext::default()
+            )
+            .is_none(),
+            "the checked Chat writer rejects Responses-only file citations"
+        );
         assert_eq!(
             rebuilt_chat["choices"][0]["message"]["refusal"],
             "partial refusal"

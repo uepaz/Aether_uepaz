@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 fn multi_part_response() -> Value {
     json!({"responseId":"grounding-16","modelVersion":"gemini-model",
@@ -313,15 +313,13 @@ fn round16_gemini_grounding_does_not_span_interleaved_or_reused_stream_slots() {
                 .get("segment")
                 .is_none()
         );
-        assert!(
-            crate::convert_response(
-                "gemini:generate_content",
-                "openai:responses",
-                &native,
-                &crate::FormatContext::default()
-            )
-            .is_err()
-        );
+        assert!(crate::convert_response(
+            "gemini:generate_content",
+            "openai:responses",
+            &native,
+            &crate::FormatContext::default()
+        )
+        .is_err());
     }
 }
 

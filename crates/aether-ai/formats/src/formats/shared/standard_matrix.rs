@@ -542,6 +542,312 @@ fn normalize_standard_request_to_openai_chat_request_cow<'a>(
     }
 }
 
+/// Magpie `pairToolMessages` parity for outbound cross-format OpenAI Chat requests:
+/// - Ensures every `assistant.tool_calls` ID is immediately followed by its matching
+///   `role: "tool"` message (in call order), injecting a synthetic interruption message
+///   for any unanswered call.
+/// - Drops duplicate `role: "tool"` answers for the same `tool_call_id`.
+/// - Moves intervening `system`/`developer` messages after the tool responses.
+/// - Converts orphan `role: "tool"` messages into `role: "user"` text messages.
+fn pair_outbound_chat_tool_messages(body: &mut Value) {
+    let Some(messages_val) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_any_tool = messages_val.iter().any(|msg| {
+        msg.get("role").and_then(Value::as_str) == Some("tool")
+            || msg
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+    });
+    if !has_any_tool {
+        return;
+    }
+
+    let orig = std::mem::take(messages_val);
+    let mut out: Vec<Value> = Vec::with_capacity(orig.len());
+    let mut pending: Vec<String> = Vec::new();
+    let mut order: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut answered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut tools: Vec<Value> = Vec::new();
+    let mut held: Vec<Value> = Vec::new();
+
+    let flush_pending = |out: &mut Vec<Value>,
+                         pending: &mut Vec<String>,
+                         order: &mut std::collections::BTreeMap<String, usize>,
+                         answered: &mut std::collections::BTreeSet<String>,
+                         tools: &mut Vec<Value>,
+                         held: &mut Vec<Value>| {
+        if !tools.is_empty() {
+            tools.sort_by_key(|msg| {
+                msg.get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| order.get(id).copied())
+                    .unwrap_or(usize::MAX)
+            });
+            out.append(tools);
+        }
+        for id in pending.drain(..) {
+            if !answered.contains(&id) {
+                out.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": "[The result of this tool call is unavailable: the turn was interrupted.]",
+                }));
+            }
+        }
+        order.clear();
+        answered.clear();
+        out.append(held);
+    };
+
+    let push_tool_as_user = |out: &mut Vec<Value>, msg: &Value| {
+        let text = match msg.get("content") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+            Some(Value::Array(parts)) => {
+                let joined = parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if joined.trim().is_empty() {
+                    "Tool result received.".to_string()
+                } else {
+                    joined
+                }
+            }
+            _ => "Tool result received.".to_string(),
+        };
+        if let Some(last) = out.last_mut() {
+            if last.get("role").and_then(Value::as_str) == Some("user") {
+                if let Some(existing) = last.get("content").and_then(Value::as_str) {
+                    let combined = format!("{existing}\n\n{text}");
+                    last["content"] = Value::String(combined);
+                    return;
+                }
+            }
+        }
+        out.push(serde_json::json!({"role": "user", "content": text}));
+    };
+
+    for msg in orig {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+        match role {
+            "assistant" => {
+                let calls = msg
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .filter(|calls| !calls.is_empty());
+                if let Some(calls) = calls {
+                    flush_pending(
+                        &mut out,
+                        &mut pending,
+                        &mut order,
+                        &mut answered,
+                        &mut tools,
+                        &mut held,
+                    );
+                    for (idx, call) in calls.iter().enumerate() {
+                        if let Some(id) = call.get("id").and_then(Value::as_str) {
+                            pending.push(id.to_string());
+                            order.insert(id.to_string(), idx);
+                        }
+                    }
+                    out.push(msg);
+                } else {
+                    let is_empty_assistant = msg.get("content").is_none_or(|c| {
+                        c.is_null() || c.as_str().is_some_and(|s| s.trim().is_empty())
+                    }) && msg.get("reasoning_content").is_none();
+                    if !pending.is_empty() && is_empty_assistant {
+                        continue;
+                    }
+                    flush_pending(
+                        &mut out,
+                        &mut pending,
+                        &mut order,
+                        &mut answered,
+                        &mut tools,
+                        &mut held,
+                    );
+                    out.push(msg);
+                }
+            }
+            "tool" => {
+                let id = msg
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if !order.contains_key(&id) {
+                    flush_pending(
+                        &mut out,
+                        &mut pending,
+                        &mut order,
+                        &mut answered,
+                        &mut tools,
+                        &mut held,
+                    );
+                    push_tool_as_user(&mut out, &msg);
+                    continue;
+                }
+                if answered.contains(&id) {
+                    continue;
+                }
+                answered.insert(id);
+                tools.push(msg);
+            }
+            "system" | "developer" => {
+                if !pending.is_empty() {
+                    held.push(msg);
+                    continue;
+                }
+                out.push(msg);
+            }
+            _ => {
+                flush_pending(
+                    &mut out,
+                    &mut pending,
+                    &mut order,
+                    &mut answered,
+                    &mut tools,
+                    &mut held,
+                );
+                out.push(msg);
+            }
+        }
+    }
+    flush_pending(
+        &mut out,
+        &mut pending,
+        &mut order,
+        &mut answered,
+        &mut tools,
+        &mut held,
+    );
+    *messages_val = out;
+}
+
+/// Magpie `pairToolItems` parity for outbound cross-format OpenAI Responses requests:
+/// - Synthesizes a missing `function_call_output` / `custom_tool_call_output` for any
+///   unanswered `function_call` / `custom_tool_call`.
+/// - When `previous_response_id` is absent, downgrades orphan tool outputs (whose
+///   `call_id` matches no preceding call) into `role: "user"` messages.
+fn pair_outbound_responses_tool_items(body: &mut Value) {
+    let has_prev = body
+        .get("previous_response_id")
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.trim().is_empty());
+    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_any_tool = input.iter().any(|item| {
+        matches!(
+            item.get("type").and_then(Value::as_str),
+            Some(
+                "function_call"
+                    | "custom_tool_call"
+                    | "function_call_output"
+                    | "custom_tool_call_output"
+            )
+        )
+    });
+    if !has_any_tool {
+        return;
+    }
+
+    let orig = std::mem::take(input);
+    let mut answered_later: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut has_later_answer = vec![false; orig.len()];
+    for (idx, item) in orig.iter().enumerate().rev() {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        let call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if call_id.is_empty() {
+            continue;
+        }
+        if matches!(kind, "function_call_output" | "custom_tool_call_output") {
+            answered_later.insert(call_id.to_string());
+        } else if matches!(kind, "function_call" | "custom_tool_call") {
+            has_later_answer[idx] = answered_later.contains(call_id);
+        }
+    }
+
+    let mut seen_calls: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen_outputs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut pending_synthetic: Vec<(String, &'static str)> = Vec::new();
+    let mut out = Vec::with_capacity(orig.len());
+
+    let flush_synthetic = |out: &mut Vec<Value>, pending: &mut Vec<(String, &'static str)>| {
+        for (call_id, out_kind) in pending.drain(..) {
+            out.push(serde_json::json!({
+                "type": out_kind,
+                "call_id": call_id,
+                "output": "[The result of this tool call is unavailable: the turn was interrupted.]",
+            }));
+        }
+    };
+
+    for (idx, item) in orig.into_iter().enumerate() {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+
+        match kind.as_str() {
+            "function_call" | "custom_tool_call" => {
+                if !call_id.is_empty() {
+                    seen_calls.insert(call_id.clone());
+                    if !has_later_answer[idx] {
+                        let out_kind = if kind == "custom_tool_call" {
+                            "custom_tool_call_output"
+                        } else {
+                            "function_call_output"
+                        };
+                        pending_synthetic.push((call_id, out_kind));
+                    }
+                }
+                out.push(item);
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                if !call_id.is_empty() && seen_calls.contains(&call_id) {
+                    if seen_outputs.insert(call_id) {
+                        out.push(item);
+                    }
+                } else if has_prev {
+                    out.push(item);
+                } else {
+                    flush_synthetic(&mut out, &mut pending_synthetic);
+                    let text = match item.get("output") {
+                        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => "Tool result received.".to_string(),
+                    };
+                    out.push(serde_json::json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    }));
+                }
+            }
+            _ => {
+                flush_synthetic(&mut out, &mut pending_synthetic);
+                out.push(item);
+            }
+        }
+    }
+    flush_synthetic(&mut out, &mut pending_synthetic);
+    *input = out;
+}
+
 #[cfg(test)]
 mod tests {
     use crate::formats::openai::responses::history::record_converted_response_history;
@@ -2831,13 +3137,29 @@ mod tests {
         let mut matrix = StreamingStandardFormatMatrix::default();
         let mut out = Vec::new();
         for (ev, data) in [
-            ("message_start", json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":10,"output_tokens":0}}})),
-            ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_0","name":"ping","input":{}}})),
-            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
-            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}})),
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_0","name":"ping","input":{}}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":5}}),
+            ),
             ("message_stop", json!({"type":"message_stop"})),
         ] {
-            out.extend(matrix.transform_event(&ctx, Some(ev), &data.to_string()).unwrap());
+            out.extend(
+                matrix
+                    .transform_event(&ctx, Some(ev), &data.to_string())
+                    .unwrap(),
+            );
         }
         out.extend(matrix.finish(&ctx).unwrap());
         let events: Vec<Value> = parse_sse_events(&out)
@@ -2857,23 +3179,58 @@ mod tests {
         assert_eq!(completed["response"]["output"][0]["arguments"], "{}");
 
         // 2. Claude -> Chat: role only on first chunk, no trailing \n\n on ReasoningSummaryDone, zero-arg tool "{}"
-        let ctx_chat = json!({"provider_api_format": "claude:messages", "client_api_format": "openai:chat"});
+        let ctx_chat =
+            json!({"provider_api_format": "claude:messages", "client_api_format": "openai:chat"});
         let mut matrix_chat = StreamingStandardFormatMatrix::default();
         let mut out_chat = Vec::new();
         for (ev, data) in [
-            ("message_start", json!({"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":10,"output_tokens":0}}})),
-            ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}})),
-            ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}})),
-            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
-            ("content_block_start", json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})),
-            ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}})),
-            ("content_block_stop", json!({"type":"content_block_stop","index":1})),
-            ("content_block_start", json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_z","name":"ping","input":{}}})),
-            ("content_block_stop", json!({"type":"content_block_stop","index":2})),
-            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}})),
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hi"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":1}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_z","name":"ping","input":{}}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":2}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}),
+            ),
             ("message_stop", json!({"type":"message_stop"})),
         ] {
-            out_chat.extend(matrix_chat.transform_event(&ctx_chat, Some(ev), &data.to_string()).unwrap());
+            out_chat.extend(
+                matrix_chat
+                    .transform_event(&ctx_chat, Some(ev), &data.to_string())
+                    .unwrap(),
+            );
         }
         out_chat.extend(matrix_chat.finish(&ctx_chat).unwrap());
         let chat_chunks: Vec<Value> = parse_sse_events(&out_chat)
@@ -2886,27 +3243,56 @@ mod tests {
             .iter()
             .filter(|c| c["choices"][0]["delta"].get("role").is_some())
             .count();
-        assert_eq!(role_count, 1, "role: assistant must appear only on the first chunk");
+        assert_eq!(
+            role_count, 1,
+            "role: assistant must appear only on the first chunk"
+        );
         let reasoning_joined: String = chat_chunks
             .iter()
             .filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str())
             .collect();
-        assert_eq!(reasoning_joined, "step 1", "no trailing \\n\\n after reasoning");
-        assert!(chat_chunks.iter().any(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == "{}"));
-        assert!(chat_chunks.iter().any(|c| c["choices"][0]["finish_reason"] == "tool_calls"));
+        assert_eq!(
+            reasoning_joined, "step 1",
+            "no trailing \\n\\n after reasoning"
+        );
+        assert!(chat_chunks
+            .iter()
+            .any(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == "{}"));
+        assert!(chat_chunks
+            .iter()
+            .any(|c| c["choices"][0]["finish_reason"] == "tool_calls"));
 
         // 3. Responses -> Claude: item.id + call_id dual key, no .done args duplication, tool_use stop_reason
         let ctx_rc = json!({"provider_api_format": "openai:responses", "client_api_format": "claude:messages"});
         let mut matrix_rc = StreamingStandardFormatMatrix::default();
         let mut out_rc = Vec::new();
         for (ev, data) in [
-            ("response.created", json!({"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4","status":"in_progress","output":[]}})),
-            ("response.output_item.added", json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_item_1","type":"function_call","call_id":"call_abc","name":"lookup","arguments":"","status":"in_progress"}})),
-            ("response.function_call_arguments.delta", json!({"type":"response.function_call_arguments.delta","item_id":"fc_item_1","delta":"{\"q\":\"rs\"}"})),
-            ("response.function_call_arguments.done", json!({"type":"response.function_call_arguments.done","item_id":"fc_item_1","arguments":"{\"q\":\"rs\",\"extra\":1}"})),
-            ("response.completed", json!({"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.4","status":"completed","output":[{"id":"fc_item_1","type":"function_call","call_id":"call_abc","name":"lookup","arguments":"{\"q\":\"rs\"}"}],"usage":{"input_tokens":10,"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2}}}})),
+            (
+                "response.created",
+                json!({"type":"response.created","response":{"id":"resp_1","model":"gpt-5.4","status":"in_progress","output":[]}}),
+            ),
+            (
+                "response.output_item.added",
+                json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_item_1","type":"function_call","call_id":"call_abc","name":"lookup","arguments":"","status":"in_progress"}}),
+            ),
+            (
+                "response.function_call_arguments.delta",
+                json!({"type":"response.function_call_arguments.delta","item_id":"fc_item_1","delta":"{\"q\":\"rs\"}"}),
+            ),
+            (
+                "response.function_call_arguments.done",
+                json!({"type":"response.function_call_arguments.done","item_id":"fc_item_1","arguments":"{\"q\":\"rs\",\"extra\":1}"}),
+            ),
+            (
+                "response.completed",
+                json!({"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.4","status":"completed","output":[{"id":"fc_item_1","type":"function_call","call_id":"call_abc","name":"lookup","arguments":"{\"q\":\"rs\"}"}],"usage":{"input_tokens":10,"output_tokens":5,"output_tokens_details":{"reasoning_tokens":2}}}}),
+            ),
         ] {
-            out_rc.extend(matrix_rc.transform_event(&ctx_rc, Some(ev), &data.to_string()).unwrap());
+            out_rc.extend(
+                matrix_rc
+                    .transform_event(&ctx_rc, Some(ev), &data.to_string())
+                    .unwrap(),
+            );
         }
         out_rc.extend(matrix_rc.finish(&ctx_rc).unwrap());
         let claude_events: Vec<Value> = parse_sse_events(&out_rc)
@@ -2918,7 +3304,10 @@ mod tests {
             .iter()
             .filter_map(|e| e["delta"]["partial_json"].as_str())
             .collect();
-        assert_eq!(partial_json, "{\"q\":\"rs\"}", "must not concatenate .done args onto streamed deltas");
+        assert_eq!(
+            partial_json, "{\"q\":\"rs\"}",
+            "must not concatenate .done args onto streamed deltas"
+        );
         let msg_delta = claude_events
             .iter()
             .find(|e| e["type"] == "message_delta")
@@ -2960,7 +3349,10 @@ mod tests {
         .unwrap()
         .expect("bridged");
         assert_eq!(
-            bridged.terminal_summary.as_ref().and_then(|s| s.finish_reason.as_deref()),
+            bridged
+                .terminal_summary
+                .as_ref()
+                .and_then(|s| s.finish_reason.as_deref()),
             Some("content_filter")
         );
 
@@ -3089,11 +3481,16 @@ mod tests {
         .expect("broken claude -> responses repaired");
         let input = resp_req["input"].as_array().expect("input");
         assert!(
-            input.iter().any(|it| it["type"] == "function_call_output" && it["call_id"] == "toolu_unanswered"),
+            input
+                .iter()
+                .any(|it| it["type"] == "function_call_output"
+                    && it["call_id"] == "toolu_unanswered"),
             "missing function_call_output must be synthesized"
         );
         assert!(
-            !input.iter().any(|it| it["type"] == "function_call_output" && it["call_id"] == "toolu_orphan"),
+            !input
+                .iter()
+                .any(|it| it["type"] == "function_call_output" && it["call_id"] == "toolu_orphan"),
             "orphan function_call_output must be converted to user message"
         );
 
@@ -3102,22 +3499,65 @@ mod tests {
         let mut matrix_r = StreamingStandardFormatMatrix::default();
         let mut out_r = Vec::new();
         for (ev, data) in [
-            ("message_start", json!({"type":"message_start","message":{"id":"msg_inter","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}})),
-            ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}})),
-            ("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}})),
-            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
-            ("content_block_start", json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})),
-            ("content_block_delta", json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"first"}})),
-            ("content_block_stop", json!({"type":"content_block_stop","index":1})),
-            ("content_block_start", json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_i","name":"run","input":{}}})),
-            ("content_block_stop", json!({"type":"content_block_stop","index":2})),
-            ("content_block_start", json!({"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}})),
-            ("content_block_delta", json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"second"}})),
-            ("content_block_stop", json!({"type":"content_block_stop","index":3})),
-            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":9}})),
+            (
+                "message_start",
+                json!({"type":"message_start","message":{"id":"msg_inter","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":0}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"first"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":1}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_i","name":"run","input":{}}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":2}),
+            ),
+            (
+                "content_block_start",
+                json!({"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"second"}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type":"content_block_stop","index":3}),
+            ),
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":9}}),
+            ),
             ("message_stop", json!({"type":"message_stop"})),
         ] {
-            out_r.extend(matrix_r.transform_event(&ctx_r, Some(ev), &data.to_string()).unwrap());
+            out_r.extend(
+                matrix_r
+                    .transform_event(&ctx_r, Some(ev), &data.to_string())
+                    .unwrap(),
+            );
         }
         out_r.extend(matrix_r.finish(&ctx_r).unwrap());
         let evs: Vec<Value> = parse_sse_events(&out_r)
@@ -3130,7 +3570,11 @@ mod tests {
             .find(|e| e["type"] == "response.completed")
             .expect("response.completed");
         let output = completed["response"]["output"].as_array().expect("output");
-        assert_eq!(output.len(), 4, "reasoning + message1 + function_call + message2");
+        assert_eq!(
+            output.len(),
+            4,
+            "reasoning + message1 + function_call + message2"
+        );
         assert_eq!(output[0]["type"], "reasoning");
         assert_eq!(output[1]["type"], "message");
         assert_eq!(output[1]["content"][0]["text"], "first");
@@ -3150,12 +3594,16 @@ mod tests {
             .unwrap();
         out_err.extend(matrix_err.finish(&ctx_err).unwrap());
         let err_sse = String::from_utf8(out_err).unwrap();
-        assert!(err_sse.contains("event: error\n"), "Claude client must receive event: error, got: {err_sse}");
+        assert!(
+            err_sse.contains("event: error\n"),
+            "Claude client must receive event: error, got: {err_sse}"
+        );
         assert!(err_sse.contains("upstream boom"));
     }
 
     #[test]
-    fn duplex_standard_normalize_strips_empty_claude_tool_choice_folds_leading_developer_and_chat_usage_has_created() {
+    fn duplex_standard_normalize_strips_empty_claude_tool_choice_folds_leading_developer_and_chat_usage_has_created(
+    ) {
         let req = json!({
             "model": "claude-sonnet-4-6",
             "instructions": "Base instructions.",
@@ -3174,330 +3622,42 @@ mod tests {
             false,
         )
         .expect("normalize should convert responses -> claude");
-        assert!(out.get("tool_choice").is_none(), "tool_choice must be stripped when tools empty: {out}");
+        assert!(
+            out.get("tool_choice").is_none(),
+            "tool_choice must be stripped when tools empty: {out}"
+        );
         assert_eq!(out["metadata"], json!({"user_id": "u_42"}));
         let sys_str = out["system"].to_string();
-        assert!(sys_str.contains("Base instructions."), "missing instructions: {sys_str}");
-        assert!(sys_str.contains("Extra developer rule."), "leading developer must fold into system: {sys_str}");
-        assert!(!out["messages"].to_string().contains("system-reminder"), "leading developer should not become reminder: {out}");
-
-        let usage_chunk = crate::formats::shared::stream_core::common::build_openai_chat_usage_chunk_with_cache(
-            "chatcmpl_1",
-            "claude-sonnet-4-6",
-            10,
-            5,
-            15,
-            0,
-            0,
-            0,
+        assert!(
+            sys_str.contains("Base instructions."),
+            "missing instructions: {sys_str}"
         );
         assert!(
-            usage_chunk.get("created").and_then(Value::as_i64).is_some_and(|v| v > 0),
+            sys_str.contains("Extra developer rule."),
+            "leading developer must fold into system: {sys_str}"
+        );
+        assert!(
+            !out["messages"].to_string().contains("system-reminder"),
+            "leading developer should not become reminder: {out}"
+        );
+
+        let usage_chunk =
+            crate::formats::shared::stream_core::common::build_openai_chat_usage_chunk_with_cache(
+                "chatcmpl_1",
+                "claude-sonnet-4-6",
+                10,
+                5,
+                15,
+                0,
+                0,
+                0,
+            );
+        assert!(
+            usage_chunk
+                .get("created")
+                .and_then(Value::as_i64)
+                .is_some_and(|v| v > 0),
             "usage chunk must include positive created timestamp: {usage_chunk}"
         );
     }
-}
-
-/// Magpie `pairToolMessages` parity for outbound cross-format OpenAI Chat requests:
-/// - Ensures every `assistant.tool_calls` ID is immediately followed by its matching
-///   `role: "tool"` message (in call order), injecting a synthetic interruption message
-///   for any unanswered call.
-/// - Drops duplicate `role: "tool"` answers for the same `tool_call_id`.
-/// - Moves intervening `system`/`developer` messages after the tool responses.
-/// - Converts orphan `role: "tool"` messages into `role: "user"` text messages.
-fn pair_outbound_chat_tool_messages(body: &mut Value) {
-    let Some(messages_val) = body.get_mut("messages").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let has_any_tool = messages_val.iter().any(|msg| {
-        msg.get("role").and_then(Value::as_str) == Some("tool")
-            || msg
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .is_some_and(|calls| !calls.is_empty())
-    });
-    if !has_any_tool {
-        return;
-    }
-
-    let orig = std::mem::take(messages_val);
-    let mut out: Vec<Value> = Vec::with_capacity(orig.len());
-    let mut pending: Vec<String> = Vec::new();
-    let mut order: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    let mut answered: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut tools: Vec<Value> = Vec::new();
-    let mut held: Vec<Value> = Vec::new();
-
-    let flush_pending = |out: &mut Vec<Value>,
-                         pending: &mut Vec<String>,
-                         order: &mut std::collections::BTreeMap<String, usize>,
-                         answered: &mut std::collections::BTreeSet<String>,
-                         tools: &mut Vec<Value>,
-                         held: &mut Vec<Value>| {
-        if !tools.is_empty() {
-            tools.sort_by_key(|msg| {
-                msg.get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| order.get(id).copied())
-                    .unwrap_or(usize::MAX)
-            });
-            out.append(tools);
-        }
-        for id in pending.drain(..) {
-            if !answered.contains(&id) {
-                out.push(serde_json::json!({
-                    "role": "tool",
-                    "tool_call_id": id,
-                    "content": "[The result of this tool call is unavailable: the turn was interrupted.]",
-                }));
-            }
-        }
-        order.clear();
-        answered.clear();
-        out.append(held);
-    };
-
-    let push_tool_as_user = |out: &mut Vec<Value>, msg: &Value| {
-        let text = match msg.get("content") {
-            Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
-            Some(Value::Array(parts)) => {
-                let joined = parts
-                    .iter()
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                    .filter(|t| !t.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if joined.trim().is_empty() {
-                    "Tool result received.".to_string()
-                } else {
-                    joined
-                }
-            }
-            _ => "Tool result received.".to_string(),
-        };
-        if let Some(last) = out.last_mut() {
-            if last.get("role").and_then(Value::as_str) == Some("user") {
-                if let Some(existing) = last.get("content").and_then(Value::as_str) {
-                    let combined = format!("{existing}\n\n{text}");
-                    last["content"] = Value::String(combined);
-                    return;
-                }
-            }
-        }
-        out.push(serde_json::json!({"role": "user", "content": text}));
-    };
-
-    for msg in orig {
-        let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
-        match role {
-            "assistant" => {
-                let calls = msg
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .filter(|calls| !calls.is_empty());
-                if let Some(calls) = calls {
-                    flush_pending(
-                        &mut out,
-                        &mut pending,
-                        &mut order,
-                        &mut answered,
-                        &mut tools,
-                        &mut held,
-                    );
-                    for (idx, call) in calls.iter().enumerate() {
-                        if let Some(id) = call.get("id").and_then(Value::as_str) {
-                            pending.push(id.to_string());
-                            order.insert(id.to_string(), idx);
-                        }
-                    }
-                    out.push(msg);
-                } else {
-                    let is_empty_assistant = msg
-                        .get("content")
-                        .is_none_or(|c| c.is_null() || c.as_str().is_some_and(|s| s.trim().is_empty()))
-                        && msg.get("reasoning_content").is_none();
-                    if !pending.is_empty() && is_empty_assistant {
-                        continue;
-                    }
-                    flush_pending(
-                        &mut out,
-                        &mut pending,
-                        &mut order,
-                        &mut answered,
-                        &mut tools,
-                        &mut held,
-                    );
-                    out.push(msg);
-                }
-            }
-            "tool" => {
-                let id = msg
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if !order.contains_key(&id) {
-                    flush_pending(
-                        &mut out,
-                        &mut pending,
-                        &mut order,
-                        &mut answered,
-                        &mut tools,
-                        &mut held,
-                    );
-                    push_tool_as_user(&mut out, &msg);
-                    continue;
-                }
-                if answered.contains(&id) {
-                    continue;
-                }
-                answered.insert(id);
-                tools.push(msg);
-            }
-            "system" | "developer" => {
-                if !pending.is_empty() {
-                    held.push(msg);
-                    continue;
-                }
-                out.push(msg);
-            }
-            _ => {
-                flush_pending(
-                    &mut out,
-                    &mut pending,
-                    &mut order,
-                    &mut answered,
-                    &mut tools,
-                    &mut held,
-                );
-                out.push(msg);
-            }
-        }
-    }
-    flush_pending(
-        &mut out,
-        &mut pending,
-        &mut order,
-        &mut answered,
-        &mut tools,
-        &mut held,
-    );
-    *messages_val = out;
-}
-
-/// Magpie `pairToolItems` parity for outbound cross-format OpenAI Responses requests:
-/// - Synthesizes a missing `function_call_output` / `custom_tool_call_output` for any
-///   unanswered `function_call` / `custom_tool_call`.
-/// - When `previous_response_id` is absent, downgrades orphan tool outputs (whose
-///   `call_id` matches no preceding call) into `role: "user"` messages.
-fn pair_outbound_responses_tool_items(body: &mut Value) {
-    let has_prev = body
-        .get("previous_response_id")
-        .and_then(Value::as_str)
-        .is_some_and(|v| !v.trim().is_empty());
-    let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let has_any_tool = input.iter().any(|item| {
-        matches!(
-            item.get("type").and_then(Value::as_str),
-            Some(
-                "function_call"
-                    | "custom_tool_call"
-                    | "function_call_output"
-                    | "custom_tool_call_output"
-            )
-        )
-    });
-    if !has_any_tool {
-        return;
-    }
-
-    let orig = std::mem::take(input);
-    let mut answered_later: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut has_later_answer = vec![false; orig.len()];
-    for (idx, item) in orig.iter().enumerate().rev() {
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
-        let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
-        if call_id.is_empty() {
-            continue;
-        }
-        if matches!(kind, "function_call_output" | "custom_tool_call_output") {
-            answered_later.insert(call_id.to_string());
-        } else if matches!(kind, "function_call" | "custom_tool_call") {
-            has_later_answer[idx] = answered_later.contains(call_id);
-        }
-    }
-
-    let mut seen_calls: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut seen_outputs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut pending_synthetic: Vec<(String, &'static str)> = Vec::new();
-    let mut out = Vec::with_capacity(orig.len());
-
-    let flush_synthetic = |out: &mut Vec<Value>, pending: &mut Vec<(String, &'static str)>| {
-        for (call_id, out_kind) in pending.drain(..) {
-            out.push(serde_json::json!({
-                "type": out_kind,
-                "call_id": call_id,
-                "output": "[The result of this tool call is unavailable: the turn was interrupted.]",
-            }));
-        }
-    };
-
-    for (idx, item) in orig.into_iter().enumerate() {
-        let kind = item
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let call_id = item
-            .get("call_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-
-        match kind.as_str() {
-            "function_call" | "custom_tool_call" => {
-                if !call_id.is_empty() {
-                    seen_calls.insert(call_id.clone());
-                    if !has_later_answer[idx] {
-                        let out_kind = if kind == "custom_tool_call" {
-                            "custom_tool_call_output"
-                        } else {
-                            "function_call_output"
-                        };
-                        pending_synthetic.push((call_id, out_kind));
-                    }
-                }
-                out.push(item);
-            }
-            "function_call_output" | "custom_tool_call_output" => {
-                if !call_id.is_empty() && seen_calls.contains(&call_id) {
-                    if seen_outputs.insert(call_id) {
-                        out.push(item);
-                    }
-                } else if has_prev {
-                    out.push(item);
-                } else {
-                    flush_synthetic(&mut out, &mut pending_synthetic);
-                    let text = match item.get("output") {
-                        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
-                        Some(other) => other.to_string(),
-                        None => "Tool result received.".to_string(),
-                    };
-                    out.push(serde_json::json!({
-                        "type": "message",
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": text}],
-                    }));
-                }
-            }
-            _ => {
-                flush_synthetic(&mut out, &mut pending_synthetic);
-                out.push(item);
-            }
-        }
-    }
-    flush_synthetic(&mut out, &mut pending_synthetic);
-    *input = out;
 }

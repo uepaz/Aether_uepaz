@@ -409,6 +409,7 @@ impl SignatureCarryStream {
 
 /// Restore opaque references only at the exact account/endpoint/model that issued them.
 /// Unknown raw native signatures keep their old behavior; known foreign ones do not.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_request(
     format: &str,
     source_format: Option<&str>,

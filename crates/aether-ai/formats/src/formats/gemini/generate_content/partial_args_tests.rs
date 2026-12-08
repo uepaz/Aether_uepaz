@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 fn sse(events: impl IntoIterator<Item = Value>) -> Vec<u8> {
     events
@@ -312,13 +312,11 @@ fn round15_gemini_partial_arguments_reject_unclosed_ambiguous_and_bounded_inputs
                     .collect::<Vec<_>>();
                 assert!(events.iter().any(|event| event["type"] == "response.failed"
                     && event["error"]["code"] == "stream_missing_terminal_event"));
-                assert!(
-                    !events
-                        .iter()
-                        .any(|event| event["type"] == "response.completed"
-                            || event["type"] == "response.output_item.added"
-                            || event["type"] == "response.function_call_arguments.delta")
-                );
+                assert!(!events
+                    .iter()
+                    .any(|event| event["type"] == "response.completed"
+                        || event["type"] == "response.output_item.added"
+                        || event["type"] == "response.function_call_arguments.delta"));
             }
         }
         let mut observer =

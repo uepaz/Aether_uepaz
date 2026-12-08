@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::formats::gemini::generate_content::response::{
     gemini_candidate_grounding, gemini_prompt_block_reason_from_response, gemini_response_object,
 };
 use crate::formats::openai::namespace::gemini_original_tool_name;
-use crate::formats::shared::AiSurfaceFinalizeError;
 use crate::formats::shared::response::{build_generated_tool_call_id, canonicalize_tool_arguments};
 use crate::formats::shared::sse::encode_json_sse;
 use crate::formats::shared::stream_core::common::*;
+use crate::formats::shared::AiSurfaceFinalizeError;
 
 #[cfg(test)]
 #[path = "partial_args_tests.rs"]
@@ -1461,11 +1461,9 @@ mod tests {
             provider.observed_end,
             "snake finish_reason is a real terminal"
         );
-        assert!(
-            frames
-                .iter()
-                .all(|frame| frame.id == "round10_response" && frame.model == "gemini-round10")
-        );
+        assert!(frames
+            .iter()
+            .all(|frame| frame.id == "round10_response" && frame.model == "gemini-round10"));
         assert!(frames.iter().any(|frame| matches!(&frame.event,
             CanonicalStreamEvent::ToolCallStart {call_id, name, ..} if call_id == "round10_call" && name == "lookup")));
         let arguments = frames
@@ -1499,11 +1497,9 @@ mod tests {
             (2, 3, 5)
         );
         assert!(provider.finish(&context).unwrap().is_empty());
-        assert!(
-            !frames
-                .iter()
-                .any(|frame| matches!(frame.event, CanonicalStreamEvent::UnknownEvent(_)))
-        );
+        assert!(!frames
+            .iter()
+            .any(|frame| matches!(frame.event, CanonicalStreamEvent::UnknownEvent(_))));
     }
 
     #[test]
@@ -1582,17 +1578,13 @@ mod tests {
                             })
                             .unwrap();
                         assert_eq!(header["id"], "round10_call");
-                        assert!(
-                            events
-                                .iter()
-                                .any(|event| event["choices"][0]["finish_reason"] == "tool_calls")
-                        );
-                        assert!(
-                            events
-                                .iter()
-                                .any(|event| event["usage"]["prompt_tokens"] == 2
-                                    && event["usage"]["completion_tokens"] == 3)
-                        );
+                        assert!(events
+                            .iter()
+                            .any(|event| event["choices"][0]["finish_reason"] == "tool_calls"));
+                        assert!(events
+                            .iter()
+                            .any(|event| event["usage"]["prompt_tokens"] == 2
+                                && event["usage"]["completion_tokens"] == 3));
                     }
                     "openai:responses" => {
                         let completed = events
@@ -1640,11 +1632,9 @@ mod tests {
         let mut state = GeminiProviderState::default();
         let frames = state.push_line(&json!({}), data_line(record)).unwrap();
         assert!(state.observed_end);
-        assert!(
-            frames
-                .iter()
-                .all(|frame| frame.id == "camel_response" && frame.model == "camel_model")
-        );
+        assert!(frames
+            .iter()
+            .all(|frame| frame.id == "camel_response" && frame.model == "camel_model"));
         assert!(frames.iter().any(|frame| matches!(&frame.event, CanonicalStreamEvent::ToolCallStart {call_id,name,..} if call_id == "camel_call" && name == "camel_tool")));
         assert!(frames.iter().any(|frame| matches!(&frame.event, CanonicalStreamEvent::Finish {finish_reason,usage:Some(usage)} if finish_reason.as_deref()==Some("length") && usage.input_tokens==7 && usage.output_tokens==8)));
     }
@@ -1739,12 +1729,10 @@ mod tests {
                 .count(),
             1
         );
-        assert!(
-            provider
-                .push_line(&context, data_line(event("a", "eA==")))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(provider
+            .push_line(&context, data_line(event("a", "eA==")))
+            .unwrap()
+            .is_empty());
         // A separate result at parts[0] must keep its own identity.
         let second = provider
             .push_line(&context, data_line(event("b", "eQ==")))
@@ -1752,11 +1740,9 @@ mod tests {
         assert!(second.iter().any(|frame| matches!(&frame.event,
             crate::protocol::stream::CanonicalStreamEvent::ToolResultSnapshot { index:1, block }
             if matches!(block.as_ref(), crate::protocol::canonical::CanonicalContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "b"))));
-        assert!(
-            provider
-                .push_line(&context, data_line(event("a", "eg==")))
-                .is_err()
-        );
+        assert!(provider
+            .push_line(&context, data_line(event("a", "eg==")))
+            .is_err());
     }
 
     #[test]
@@ -1824,13 +1810,11 @@ mod tests {
         let result = &completed["response"]["output"][0];
         assert_eq!(result["call_id"], "call_1");
         assert_eq!(result["output"], sync["output"][0]["output"]);
-        assert!(
-            result["output"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|part| part["type"] == "input_image")
-        );
+        assert!(result["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| part["type"] == "input_image"));
     }
 
     fn round9_function_response_claude_events(part: serde_json::Value) -> Vec<serde_json::Value> {
@@ -2012,10 +1996,12 @@ mod tests {
                     .any(|event| event["candidates"][0]["content"]["parts"][0]["thought"] == true),
                 include
             );
-            assert!(events.iter().any(
-                |event| event["candidates"][0]["content"]["parts"][0]["thoughtSignature"]
-                    == "native-text-signature"
-            ));
+            assert!(events
+                .iter()
+                .any(
+                    |event| event["candidates"][0]["content"]["parts"][0]["thoughtSignature"]
+                        == "native-text-signature"
+                ));
             assert_eq!(
                 events.last().unwrap()["usageMetadata"]["thoughtsTokenCount"],
                 5
@@ -2082,11 +2068,9 @@ mod tests {
             })
             .collect::<String>();
         assert_eq!(text, "chosen answer");
-        assert!(
-            !frames
-                .iter()
-                .any(|frame| matches!(frame.event, CanonicalStreamEvent::ToolCallStart { .. }))
-        );
+        assert!(!frames
+            .iter()
+            .any(|frame| matches!(frame.event, CanonicalStreamEvent::ToolCallStart { .. })));
         let reasons = frames
             .iter()
             .filter_map(|frame| match &frame.event {
@@ -2261,12 +2245,10 @@ mod tests {
         assert!(!normal.reasoning_signatures.is_empty());
         assert!(!normal.content_parts.is_empty());
         assert!(!normal.tool_calls.is_empty());
-        assert!(
-            normal
-                .tool_results
-                .values()
-                .any(|state| state.content.len() > 16_384)
-        );
+        assert!(normal
+            .tool_results
+            .values()
+            .any(|state| state.content.len() > 16_384));
         let frames = assert_terminal_record_matches(
             &mut normal,
             &mut observer,
@@ -2352,12 +2334,10 @@ mod tests {
                     observer.finish(&context).expect("observer EOF"),
                     terminal_frames(normal.finish(&context).expect("normal EOF"))
                 );
-                assert!(
-                    observer
-                        .finish(&context)
-                        .expect("idempotent EOF")
-                        .is_empty()
-                );
+                assert!(observer
+                    .finish(&context)
+                    .expect("idempotent EOF")
+                    .is_empty());
                 assert_observer_has_no_content_buffers(&observer);
             }
         }
@@ -2594,17 +2574,13 @@ mod tests {
                     && payload["response"]["usage"]["output_tokens"] == 1130
                     && payload["response"]["usage"]["total_tokens"] == 207874
         )));
-        assert!(
-            !frames
-                .iter()
-                .any(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. }))
-        );
-        assert!(
-            state
-                .finish(&report_context)
-                .expect("finished error stream should not synthesize success")
-                .is_empty()
-        );
+        assert!(!frames
+            .iter()
+            .any(|frame| matches!(frame.event, CanonicalStreamEvent::Finish { .. })));
+        assert!(state
+            .finish(&report_context)
+            .expect("finished error stream should not synthesize success")
+            .is_empty());
     }
 
     #[test]

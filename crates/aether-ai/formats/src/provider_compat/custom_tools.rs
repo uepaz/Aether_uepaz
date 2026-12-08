@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 use crate::formats::shared::AiSurfaceFinalizeError;
 
@@ -1870,22 +1870,20 @@ mod tests {
                 !types.is_empty() && types.iter().all(|kind| kind == "custom") && !function_seen
             );
         }
-        assert!(
-            output.iter().any(
-                |event| event["choices"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|choice| choice["index"] == 1
-                        && choice["delta"]["tool_calls"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .any(|call| call["id"] == "b"
-                                && call["type"] == "function"
-                                && call["function"]["arguments"] == "{}"))
-            )
-        );
+        assert!(output
+            .iter()
+            .any(|event| event["choices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|choice| choice["index"] == 1
+                    && choice["delta"]["tool_calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|call| call["id"] == "b"
+                            && call["type"] == "function"
+                            && call["function"]["arguments"] == "{}"))));
     }
 
     #[test]
@@ -2193,14 +2191,12 @@ mod tests {
             json!([{"index":0,"function":{"namespace":"n".repeat(MAX_TOOL_NAME_BYTES + 1)}}]),
             Value::Null,
         );
-        assert!(
-            round7_rewrite(
-                "openai:chat",
-                &[ordinary_header, oversized_late_namespace],
-                8192
-            )
-            .is_err_and(|error| error.0.contains("namespace exceeds"))
-        );
+        assert!(round7_rewrite(
+            "openai:chat",
+            &[ordinary_header, oversized_late_namespace],
+            8192
+        )
+        .is_err_and(|error| error.0.contains("namespace exceeds")));
         let ordinary = round7_chat_chunk(
             json!([{"index":0,"id":"ordinary","type":"function","function":{"name":"lookup","arguments":serde_json::to_string(&"x".repeat(MAX_PENDING_CHAT_BYTES)).unwrap()}}]),
             json!("tool_calls"),
@@ -2367,12 +2363,10 @@ mod tests {
                     .filter_map(|event| event["delta"].as_str())
                     .collect();
                 assert_eq!(text, expected);
-                assert!(
-                    output
-                        .iter()
-                        .any(|event| event["type"] == "response.output_item.done"
-                            && event["item"] == ordinary)
-                );
+                assert!(output
+                    .iter()
+                    .any(|event| event["type"] == "response.output_item.done"
+                        && event["item"] == ordinary));
             }
         }
     }
@@ -2544,11 +2538,9 @@ mod tests {
         assert_eq!(stream.push_chunk(original).unwrap(), original);
         let added = json!({"type":"response.output_item.added","item":{"id":"fc_1","call_id":"c","type":"function_call","name":"exec","arguments":""}});
         let output = stream.push_chunk(&encode_event(&added).unwrap()).unwrap();
-        assert!(
-            String::from_utf8(output)
-                .unwrap()
-                .contains("custom_tool_call")
-        );
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("custom_tool_call"));
         let delta = json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"input\":\"hello"});
         let output =
             String::from_utf8(stream.push_chunk(&encode_event(&delta).unwrap()).unwrap()).unwrap();

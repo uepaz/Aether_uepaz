@@ -299,30 +299,6 @@ pub(crate) fn validate_converted_cache_layout(
     Ok(())
 }
 
-#[cfg(test)]
-mod converted_layout_tests {
-    use super::*;
-    #[test]
-    fn newly_reordered_cache_ttls_are_rejected_without_changing_marks() {
-        let source = json!({"messages":[{"role":"system","content":[{"type":"text","text":"system","cache_control":{"type":"ephemeral","ttl":"1h"}}]},{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral"}}]}]});
-        let invalid = json!({"system":[{"type":"text","text":"system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]});
-        assert!(validate_converted_cache_layout(&source, &invalid).is_err());
-        assert!(validate_converted_cache_layout(&invalid, &invalid).is_ok());
-    }
-    #[test]
-    fn conversion_duplication_is_blocked_but_client_overflow_is_unchanged() {
-        let mark = json!({"type":"text","text":"part","cache_control":{"type":"ephemeral"}});
-        let source = json!({"messages":[{"role":"user","content":[mark.clone(),mark.clone(),mark.clone(),mark.clone()]}]});
-        let mut output = source.clone();
-        output["messages"][0]["content"]
-            .as_array_mut()
-            .unwrap()
-            .push(mark);
-        assert!(validate_converted_cache_layout(&source, &output).is_err());
-        assert!(validate_converted_cache_layout(&output, &output).is_ok());
-    }
-}
-
 fn openai_cache_extension(extensions: &BTreeMap<String, Value>) -> Option<Value> {
     [
         "openai",
@@ -556,4 +532,28 @@ fn wire_field_paths(body: &Value, field: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod converted_layout_tests {
+    use super::*;
+    #[test]
+    fn newly_reordered_cache_ttls_are_rejected_without_changing_marks() {
+        let source = json!({"messages":[{"role":"system","content":[{"type":"text","text":"system","cache_control":{"type":"ephemeral","ttl":"1h"}}]},{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral"}}]}]});
+        let invalid = json!({"system":[{"type":"text","text":"system","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"question","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]});
+        assert!(validate_converted_cache_layout(&source, &invalid).is_err());
+        assert!(validate_converted_cache_layout(&invalid, &invalid).is_ok());
+    }
+    #[test]
+    fn conversion_duplication_is_blocked_but_client_overflow_is_unchanged() {
+        let mark = json!({"type":"text","text":"part","cache_control":{"type":"ephemeral"}});
+        let source = json!({"messages":[{"role":"user","content":[mark.clone(),mark.clone(),mark.clone(),mark.clone()]}]});
+        let mut output = source.clone();
+        output["messages"][0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(mark);
+        assert!(validate_converted_cache_layout(&source, &output).is_err());
+        assert!(validate_converted_cache_layout(&output, &output).is_ok());
+    }
 }

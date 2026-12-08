@@ -1,5 +1,5 @@
 use base64::Engine as _;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const GEMINI: &str = "gemini:generate_content";
 
@@ -88,11 +88,9 @@ fn assert_rejection(body: &Value, client: &str) {
     match client {
         "openai:chat" => {
             assert_eq!(body["choices"][0]["finish_reason"], "content_filter");
-            assert!(
-                body["choices"][0]["message"]["content"]
-                    .as_str()
-                    .is_none_or(str::is_empty)
-            );
+            assert!(body["choices"][0]["message"]["content"]
+                .as_str()
+                .is_none_or(str::is_empty));
         }
         "openai:responses" => {
             assert_eq!(body["status"], "incomplete");
@@ -101,13 +99,11 @@ fn assert_rejection(body: &Value, client: &str) {
         }
         "claude:messages" => {
             assert_eq!(body["stop_reason"], "refusal");
-            assert!(
-                body["content"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|part| part["text"].as_str().is_none_or(str::is_empty))
-            );
+            assert!(body["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|part| part["text"].as_str().is_none_or(str::is_empty)));
         }
         _ => unreachable!(),
     }
@@ -176,8 +172,9 @@ fn round14_prompt_feedback_nonterminal_values_and_camel_priority() {
 #[test]
 fn round14_prompt_feedback_aggregation_preserves_raw_block_and_usage() {
     use crate::formats::shared::sync_products::{
-        StandardSyncFinalizeNormalizedProduct, aggregate_gemini_stream_sync_response,
+        aggregate_gemini_stream_sync_response,
         maybe_build_standard_sync_finalize_product_from_normalized_payload,
+        StandardSyncFinalizeNormalizedProduct,
     };
     for shape in ["plain", "snake", "empty_candidates", "no_usage", "envelope"] {
         let body = blocked("BLOCKLIST", shape);
@@ -260,18 +257,13 @@ fn round14_prompt_feedback_json_stream_bridge_reaches_native_and_foreign_clients
                 .collect::<Vec<_>>();
             match client {
                 GEMINI => assert_eq!(events, vec![body.clone()]),
-                "openai:chat" => assert!(
-                    events
-                        .iter()
-                        .any(|event| event["choices"][0]["finish_reason"] == "content_filter")
-                ),
-                "openai:responses" => assert!(
-                    events
-                        .iter()
-                        .any(|event| event["response"]["status"] == "incomplete"
-                            && event["response"]["incomplete_details"]["reason"]
-                                == "content_filter")
-                ),
+                "openai:chat" => assert!(events
+                    .iter()
+                    .any(|event| event["choices"][0]["finish_reason"] == "content_filter")),
+                "openai:responses" => assert!(events
+                    .iter()
+                    .any(|event| event["response"]["status"] == "incomplete"
+                        && event["response"]["incomplete_details"]["reason"] == "content_filter")),
                 _ => assert!(events.iter().any(|event| event["type"] == "message_delta"
                     && event["delta"]["stop_reason"] == "refusal")),
             }

@@ -475,7 +475,12 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
                     ..
                 } => {
                     if !has_tool_result {
-                        flush_responses_message(&mut input, role, &mut content, &message.extensions);
+                        flush_responses_message(
+                            &mut input,
+                            role,
+                            &mut content,
+                            &message.extensions,
+                        );
                     }
                     saw_tool_item = true;
                     let (tool_output, extra_user_content) = responses_tool_result_payload(
@@ -584,7 +589,7 @@ fn canonical_messages_to_responses_input(canonical: &CanonicalRequest) -> Option
         }
         if !deferred_extra_user_content.is_empty() {
             if !content.is_empty() {
-                deferred_extra_user_content.extend(content.drain(..));
+                deferred_extra_user_content.append(&mut content);
             }
             input.push(json!({
                 "type": "message",

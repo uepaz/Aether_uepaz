@@ -18,15 +18,35 @@ pub fn from(body: &Value, _ctx: &FormatContext) -> Option<CanonicalResponse> {
 }
 
 pub fn to(response: &CanonicalResponse, ctx: &FormatContext) -> Option<Value> {
-    if response.content.iter().chain(response.outputs.iter().flat_map(|output| &output.content)).any(|block| {
-        let crate::protocol::canonical::CanonicalContentBlock::Text {extensions, ..} = block else {return false;};
-        let has_foreign_annotations = extensions.get(crate::protocol::canonical::OPENAI_RESPONSES_EXTENSION_NAMESPACE)
-            .or_else(|| extensions.get(crate::protocol::canonical::OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE))
-            .and_then(|value| value.get("annotations")).and_then(Value::as_array)
-            .is_some_and(|annotations| !annotations.is_empty());
-        has_foreign_annotations && extensions.get("aether")
-            .and_then(|value| value.get("synthetic_claude_citations")).and_then(Value::as_bool) != Some(true)
-    }) {return None;}
+    if response
+        .content
+        .iter()
+        .chain(response.outputs.iter().flat_map(|output| &output.content))
+        .any(|block| {
+            let crate::protocol::canonical::CanonicalContentBlock::Text { extensions, .. } = block
+            else {
+                return false;
+            };
+            let has_foreign_annotations = extensions
+                .get(crate::protocol::canonical::OPENAI_RESPONSES_EXTENSION_NAMESPACE)
+                .or_else(|| {
+                    extensions.get(
+                        crate::protocol::canonical::OPENAI_RESPONSES_LEGACY_EXTENSION_NAMESPACE,
+                    )
+                })
+                .and_then(|value| value.get("annotations"))
+                .and_then(Value::as_array)
+                .is_some_and(|annotations| !annotations.is_empty());
+            has_foreign_annotations
+                && extensions
+                    .get("aether")
+                    .and_then(|value| value.get("synthetic_claude_citations"))
+                    .and_then(Value::as_bool)
+                    != Some(true)
+        })
+    {
+        return None;
+    }
     if ctx.strict_format_conversion && response.content.iter().chain(response.outputs.iter().flat_map(|output|&output.content)).any(|block| {
         matches!(block, crate::protocol::canonical::CanonicalContentBlock::Text { extensions, .. }
             if extensions.get("aether").and_then(|value|value.get("synthetic_claude_citations")).and_then(Value::as_bool)==Some(true))

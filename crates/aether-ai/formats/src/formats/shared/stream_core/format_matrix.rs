@@ -741,6 +741,7 @@ impl StreamingStandardTerminalObserver {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum TerminalStreamParser {
     Standard(ProviderStreamParser),
     OpenAIImage(OpenAiImageStreamTerminalState),
@@ -774,6 +775,7 @@ impl TerminalStreamParser {
 #[path = "terminal_observation_tests.rs"]
 mod terminal_observation_tests;
 
+#[allow(clippy::large_enum_variant)]
 enum ProviderStreamParser {
     OpenAIChat(OpenAIChatProviderState),
     OpenAIResponses(OpenAIResponsesProviderState),
@@ -924,9 +926,9 @@ fn standardized_usage_from_canonical(usage: CanonicalUsage) -> StandardizedUsage
 impl ClientStreamEmitter {
     fn for_api_format(client_api_format: &str, report_context: &Value) -> Option<Self> {
         Some(match FormatId::parse(client_api_format)? {
-            FormatId::OpenAiChat => Self::OpenAIChat(
-                OpenAIChatClientEmitter::with_report_context(report_context),
-            ),
+            FormatId::OpenAiChat => {
+                Self::OpenAIChat(OpenAIChatClientEmitter::with_report_context(report_context))
+            }
             FormatId::OpenAiResponses | FormatId::OpenAiResponsesCompact => {
                 Self::OpenAIResponses(Box::new(OpenAIResponsesClientEmitter::with_report_context(
                     report_context,
