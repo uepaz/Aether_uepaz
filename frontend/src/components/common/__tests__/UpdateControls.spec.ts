@@ -28,7 +28,7 @@ vi.mock('@/components/ui', async () => {
 const status: CheckUpdateResponse = {
   current_version: '1.0.0', latest_version: '1.1.0', has_update: true,
   updatable: true, update_blocker: null, error: null,
-  release_url: 'https://github.com/uepaz/Aether_uepaz/releases/tag/v1.1.0',
+  release_url: 'https://github.com/uepaz/UpToken/releases/tag/v1.1.0',
   release_notes: '- 修复退款状态', published_at: null,
 }
 const release: ReleaseEntry = {

@@ -44,8 +44,8 @@ describe('safeInternalNavigationPath', () => {
 
 describe('safeExternalHttpsUrl', () => {
   it('allows HTTPS links without credentials', () => {
-    expect(safeExternalHttpsUrl(' HTTPS://github.com/uepaz/Aether_uepaz/releases ')).toBe(
-      'https://github.com/uepaz/Aether_uepaz/releases',
+    expect(safeExternalHttpsUrl(' HTTPS://github.com/uepaz/UpToken/releases ')).toBe(
+      'https://github.com/uepaz/UpToken/releases',
     )
   })
 
@@ -63,7 +63,7 @@ describe('safeExternalHttpsUrl', () => {
   it.each([
     'javascript:alert(1)',
     'data:text/html,attack',
-    'http://github.com/uepaz/Aether_uepaz/releases',
+    'http://github.com/uepaz/UpToken/releases',
     '//attacker.example/release',
     'https://user:secret@example.com/release',
     'https:\\attacker.example/release',

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="${AETHER_REPO:-uepaz/Aether_uepaz}"
+REPO="${AETHER_REPO:-uepaz/UpToken}"
 SOURCE_REF="${AETHER_SOURCE_REF:-main}"
 SOURCE_REF_EXPLICIT="false"
 if [[ -n "${AETHER_SOURCE_REF:-}" ]]; then
@@ -85,7 +85,7 @@ Options:
                       beta resolves the latest tag like v0.7.0-beta.1
                       nightly resolves the rolling nightly build from main
   --version VERSION    Exact release tag to install, for example v0.7.0-rc.1 or nightly
-  --repo OWNER/REPO    GitHub repository to download from (default: uepaz/Aether_uepaz)
+  --repo OWNER/REPO    GitHub repository to download from (default: uepaz/UpToken)
   --source-ref REF     Source branch/tag used for compose templates (default: main)
   --archive PATH       Install from a local release tarball instead of downloading
   --download-url URL   Download the release archive from this URL instead of GitHub

@@ -51,7 +51,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "LicenseRef-Aether-NonCommercial"
-repository = "https://github.com/uepaz/Aether_uepaz.git"
+repository = "https://github.com/uepaz/UpToken.git"
 
 [workspace.dependencies]
 aether-admin = { path = "crates/aether-admin" }

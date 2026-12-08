@@ -9,13 +9,13 @@ UpToken 配套正向代理节点，部署在海外节点上，通过出站 WebSo
 <!-- DOWNLOAD_TABLE_START -->
 | Platform | Download |
 |----------|----------|
-| Linux x86_64 (GNU) | [aether-tunnel-linux-amd64.tar.gz](https://github.com/uepaz/Aether_uepaz/releases/download/tunnel-v0.3.17/aether-tunnel-linux-amd64.tar.gz) |
-| Linux ARM64 (GNU) | [aether-tunnel-linux-arm64.tar.gz](https://github.com/uepaz/Aether_uepaz/releases/download/tunnel-v0.3.17/aether-tunnel-linux-arm64.tar.gz) |
-| Linux x86_64 (musl) | [aether-tunnel-linux-musl-amd64.tar.gz](https://github.com/uepaz/Aether_uepaz/releases/download/tunnel-v0.3.17/aether-tunnel-linux-musl-amd64.tar.gz) |
-| Linux ARM64 (musl) | [aether-tunnel-linux-musl-arm64.tar.gz](https://github.com/uepaz/Aether_uepaz/releases/download/tunnel-v0.3.17/aether-tunnel-linux-musl-arm64.tar.gz) |
-| macOS x86_64 | [aether-tunnel-macos-amd64.tar.gz](https://github.com/uepaz/Aether_uepaz/releases/download/tunnel-v0.3.17/aether-tunnel-macos-amd64.tar.gz) |
-| macOS ARM64 | [aether-tunnel-macos-arm64.tar.gz](https://github.com/uepaz/Aether_uepaz/releases/download/tunnel-v0.3.17/aether-tunnel-macos-arm64.tar.gz) |
-| Windows x86_64 | [aether-tunnel-windows-amd64.zip](https://github.com/uepaz/Aether_uepaz/releases/download/tunnel-v0.3.17/aether-tunnel-windows-amd64.zip) |
+| Linux x86_64 (GNU) | [aether-tunnel-linux-amd64.tar.gz](https://github.com/uepaz/UpToken/releases/download/tunnel-v0.3.17/aether-tunnel-linux-amd64.tar.gz) |
+| Linux ARM64 (GNU) | [aether-tunnel-linux-arm64.tar.gz](https://github.com/uepaz/UpToken/releases/download/tunnel-v0.3.17/aether-tunnel-linux-arm64.tar.gz) |
+| Linux x86_64 (musl) | [aether-tunnel-linux-musl-amd64.tar.gz](https://github.com/uepaz/UpToken/releases/download/tunnel-v0.3.17/aether-tunnel-linux-musl-amd64.tar.gz) |
+| Linux ARM64 (musl) | [aether-tunnel-linux-musl-arm64.tar.gz](https://github.com/uepaz/UpToken/releases/download/tunnel-v0.3.17/aether-tunnel-linux-musl-arm64.tar.gz) |
+| macOS x86_64 | [aether-tunnel-macos-amd64.tar.gz](https://github.com/uepaz/UpToken/releases/download/tunnel-v0.3.17/aether-tunnel-macos-amd64.tar.gz) |
+| macOS ARM64 | [aether-tunnel-macos-arm64.tar.gz](https://github.com/uepaz/UpToken/releases/download/tunnel-v0.3.17/aether-tunnel-macos-arm64.tar.gz) |
+| Windows x86_64 | [aether-tunnel-windows-amd64.zip](https://github.com/uepaz/UpToken/releases/download/tunnel-v0.3.17/aether-tunnel-windows-amd64.zip) |
 <!-- DOWNLOAD_TABLE_END -->
 
 ### 一键脚本
@@ -23,7 +23,7 @@ UpToken 配套正向代理节点，部署在海外节点上，通过出站 WebSo
 macOS / Linux：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/uepaz/Aether_uepaz/main/apps/aether-tunnel/install.sh | \
+curl -fsSL https://raw.githubusercontent.com/uepaz/UpToken/main/apps/aether-tunnel/install.sh | \
   AETHER_TUNNEL_AETHER_URL="https://uptoken.example.com" \
   AETHER_TUNNEL_MANAGEMENT_TOKEN="ae_xxx" \
   AETHER_TUNNEL_NODE_NAME="jp-proxy-01" \
@@ -38,7 +38,7 @@ $env:AETHER_TUNNEL_AETHER_URL = "https://uptoken.example.com"
 $env:AETHER_TUNNEL_MANAGEMENT_TOKEN = "ae_xxx"
 $env:AETHER_TUNNEL_NODE_NAME = "jp-proxy-01"
 $env:AETHER_TUNNEL_SECURITY = "off"
-irm https://raw.githubusercontent.com/uepaz/Aether_uepaz/main/apps/aether-tunnel/install.ps1 | iex
+irm https://raw.githubusercontent.com/uepaz/UpToken/main/apps/aether-tunnel/install.ps1 | iex
 ```
 
 ### 手动安装与服务管理
