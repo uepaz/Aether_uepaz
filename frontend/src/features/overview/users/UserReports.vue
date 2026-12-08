@@ -144,7 +144,7 @@
               </div>
               <div class="flex shrink-0 items-center gap-3 text-[11px] text-muted-foreground tabular-nums">
                 <span :title="t('请求数', 'Requests')">{{ count(item.requests) }} {{ t('次', 'req') }}</span>
-                <span :title="'Tokens'">{{ compactCount(item.tokens) }} tok</span>
+                <span title="Tokens">{{ compactCount(item.tokens) }} tok</span>
                 <span class="min-w-[60px] text-right font-semibold text-foreground">{{ money(item.billable) }}</span>
               </div>
             </div>

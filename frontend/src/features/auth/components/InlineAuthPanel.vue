@@ -817,7 +817,6 @@ const codeSentAt = ref<number | null>(null)
 const cooldownSeconds = ref(0)
 const expireMinutes = ref(5)
 let cooldownTimer: number | null = null
-let emailCheckTimer: number | null = null
 
 const codeInputRefs = ref<(HTMLInputElement | null)[]>([])
 const codeDigits = ref<string[]>(['', '', '', '', '', ''])
@@ -1212,7 +1211,6 @@ watch(
         cooldownTimer = null
       }
     }
-    if (emailCheckTimer !== null) window.clearTimeout(emailCheckTimer)
   }
 )
 
@@ -1275,7 +1273,6 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (cooldownTimer !== null) window.clearInterval(cooldownTimer)
-  if (emailCheckTimer !== null) window.clearTimeout(emailCheckTimer)
 })
 </script>
 
