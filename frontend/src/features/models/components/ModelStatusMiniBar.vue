@@ -416,9 +416,6 @@ import type {
 } from '@/api/global-models'
 import { useI18n } from '@/i18n'
 
-const LOOKBACK_PRESETS = [1, 3, 6, 12, 24] as const
-const SEGMENT_PRESETS = [6, 12, 18, 24] as const
-
 const props = withDefaults(defineProps<{
   status?: ModelRuntimeStatus | null
   isActive?: boolean
@@ -445,6 +442,9 @@ const emit = defineEmits<{
   'save-config': [config: ModelStatusBarConfig]
   reset: []
 }>()
+
+const LOOKBACK_PRESETS = [1, 3, 6, 12, 24] as const
+const SEGMENT_PRESETS = [6, 12, 18, 24] as const
 
 const { t } = useI18n()
 

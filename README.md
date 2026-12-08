@@ -30,8 +30,8 @@ UpToken 是一个自托管的 AI API 网关，支持多租户账户与钱包计�
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/uepaz/Aether_uepaz.git
-cd Aether_uepaz
+git clone https://github.com/uepaz/UpToken.git
+cd UpToken
 
 # 2. 初始化环境变量
 cp .env.example .env
