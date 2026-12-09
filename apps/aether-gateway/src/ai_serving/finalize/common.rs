@@ -203,14 +203,19 @@ fn gateway_report_from_surface(
             let observed = context.get("provider_api_format").and_then(Value::as_str)
                 .zip(context.get("client_api_format").and_then(Value::as_str))
                 .and_then(|(source, target)| {
-                    if aether_ai_formats::normalize_api_format_alias(source) == "claude:messages"
-                        && aether_ai_formats::normalize_api_format_alias(target) == "claude:messages"
+                    if crate::ai_serving::normalize_api_format_alias(source) == "claude:messages"
+                        && crate::ai_serving::normalize_api_format_alias(target)
+                            == "claude:messages"
                     {
-                        return aether_ai_formats::provider_compat::thinking_signature::response_adaptation_report(provider, client);
+                        return crate::ai_serving::provider_compat::thinking_signature::response_adaptation_report(provider, client);
                     }
-                    aether_ai_formats::formats::registry::response_adaptation_report_for_converted_body(
-                        source, target, provider, client,
-                        &aether_ai_formats::FormatContext::default().with_report_context(context.clone()),
+                    crate::ai_serving::response_adaptation_report_for_converted_body(
+                        source,
+                        target,
+                        provider,
+                        client,
+                        &crate::ai_serving::FormatContext::default()
+                            .with_report_context(context.clone()),
                     )
                 });
             merge_response_adaptation_report(&mut report.report_context, observed);

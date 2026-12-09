@@ -1,3 +1,4 @@
+use crate::ai_serving::api::build_core_error_body_for_client_format_with_status;
 use crate::ai_serving::api::{
     build_core_error_body_for_client_format, build_local_conversion_failure_outcome,
     core_error_background_report_kind, core_error_default_client_api_format,
@@ -10,7 +11,6 @@ use crate::api::response::build_client_response_from_parts;
 use crate::control::GatewayControlDecision;
 use crate::usage::spawn_sync_report;
 use crate::{usage::GatewaySyncReportRequest, AppState, GatewayError};
-use aether_ai_formats::api::build_core_error_body_for_client_format_with_status;
 use aether_usage_runtime::decode_internal_report_body_base64;
 use axum::body::Body;
 use axum::http::{Response, StatusCode};

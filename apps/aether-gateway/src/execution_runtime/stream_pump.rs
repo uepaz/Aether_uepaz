@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io::Error as IoError;
 use std::time::{Duration, Instant};
 
-use aether_ai_formats::formats::shared::sse_framing::SseEventFramer;
+use crate::ai_serving::api::SseEventFramer;
 use aether_contracts::{
     ExecutionError, ExecutionErrorKind, ExecutionPhase, ExecutionResponseObservation,
     ExecutionStreamTerminalSummary, ExecutionTelemetry, StreamFrame, StreamFramePayload,

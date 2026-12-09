@@ -75,7 +75,7 @@ pub(crate) fn build_cross_format_openai_chat_request_body_with_cache_rule_tracki
     strict_format_conversion: bool,
 ) -> Option<(Value, bool)> {
     let provider_request_body =
-        aether_ai_formats::api::build_cross_format_request_body_with_provider_context_deferring_claude_cache(
+        crate::ai_serving::build_cross_format_request_body_with_provider_context_deferring_claude_cache(
             body_json,
             mapped_model,
             "openai:chat",

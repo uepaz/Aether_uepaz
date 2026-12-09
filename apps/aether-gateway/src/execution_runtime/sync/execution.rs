@@ -3574,7 +3574,7 @@ fn maybe_build_implicit_sync_finalize_outcome(
     // not depend on whether a downstream conversion or rewrite is necessary.
     if (200..300).contains(&status_code) {
         if let (Some(body), Some(context)) = (body_json.as_ref(), report_context.as_ref()) {
-            aether_ai_formats::provider_compat::response_observation::observe(body, context);
+            crate::ai_serving::api::provider_compat::response_observation::observe(body, context);
         }
     }
     let needs_conversion = report_context
@@ -3587,7 +3587,7 @@ fn maybe_build_implicit_sync_finalize_outcome(
     let needs_native_tool_shape = if (200..300).contains(&status_code) && !needs_conversion {
         match (body_json.as_ref(), report_context.as_ref()) {
             (Some(body), Some(context)) => {
-                aether_ai_formats::provider_compat::custom_tools::restore_response(
+                crate::ai_serving::api::provider_compat::custom_tools::restore_response(
                     &mut body.clone(),
                     context,
                 )
@@ -3615,7 +3615,7 @@ fn maybe_build_implicit_sync_finalize_outcome(
         })
         && body_json.as_ref().is_some_and(|body| {
             body.get("type").and_then(serde_json::Value::as_str) == Some("message")
-                && aether_ai_formats::provider_compat::thinking_signature::repair_response(
+                && crate::ai_serving::api::provider_compat::thinking_signature::repair_response(
                     &mut body.clone(),
                 ) > 0
         });

@@ -216,7 +216,7 @@ pub(crate) fn build_cross_format_openai_responses_request_body_with_codex_model_
     strict_format_conversion: bool,
 ) -> Option<Value> {
     let provider_request_body =
-        aether_ai_formats::api::build_cross_format_request_body_with_provider_context(
+        crate::ai_serving::build_cross_format_request_body_with_provider_context(
             body_json,
             mapped_model,
             client_api_format,

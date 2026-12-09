@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use aether_ai_formats::formats::gemini::generate_content::response::gemini_prompt_block_reason_from_response;
+use crate::ai_serving::api::gemini_prompt_block_reason_from_response;
 use serde_json::Value;
 
 use crate::execution_runtime::MAX_STREAM_PREFETCH_BYTES;

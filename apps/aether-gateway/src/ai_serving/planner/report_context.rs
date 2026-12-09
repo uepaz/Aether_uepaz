@@ -90,8 +90,8 @@ pub(crate) fn build_reasoning_carry_scope(
     headers: &BTreeMap<String, String>,
     model: &str,
 ) -> Option<String> {
-    let client = aether_ai_formats::normalize_api_format_alias(client_format);
-    let provider = aether_ai_formats::normalize_api_format_alias(provider_format);
+    let client = crate::ai_serving::normalize_api_format_alias(client_format);
+    let provider = crate::ai_serving::normalize_api_format_alias(provider_format);
     if user_api_key_id.is_empty()
         || !matches!(
             provider.as_str(),
@@ -347,11 +347,11 @@ pub(crate) fn build_local_execution_report_context(
 
 /// Resolve compatibility payload shapes accepted on the Chat endpoint.
 pub(crate) fn request_body_source_format<'a>(format: &'a str, body: &Value) -> &'a str {
-    if aether_ai_formats::normalize_api_format_alias(format) == "openai:chat" {
+    if crate::ai_serving::normalize_api_format_alias(format) == "openai:chat" {
         if body.get("messages").is_none() && body.get("input").is_some() {
             return "openai:responses";
         }
-        if aether_ai_formats::api::is_claude_messages_shaped_body_on_openai_chat_endpoint(body) {
+        if crate::ai_serving::is_claude_messages_shaped_body_on_openai_chat_endpoint(body) {
             return "claude:messages";
         }
     }
@@ -367,10 +367,10 @@ pub(crate) fn insert_request_conversion_report(
     original: &Value,
     emitted: &Value,
 ) {
-    use aether_ai_formats::provider_compat::prompt_cache::{
+    use crate::ai_serving::provider_compat::prompt_cache::{
         automatic_cache_control_paths, cache_policy_is_managed, AUTOMATIC_CACHE_CONTEXT_KEY,
     };
-    use aether_ai_formats::provider_compat::request_repair::{
+    use crate::ai_serving::provider_compat::request_repair::{
         converted_root_field_provenance, REQUEST_REPAIR_ROOT_PROVENANCE,
     };
     extra_fields.remove(REQUEST_REPAIR_ROOT_PROVENANCE);
@@ -388,7 +388,7 @@ pub(crate) fn insert_request_conversion_report(
     extra_fields.remove(AUTOMATIC_CACHE_CONTEXT_KEY);
     let managed_cache = cache_policy_is_managed(extra_fields);
     if !managed_cache
-        && aether_ai_formats::normalize_api_format_alias(target_format) == "claude:messages"
+        && crate::ai_serving::normalize_api_format_alias(target_format) == "claude:messages"
     {
         let paths = automatic_cache_control_paths(source_format, original, emitted);
         if !paths.is_empty() {
@@ -406,7 +406,7 @@ pub(crate) fn insert_request_conversion_report(
     {
         adaptation.remove("request");
     }
-    let Some(report) = aether_ai_formats::request_conversion_report_for_emitted_body(
+    let Some(report) = crate::ai_serving::request_conversion_report_for_emitted_body(
         source_format,
         target_format,
         original,
@@ -415,7 +415,7 @@ pub(crate) fn insert_request_conversion_report(
     .map(|mut report| {
         if managed_cache {
             report.actions.retain(|action| {
-                action.rule != aether_ai_formats::RequestConversionRule::ClaudeCacheBreakpoints
+                action.rule != crate::ai_serving::RequestConversionRule::ClaudeCacheBreakpoints
             });
         }
         report
@@ -586,11 +586,11 @@ mod tests {
     fn request_report_actions_survive_usage_projection_without_copying_prompts() {
         let body = json!({"model":"gpt","n":3,"reasoning_effort":"high","max_tokens":1000,
             "messages":[{"role":"user","content":"private prompt"}]});
-        let emitted = aether_ai_formats::convert_request(
+        let emitted = crate::ai_serving::convert_request(
             "openai:chat",
             "claude:messages",
             &body,
-            &aether_ai_formats::FormatContext::default().with_mapped_model("claude-sonnet-4"),
+            &crate::ai_serving::FormatContext::default().with_mapped_model("claude-sonnet-4"),
         )
         .unwrap();
         let mut extra = Map::new();
@@ -622,7 +622,7 @@ mod tests {
         let original = json!({"model":"claude-sonnet-4","max_tokens":128,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"pick","input_schema":{"oneOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"string"}}}]}}]});
         let mut emitted = original.clone();
         assert!(
-            aether_ai_formats::provider_compat::tool_schema::finalize_tool_schema_profile(
+            crate::ai_serving::provider_compat::tool_schema::finalize_tool_schema_profile(
                 "claude:messages",
                 "anthropic",
                 &mut emitted,
@@ -633,7 +633,7 @@ mod tests {
         );
         assert_eq!(emitted, original);
         assert!(
-            aether_ai_formats::provider_compat::tool_schema::finalize_tool_schema_profile(
+            crate::ai_serving::provider_compat::tool_schema::finalize_tool_schema_profile(
                 "claude:messages",
                 "anthropic",
                 &mut emitted,

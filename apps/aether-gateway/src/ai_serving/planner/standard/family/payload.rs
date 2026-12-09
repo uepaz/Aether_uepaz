@@ -91,8 +91,8 @@ pub(super) async fn maybe_build_local_standard_decision_payload_for_candidate(
             &resolved.provider_request_headers,
             &resolved.mapped_model,
         );
-    if aether_ai_formats::provider_compat::request_profile::finalize_request_profile(
-        aether_ai_formats::provider_compat::request_profile::RequestProfileContext {
+    if crate::ai_serving::provider_compat::request_profile::finalize_request_profile(
+        crate::ai_serving::provider_compat::request_profile::RequestProfileContext {
             format: &resolved.provider_api_format,
             source_format: Some(
                 crate::ai_serving::planner::report_context::request_body_source_format(
@@ -115,7 +115,7 @@ pub(super) async fn maybe_build_local_standard_decision_payload_for_candidate(
         return Ok(None);
     }
     if input.strict_format_conversion()
-        && aether_ai_formats::provider_compat::gemini_free_objects::has_lowered_free_objects(
+        && crate::ai_serving::provider_compat::gemini_free_objects::has_lowered_free_objects(
             spec_metadata.api_format,
             body_json,
             &resolved.provider_api_format,

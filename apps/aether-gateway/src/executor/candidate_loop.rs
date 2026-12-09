@@ -2670,7 +2670,7 @@ mod tests {
             }
             Ok(AiAttemptExecutionOutcome::Repair {
                 prepared: aether_ai_serving::AiPreparedRequestRepair {
-                    rule: aether_ai_formats::provider_compat::request_repair::RequestRepair::UseMaxCompletionTokens,
+                    rule: crate::ai_serving::api::provider_compat::request_repair::RequestRepair::UseMaxCompletionTokens,
                     plan: Box::new(attempt.plan.clone()),
                     report_context: Some(attempt.report_context.clone()),
                     continue_failover: self.continue_failover,

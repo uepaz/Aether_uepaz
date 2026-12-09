@@ -554,11 +554,8 @@ pub(crate) async fn resolve_local_openai_responses_candidate_payload_parts_with_
                 body_json,
                 spec_metadata.api_format,
                 provider_api_format,
-                &aether_ai_formats::FormatContext {
-                    preserve_gemini_tool_schemas: transport
-                        .provider
-                        .provider_type
-                        .eq_ignore_ascii_case("antigravity")
+                &crate::ai_serving::FormatContext {
+                    preserve_gemini_tool_schemas: is_antigravity
                         && provider_api_format == "gemini:generate_content",
                     ..Default::default()
                 }

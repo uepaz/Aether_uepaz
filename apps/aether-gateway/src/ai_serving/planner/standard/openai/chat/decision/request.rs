@@ -837,11 +837,8 @@ pub(crate) async fn resolve_local_openai_chat_candidate_payload_parts(
                 body_json,
                 "openai:chat",
                 provider_api_format.as_str(),
-                &aether_ai_formats::FormatContext {
-                    preserve_gemini_tool_schemas: transport
-                        .provider
-                        .provider_type
-                        .eq_ignore_ascii_case("antigravity")
+                &crate::ai_serving::FormatContext {
+                    preserve_gemini_tool_schemas: is_antigravity
                         && provider_api_format == "gemini:generate_content",
                     ..Default::default()
                 }

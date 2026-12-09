@@ -649,9 +649,10 @@ pub(crate) async fn resolve_local_standard_candidate_payload_parts(
                         body_json,
                         spec_metadata.api_format,
                         provider_api_format,
-                        &aether_ai_formats::FormatContext {
-                            preserve_gemini_tool_schemas: transport.provider.provider_type.eq_ignore_ascii_case("antigravity")
-                                && provider_api_format == "gemini:generate_content",
+                        &crate::ai_serving::FormatContext {
+                            preserve_gemini_tool_schemas: is_antigravity_provider_transport(
+                                transport,
+                            ) && provider_api_format == "gemini:generate_content",
                             ..Default::default()
                         }.with_strict_format_conversion(input.strict_format_conversion())
                             .with_mapped_model(&prepared_candidate.mapped_model)

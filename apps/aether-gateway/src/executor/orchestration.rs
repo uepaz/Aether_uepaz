@@ -1,4 +1,4 @@
-use aether_ai_formats::api::build_core_error_body_for_client_format_with_status;
+use crate::ai_serving::api::build_core_error_body_for_client_format_with_status;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::io::Error as IoError;

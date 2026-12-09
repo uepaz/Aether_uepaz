@@ -5,12 +5,12 @@ use std::io::Read;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use aether_ai_formats::provider_compat::request_repair::{
+use crate::ai_serving::api::provider_compat::request_repair::{
     apply_request_repair, apply_request_repair_with_context, repair_refused_request_with_context,
     repair_refused_stream_request_with_context, RepairedRequest, RequestRepair,
     MAX_REQUEST_REPAIR_ACTIONS,
 };
-use aether_ai_formats::provider_compat::thinking_history::{
+use crate::ai_serving::api::provider_compat::thinking_history::{
     first_rejected_thinking, rejected_thinking_keys, MAX_REJECTED_THINKING_KEYS,
 };
 use aether_ai_serving::AiPreparedRequestRepair;
@@ -296,7 +296,7 @@ pub(crate) fn remember_successful_repairs(plan: &ExecutionPlan, context: Option<
         }
     }
     if let Some(context) = context {
-        aether_ai_formats::provider_compat::encrypted_history::remember_success(context);
+        crate::ai_serving::api::provider_compat::encrypted_history::remember_success(context);
     }
     if has_thinking_rejection && plan.provider_api_format == "claude:messages" {
         let keys = context
@@ -336,10 +336,10 @@ pub(crate) fn remember_successful_sync_repairs(
         // Raw or unobserved HTTP 200 is not evidence of a working repair.
         return;
     };
-    if aether_ai_formats::formats::registry::parse_response(
+    if crate::ai_serving::api::parse_ai_format_response(
         format,
         body,
-        &aether_ai_formats::FormatContext::default(),
+        &crate::ai_serving::api::FormatContext::default(),
     )
     .is_ok()
     {
@@ -393,7 +393,7 @@ pub(crate) fn apply_verified_repairs(plan: &mut ExecutionPlan, context: &mut Opt
     if !strict && plan.provider_api_format == "openai:responses" {
         if let (Some(original), Some(report)) = (prepared_json(plan), context.as_ref()) {
             if let Some(body) =
-                aether_ai_formats::provider_compat::encrypted_history::remove_known_rejected(
+                crate::ai_serving::api::provider_compat::encrypted_history::remove_known_rejected(
                     &original, report,
                 )
             {
@@ -619,7 +619,7 @@ fn finish_preparation(
         _ => &[],
     };
     if managed_roots.iter().any(|path| {
-        aether_ai_formats::provider_compat::proxy::rules::body_rules_handle_subtree(
+        crate::ai_serving::api::provider_compat::proxy::rules::body_rules_handle_subtree(
             body_rules, path,
         )
     }) {
@@ -648,7 +648,7 @@ fn finish_preparation(
         _ => None,
     };
     if owned_path.as_ref().is_some_and(|path| {
-        aether_ai_formats::provider_compat::proxy::rules::body_rules_handle_subtree(
+        crate::ai_serving::api::provider_compat::proxy::rules::body_rules_handle_subtree(
             body_rules, path,
         )
     }) {
@@ -671,16 +671,16 @@ fn finish_preparation(
     // shape alone cannot prove ownership after such an edit, so cache policy
     // stays with the administrator for every affected protocol subtree.
     if repaired.rule == RequestRepair::ClaudeCacheTtlAsDefault
-        && context
-            .and_then(Value::as_object)
-            .is_some_and(aether_ai_formats::provider_compat::prompt_cache::cache_policy_is_managed)
+        && context.and_then(Value::as_object).is_some_and(
+            crate::ai_serving::api::provider_compat::prompt_cache::cache_policy_is_managed,
+        )
     {
         return None;
     }
     if matches!(
         repaired.rule,
         RequestRepair::ReplayToolThinking | RequestRepair::DropRejectedThinking { .. }
-    ) && aether_ai_formats::provider_compat::proxy::rules::body_rules_handle_subtree(
+    ) && crate::ai_serving::api::provider_compat::proxy::rules::body_rules_handle_subtree(
         body_rules, "messages",
     ) {
         return None;
@@ -725,7 +725,7 @@ fn finish_preparation(
         repaired.rule,
         RequestRepair::DropForeignEncryptedContent | RequestRepair::DropEncryptedContent
     ) {
-        aether_ai_formats::provider_compat::encrypted_history::removed_keys(
+        crate::ai_serving::api::provider_compat::encrypted_history::removed_keys(
             original,
             &repaired.body,
         )
@@ -755,7 +755,7 @@ fn finish_preparation(
     let mut report = context.cloned().unwrap_or_else(|| json!({}));
     let report = report.as_object_mut()?;
     if !removed_encrypted_keys.is_empty() {
-        use aether_ai_formats::provider_compat::encrypted_history::{
+        use crate::ai_serving::api::provider_compat::encrypted_history::{
             MAX_REQUEST_SEALS, REJECTED_ENCRYPTED_KEYS,
         };
         let mut keys = removed_encrypted_keys;
@@ -805,7 +805,7 @@ fn finish_preparation(
     }
     report.insert("candidate_id".into(), json!(next.candidate_id));
     report.insert(
-        aether_ai_formats::UPSTREAM_IS_STREAM_KEY.into(),
+        crate::ai_serving::api::UPSTREAM_IS_STREAM_KEY.into(),
         json!(next.stream),
     );
     let adaptation = report
@@ -1124,7 +1124,7 @@ mod tests {
             protected
         );
         let keys = prepared.report_context.as_ref().unwrap()
-            [aether_ai_formats::provider_compat::encrypted_history::REJECTED_ENCRYPTED_KEYS]
+            [crate::ai_serving::api::provider_compat::encrypted_history::REJECTED_ENCRYPTED_KEYS]
             .as_array()
             .unwrap();
         assert_eq!(keys.len(), 1);
@@ -1348,7 +1348,7 @@ mod tests {
 
     #[test]
     fn learned_unknown_root_repair_requires_each_requests_conversion_proof() {
-        use aether_ai_formats::provider_compat::request_repair::{
+        use crate::ai_serving::api::provider_compat::request_repair::{
             converted_root_field_provenance, REQUEST_REPAIR_ROOT_PROVENANCE,
         };
         let body = json!({"messages":[{"role":"user","content":"hello"}],"vendor_hint":true});
@@ -2194,7 +2194,7 @@ mod tests {
         .unwrap();
         assert!(repair.plan.stream);
         assert_eq!(
-            repair.report_context.as_ref().unwrap()[aether_ai_formats::UPSTREAM_IS_STREAM_KEY],
+            repair.report_context.as_ref().unwrap()[crate::ai_serving::api::UPSTREAM_IS_STREAM_KEY],
             true
         );
         assert_eq!(

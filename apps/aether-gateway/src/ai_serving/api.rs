@@ -41,14 +41,15 @@ pub(crate) use crate::ai_serving::{
     AiExecutionDecision, AiExecutionPlanPayload, AiStreamAttempt, AiSyncAttempt,
 };
 pub(crate) use aether_ai_formats::api::{
-    build_core_error_body_for_client_format, convert_standard_chat_response,
-    core_error_background_report_kind, core_error_default_client_api_format,
-    core_success_background_report_kind, encode_kiro_sse_events,
-    extract_provider_private_stream_error_body, implicit_sync_finalize_report_kind,
-    is_core_error_finalize_kind, normalize_provider_private_report_context,
-    normalize_provider_private_response_value, provider_private_response_allows_sync_finalize,
-    resolve_claude_stream_spec, resolve_claude_sync_spec, resolve_gemini_stream_spec,
-    resolve_gemini_sync_spec, resolve_local_image_stream_spec, resolve_local_image_sync_spec,
+    build_core_error_body_for_client_format, build_core_error_body_for_client_format_with_status,
+    convert_standard_chat_response, core_error_background_report_kind,
+    core_error_default_client_api_format, core_success_background_report_kind,
+    encode_kiro_sse_events, extract_provider_private_stream_error_body,
+    implicit_sync_finalize_report_kind, is_core_error_finalize_kind,
+    normalize_provider_private_report_context, normalize_provider_private_response_value,
+    provider_private_response_allows_sync_finalize, resolve_claude_stream_spec,
+    resolve_claude_sync_spec, resolve_gemini_stream_spec, resolve_gemini_sync_spec,
+    resolve_local_image_stream_spec, resolve_local_image_sync_spec,
     resolve_local_same_format_stream_spec, resolve_local_same_format_sync_spec,
     resolve_openai_embedding_sync_spec, sanitize_request_path_and_query,
     sanitize_request_query_string, AiControlPlanRequest, CanonicalContentPart,
@@ -68,15 +69,18 @@ pub(crate) use aether_ai_formats::api::{
     OPENAI_VIDEO_CONTENT_PLAN_KIND, OPENAI_VIDEO_DELETE_SYNC_PLAN_KIND,
     OPENAI_VIDEO_REMIX_SYNC_PLAN_KIND,
 };
+/// Codex 动态客户端画像 API 只允许经此根缝进入 gateway，避免其它模块直接依赖 formats crate。
+pub(crate) use aether_ai_formats::formats::gemini::generate_content::response::gemini_prompt_block_reason_from_response;
+pub(crate) use aether_ai_formats::formats::registry::parse_response as parse_ai_format_response;
+pub(crate) use aether_ai_formats::formats::shared::sse_framing::SseEventFramer;
 pub(crate) use aether_ai_formats::formats::{openai::usage::OpenAiUsageFormat, FormatId};
 pub(crate) use aether_ai_formats::protocol::stream::CanonicalUsage as StreamingCanonicalUsage;
 /// Codex client identity accessors re-exported for out-of-crate probe binaries,
 /// which must reach the runtime profile through this seam.
 pub use aether_ai_formats::{codex_client_originator, codex_client_user_agent};
-/// Codex 动态客户端画像 API 只允许经此根缝进入 gateway，避免其它模块直接依赖 formats crate。
 pub(crate) use aether_ai_formats::{
-    codex_client_profile, codex_client_version, set_codex_cli_version, set_codex_client_profile,
-    CodexClientProfile,
+    codex_client_profile, codex_client_version, provider_compat, set_codex_cli_version,
+    set_codex_client_profile, CodexClientProfile, FormatContext,
 };
 pub(crate) use aether_ai_formats::{CODEX_RESPONSES_LITE_HEADER, UPSTREAM_IS_STREAM_KEY};
 
