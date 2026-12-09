@@ -155,7 +155,7 @@ fn endpoint(api_format: &str) -> StoredProviderCatalogEndpoint {
         None,
         Some(1),
         None,
-        None,
+        Some(json!({ "reply_headers": ["x-search-upstream"] })),
         None,
         None,
     )

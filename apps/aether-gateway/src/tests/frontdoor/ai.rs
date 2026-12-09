@@ -2903,9 +2903,16 @@ async fn run_codex_live_api_key_sideband_frontdoor_scenario(dialect: CodexLiveWe
     assert_eq!(
         response
             .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/sdp")
+    );
+    assert_eq!(
+        response
+            .headers()
             .get("x-future-live-header")
             .and_then(|value| value.to_str().ok()),
-        Some("preserved")
+        None
     );
     assert_eq!(
         response

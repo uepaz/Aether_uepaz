@@ -343,7 +343,12 @@ pub(super) async fn run_responses_websocket(
     connection_log.log_opened();
 
     let bootstrap_result = supervise_responses_websocket_phase(
-        bootstrap_responses_websocket(&mut client_socket, state.clone(), &context, upgraded_at),
+        Box::pin(bootstrap_responses_websocket(
+            &mut client_socket,
+            state.clone(),
+            &context,
+            upgraded_at,
+        )),
         connection_deadline,
         connection_permit.as_ref(),
     )
@@ -363,7 +368,12 @@ pub(super) async fn run_responses_websocket(
     };
 
     let relay_result = supervise_responses_websocket_phase(
-        relay_bound_connection(&mut client_socket, &mut bound, &state, &context),
+        Box::pin(relay_bound_connection(
+            &mut client_socket,
+            &mut bound,
+            &state,
+            &context,
+        )),
         connection_deadline,
         connection_permit.as_ref(),
     )

@@ -6,7 +6,7 @@
         <div class="flex flex-wrap items-center gap-3">
           <div class="flex items-center gap-2">
             <h4 class="text-sm font-semibold text-foreground">
-              兑换码批次
+              {{ t('wallet.redeem.batchesTitle') }}
             </h4>
             <span class="rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground tabular-nums">
               {{ t('ui.total76e547a') }} {{ redeemBatchTotal }} {{ t('ui.batches') }}
@@ -16,7 +16,7 @@
           <div
             class="inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5"
             role="tablist"
-            aria-label="批次状态筛选"
+            :aria-label="t('wallet.redeem.batchStatusFilter')"
           >
             <button
               v-for="option in batchStatusOptions"
@@ -55,19 +55,19 @@
             <TableRow>
               <TableHead>{{ t('ui.batch') }}</TableHead>
               <TableHead class="whitespace-nowrap">
-                入账类型
+                {{ t('wallet.redeem.creditType') }}
               </TableHead>
               <TableHead class="whitespace-nowrap">
                 {{ t('ui.faceValue') }}
               </TableHead>
               <TableHead class="whitespace-nowrap">
-                使用进度
+                {{ t('wallet.redeem.usageProgress') }}
               </TableHead>
               <TableHead class="whitespace-nowrap">
                 {{ t('ui.status6320b4a') }}
               </TableHead>
               <TableHead class="whitespace-nowrap">
-                有效期
+                {{ t('wallet.redeem.validityPeriod') }}
               </TableHead>
               <TableHead class="text-right whitespace-nowrap">
                 {{ t('ui.actionsed31fbb') }}
@@ -92,7 +92,7 @@
                     maxlength="120"
                     :disabled="inlineEdit.saving || inlineEdit.confirming"
                     data-testid="inline-edit-input"
-                    aria-label="修改批次名称"
+                    :aria-label="t('wallet.redeem.editBatchName')"
                     class="h-7 min-w-0 flex-1 rounded-md border border-primary bg-background px-2 text-sm text-foreground outline-none disabled:opacity-60"
                     @keydown.enter.prevent="saveInlineEdit(batch)"
                     @keydown.esc.stop="cancelInlineEdit"
@@ -102,7 +102,7 @@
                     type="button"
                     :disabled="inlineEdit.saving || inlineEdit.confirming"
                     data-testid="inline-edit-confirm"
-                    title="保存 (Enter)"
+                    :title="t('wallet.redeem.saveShortcut')"
                     class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-emerald-600 transition-colors hover:bg-muted disabled:opacity-50"
                     @mousedown.prevent
                     @click="saveInlineEdit(batch)"
@@ -113,7 +113,7 @@
                     type="button"
                     :disabled="inlineEdit.saving || inlineEdit.confirming"
                     data-testid="inline-edit-cancel"
-                    title="取消 (Esc)"
+                    :title="t('wallet.redeem.cancelShortcut')"
                     class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
                     @mousedown.prevent
                     @click="cancelInlineEdit"
@@ -157,7 +157,7 @@
                     :class="batch.balance_bucket === 'recharge' ? 'redeem-bucket-option--recharge' : 'text-muted-foreground hover:text-foreground'"
                     @click="updateBatchBucket(batch, 'recharge')"
                   >
-                    充值
+                    {{ t('wallet.redeem.bucketRecharge') }}
                   </button>
                   <button
                     type="button"
@@ -170,7 +170,7 @@
                     :class="batch.balance_bucket !== 'recharge' ? 'redeem-bucket-option--gift' : 'text-muted-foreground hover:text-foreground'"
                     @click="updateBatchBucket(batch, 'gift')"
                   >
-                    赠款
+                    {{ t('wallet.redeem.bucketGift') }}
                   </button>
                 </div>
               </TableCell>
@@ -188,7 +188,7 @@
                     step="0.01"
                     :disabled="inlineEdit.saving || inlineEdit.confirming"
                     data-testid="inline-edit-input"
-                    aria-label="修改面额"
+                    :aria-label="t('wallet.redeem.editFaceValue')"
                     class="h-7 w-24 rounded-md border border-primary bg-background px-2 text-sm font-semibold tabular-nums text-foreground outline-none disabled:opacity-60"
                     @keydown.enter.prevent="saveInlineEdit(batch)"
                     @keydown.esc.stop="cancelInlineEdit"
@@ -198,7 +198,7 @@
                     type="button"
                     :disabled="inlineEdit.saving || inlineEdit.confirming"
                     data-testid="inline-edit-confirm"
-                    title="保存 (Enter)"
+                    :title="t('wallet.redeem.saveShortcut')"
                     class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-emerald-600 transition-colors hover:bg-muted disabled:opacity-50"
                     @mousedown.prevent
                     @click="saveInlineEdit(batch)"
@@ -209,7 +209,7 @@
                     type="button"
                     :disabled="inlineEdit.saving || inlineEdit.confirming"
                     data-testid="inline-edit-cancel"
-                    title="取消 (Esc)"
+                    :title="t('wallet.redeem.cancelShortcut')"
                     class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
                     @mousedown.prevent
                     @click="cancelInlineEdit"
@@ -257,7 +257,7 @@
                   v-if="batch.created_at"
                   class="mt-0.5 text-[11px] text-muted-foreground"
                 >
-                  创建于 {{ formatDateTime(batch.created_at) }}
+                  {{ t('wallet.redeem.createdAt') }} {{ formatDateTime(batch.created_at) }}
                 </div>
               </TableCell>
 
@@ -288,11 +288,11 @@
                     variant="outline"
                     class="h-8 px-2.5 text-xs"
                     :data-testid="`batch-export-codes-${batch.id}`"
-                    title="导出当前会话明文 CSV"
+                    :title="t('wallet.redeem.exportSessionCsvTitle')"
                     @click="exportBatchCsv(batch)"
                   >
                     <Download class="mr-1 h-3.5 w-3.5" />
-                    导出
+                    {{ t('wallet.redeem.export') }}
                   </Button>
                   <Button
                     v-if="batch.status === 'active'"
@@ -305,7 +305,7 @@
                     @click="openAppendDialog(batch)"
                   >
                     <Plus class="mr-1 h-3.5 w-3.5" />
-                    增加码
+                    {{ t('wallet.redeem.addCodes') }}
                   </Button>
                   <Button
                     size="sm"
@@ -376,17 +376,17 @@
           <Input
             id="redeem-batch-name"
             v-model="redeemBatchForm.name"
-            placeholder="例如：卡网 $20 批次"
+            :placeholder="t('wallet.redeem.batchNamePlaceholder')"
             autocomplete="off"
           />
         </div>
 
         <div class="space-y-1.5">
-          <Label>入账类型</Label>
+          <Label>{{ t('wallet.redeem.creditType') }}</Label>
           <div
             class="grid grid-cols-2 gap-2.5"
             role="radiogroup"
-            aria-label="入账类型"
+            :aria-label="t('wallet.redeem.creditType')"
             data-testid="redeem-form-bucket-switch"
           >
             <button
@@ -399,10 +399,10 @@
               @click="redeemBatchForm.balance_bucket = 'recharge'"
             >
               <div class="text-sm font-medium text-foreground">
-                充值余额
+                {{ t('wallet.redeem.rechargeBalance') }}
               </div>
               <div class="mt-0.5 text-xs text-muted-foreground">
-                计入用户充值余额，适用于售卖卡密
+                {{ t('wallet.redeem.rechargeBalanceHint') }}
               </div>
             </button>
             <button
@@ -415,10 +415,10 @@
               @click="redeemBatchForm.balance_bucket = 'gift'"
             >
               <div class="text-sm font-medium text-foreground">
-                赠款余额
+                {{ t('wallet.redeem.giftBalance') }}
               </div>
               <div class="mt-0.5 text-xs text-muted-foreground">
-                计入赠款余额，自动先抵扣欠费
+                {{ t('wallet.redeem.giftBalanceHint') }}
               </div>
             </button>
           </div>
@@ -481,7 +481,7 @@
           :disabled="submittingRedeemBatch"
           @click="createDialogOpen = false"
         >
-          取消
+          {{ t('common.cancel') }}
         </Button>
       </template>
     </Dialog>
@@ -519,13 +519,13 @@
                 v-if="currentRedeemBatch"
                 class="mt-1 text-xs text-muted-foreground tabular-nums"
               >
-                面额 {{ formatCurrency(currentRedeemBatch.amount_usd) }} · 已兑换 {{ currentRedeemBatch.redeemed_count }} / {{ currentRedeemBatch.total_count }} · 剩余可用 {{ currentRedeemBatch.active_count }}
+                {{ t('ui.faceValue') }} {{ formatCurrency(currentRedeemBatch.amount_usd) }} · {{ t('wallet.redeem.redeemed') }} {{ currentRedeemBatch.redeemed_count }} / {{ currentRedeemBatch.total_count }} · {{ t('wallet.redeem.remainingAvailable') }} {{ currentRedeemBatch.active_count }}
               </p>
             </div>
             <button
               type="button"
               class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-              aria-label="关闭"
+              :aria-label="t('wallet.redeem.close')"
               @click="detailDrawerOpen = false"
             >
               <X class="h-4 w-4" />
@@ -536,7 +536,7 @@
             <div
               class="inline-flex items-center rounded-lg border border-border/70 bg-muted/40 p-0.5"
               role="tablist"
-              aria-label="兑换码状态筛选"
+              :aria-label="t('wallet.redeem.codeStatusFilter')"
             >
               <button
                 v-for="option in codeStatusOptions"
@@ -564,7 +564,7 @@
                 @click="openAppendDialog(currentRedeemBatch)"
               >
                 <Plus class="mr-1 h-3.5 w-3.5" />
-                增加码
+                {{ t('wallet.redeem.addCodes') }}
               </Button>
               <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <span>{{ t('ui.revealCodes') }}</span>
@@ -614,11 +614,11 @@
                 size="sm"
                 variant="outline"
                 class="h-8 px-2.5 text-xs"
-                title="导出当前会话明文 CSV"
+                :title="t('wallet.redeem.exportSessionCsvTitle')"
                 @click="exportBatchCsv(currentRedeemBatch)"
               >
                 <Download class="mr-1 h-3.5 w-3.5" />
-                导出会话 CSV
+                {{ t('wallet.redeem.exportSessionCsv') }}
               </Button>
             </div>
           </div>
@@ -630,7 +630,7 @@
           v-if="!canRevealPlainRedeemCodes"
           class="rounded-xl border border-border/60 bg-muted/25 px-3.5 py-2 text-xs text-muted-foreground"
         >
-          历史批次仅展示脱敏码；仅当前会话内新生成的批次支持查看、复制和导出明文。
+          {{ t('wallet.redeem.historicalBatchNotice') }}
         </div>
 
         <div class="rounded-xl border border-border/60 overflow-hidden bg-background">
@@ -665,13 +665,13 @@
                         v-if="isNewlyAppendedCode(code)"
                         class="rounded px-1.5 py-0.5 font-sans text-[10px] font-medium redeem-bucket-pill--recharge"
                       >
-                        新增
+                        {{ t('wallet.redeem.newlyAddedBadge') }}
                       </span>
                       <button
                         v-if="showPlainRedeemCodes && plainCodeForRecord(code)"
                         type="button"
                         class="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                        title="复制此兑换码"
+                        :title="t('wallet.redeem.copySingleCode')"
                         @click="copySingleCode(code)"
                       >
                         <Copy class="h-3 w-3" />
@@ -707,7 +707,7 @@
                     class="py-10 text-center text-xs text-muted-foreground"
                     data-testid="redeem-codes-loading"
                   >
-                    正在加载兑换码...
+                    {{ t('wallet.redeem.loadingCodes') }}
                   </TableCell>
                 </TableRow>
                 <TableRow v-if="!loadingRedeemCodes && redeemCodes.length === 0">
@@ -717,7 +717,7 @@
                   >
                     <EmptyState
                       :title="t('ui.noRedemptionCodes')"
-                      description="当前筛选条件下没有兑换码记录"
+                      :description="t('wallet.redeem.emptyFilteredCodes')"
                     />
                   </TableCell>
                 </TableRow>
@@ -743,8 +743,8 @@
       :z-index="80"
       trap-focus
       data-testid="redeem-append-dialog"
-      title="追加兑换码"
-      description="在当前批次下新增兑换码，沿用该批次的面额、入账类型与有效期。"
+      :title="t('wallet.redeem.appendDialogTitle')"
+      :description="t('wallet.redeem.appendDialogDescription')"
     >
       <div
         v-if="appendTargetBatch"
@@ -763,12 +763,12 @@
             </span>
           </div>
           <div class="mt-1 text-xs text-muted-foreground tabular-nums">
-            面额 {{ formatCurrency(appendTargetBatch.amount_usd) }} · 当前 {{ appendTargetBatch.redeemed_count }} / {{ appendTargetBatch.total_count }} 已使用
+            {{ t('ui.faceValue') }} {{ formatCurrency(appendTargetBatch.amount_usd) }} · {{ t('wallet.redeem.currentProgress') }} {{ appendTargetBatch.redeemed_count }} / {{ appendTargetBatch.total_count }} {{ t('wallet.redeem.used') }}
           </div>
         </div>
 
         <div class="space-y-2">
-          <Label for="redeem-append-count">追加数量</Label>
+          <Label for="redeem-append-count">{{ t('wallet.redeem.appendCountLabel') }}</Label>
           <Input
             id="redeem-append-count"
             v-model.number="appendCount"
@@ -808,7 +808,7 @@
           :disabled="submittingAppendCodes"
           @click="appendDialogOpen = false"
         >
-          取消
+          {{ t('common.cancel') }}
         </Button>
       </template>
     </Dialog>

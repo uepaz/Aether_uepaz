@@ -57,7 +57,7 @@ pub(super) fn spawn_owned_responses_websocket_plan(
         .local_execution_planning_timeout;
     tokio::spawn(async move {
         let planned = await_owned_planning_deadline(
-            maybe_build_responses_websocket_decision(
+            Box::pin(maybe_build_responses_websocket_decision(
                 &state,
                 &parts,
                 &trace_id,
@@ -68,7 +68,7 @@ pub(super) fn spawn_owned_responses_websocket_plan(
                 excluded_codex_account_ids.as_ref(),
                 pinned_candidate.as_ref(),
                 starting_candidate_index,
-            ),
+            )),
             owner_timeout,
         )
         .await
