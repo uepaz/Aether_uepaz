@@ -469,6 +469,25 @@ describe('UsageRecordsTable', () => {
     }
   })
 
+  it('renders retrying records with confirmed live timing as pending instead of failed', () => {
+    const root = mountUsageRecordsTable([buildRecord({
+      status: 'streaming',
+      status_code: 502,
+      stream_timing: { confirmed_elapsed_ms: 19600, client_upload_ms: 0 },
+    })])
+
+    const desktopRow = root.querySelector('tbody tr')
+    const mobileList = root.querySelector('.md\\:hidden')
+    expect(desktopRow?.textContent).toContain('等待输出')
+    expect(desktopRow?.textContent).not.toContain('失败')
+    expect(mobileList?.textContent).toContain('等待输出')
+    expect(mobileList?.textContent).not.toContain('失败')
+    for (const cell of root.querySelectorAll('[data-usage-timing]')) {
+      expect(cell.textContent).toContain('— / 19.60s')
+      expect(cell.textContent).toContain('0.00s/—')
+    }
+  })
+
   it('uses the measured inbound upload on completion without inventing upstream wait', () => {
     const root = mountUsageRecordsTable([buildRecord({
       stream_timing: { client_upload_ms: 250, total_ms: 6600,

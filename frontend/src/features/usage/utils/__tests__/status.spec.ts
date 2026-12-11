@@ -112,6 +112,32 @@ describe('usage status helpers', () => {
     expect(isUsageRecordFailed(record)).toBe(true)
   })
 
+  it('keeps active records with confirmed live timing non-failed while retrying', () => {
+    const retryingHttp = buildUsageRecord({
+      status: 'streaming',
+      status_code: 502,
+      error_message: 'upstream failed',
+      stream_timing: { confirmed_elapsed_ms: 19600 },
+    })
+    const retryingImage = buildUsageRecord({
+      status: 'pending',
+      image_progress: { phase: 'failed' },
+      stream_timing: { confirmed_elapsed_ms: 24760 },
+    })
+    const terminalFailed = buildUsageRecord({
+      status: 'failed',
+      status_code: 502,
+      stream_timing: { confirmed_elapsed_ms: 25000, total_ms: 25000 },
+    })
+
+    expect(resolveDisplayRequestStatus(retryingHttp)).toBe('pending')
+    expect(isUsageRecordFailed(retryingHttp)).toBe(false)
+    expect(resolveDisplayRequestStatus(retryingImage)).toBe('pending')
+    expect(isUsageRecordFailed(retryingImage)).toBe(false)
+    expect(resolveDisplayRequestStatus(terminalFailed)).toBe('failed')
+    expect(isUsageRecordFailed(terminalFailed)).toBe(true)
+  })
+
   it('prefers terminal request lifecycle status over status code for the timeline', () => {
     expect(resolveTimelineFinalStatus({
       traceFinalStatus: 'success',

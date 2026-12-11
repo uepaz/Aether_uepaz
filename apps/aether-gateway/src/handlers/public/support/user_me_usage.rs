@@ -762,6 +762,14 @@ async fn resolve_users_me_usage_active_state_overrides_by_request_id(
     Ok(overrides)
 }
 
+fn users_me_usage_has_confirmed_live_timing(item: &StoredRequestUsageAudit) -> bool {
+    item.request_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.pointer("/stream_timing/confirmed_elapsed_ms"))
+        .and_then(Value::as_u64)
+        .is_some()
+}
+
 fn users_me_usage_is_failed(item: &StoredRequestUsageAudit) -> bool {
     let has_failure_signal = item.status_code.is_some_and(|value| value >= 400)
         || item
@@ -774,7 +782,9 @@ fn users_me_usage_is_failed(item: &StoredRequestUsageAudit) -> bool {
     }
     match status.as_str() {
         "completed" | "cancelled" => false,
-        "pending" | "streaming" => has_failure_signal,
+        "pending" | "streaming" => {
+            !users_me_usage_has_confirmed_live_timing(item) && has_failure_signal
+        }
         "failed" => true,
         _ => false,
     }
@@ -1333,7 +1343,7 @@ pub(super) async fn handle_users_me_usage_active_get(
     };
     // When polling for active (pending/streaming) requests without specific ids,
     // limit to the last 1 hour to avoid scanning all historical records.
-    let items = match ids.as_ref() {
+    let mut items = match ids.as_ref() {
         Some(ids) => match load_users_me_usage_by_ids(state, ids, &auth.user.id).await {
             Ok(mut value) => {
                 value.sort_by(|left, right| {
@@ -1385,7 +1395,8 @@ pub(super) async fn handle_users_me_usage_active_get(
         },
     };
 
-    let mut items = if ids.is_some() {
+    state.live_request_clocks.annotate(&mut items);
+    let items = if ids.is_some() {
         items
     } else {
         items
@@ -1393,7 +1404,6 @@ pub(super) async fn handle_users_me_usage_active_get(
             .filter(|item| !users_me_usage_is_failed(item))
             .collect::<Vec<_>>()
     };
-    state.live_request_clocks.annotate(&mut items);
     let active_state_overrides =
         match resolve_users_me_usage_active_state_overrides_by_request_id(state, &items).await {
             Ok(value) => value,
@@ -2072,6 +2082,19 @@ mod tests {
         };
 
         assert!(users_me_usage_is_failed(&item));
+    }
+
+    #[test]
+    fn user_usage_active_with_confirmed_live_timing_stays_active_while_retrying() {
+        let mut item = StoredRequestUsageAudit {
+            status_code: Some(502),
+            ..sample_usage("streaming")
+        };
+        item.request_metadata = Some(json!({
+            "stream_timing": { "confirmed_elapsed_ms": 19600 }
+        }));
+
+        assert!(!users_me_usage_is_failed(&item));
     }
 
     #[test]

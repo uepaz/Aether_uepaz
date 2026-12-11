@@ -265,6 +265,14 @@ pub fn admin_usage_matches_api_format(
         .is_some_and(|value| value.eq_ignore_ascii_case(api_format))
 }
 
+fn admin_usage_has_confirmed_live_timing(item: &StoredRequestUsageAudit) -> bool {
+    item.request_metadata
+        .as_ref()
+        .and_then(|metadata| metadata.pointer("/stream_timing/confirmed_elapsed_ms"))
+        .and_then(Value::as_u64)
+        .is_some()
+}
+
 pub fn admin_usage_is_failed(item: &StoredRequestUsageAudit) -> bool {
     let has_failure_signal = item
         .status_code
@@ -277,7 +285,9 @@ pub fn admin_usage_is_failed(item: &StoredRequestUsageAudit) -> bool {
     if !status.is_empty() {
         return match status.as_str() {
             "completed" | "cancelled" => false,
-            "pending" | "streaming" => has_failure_signal,
+            "pending" | "streaming" => {
+                !admin_usage_has_confirmed_live_timing(item) && has_failure_signal
+            }
             "failed" => true,
             _ => false,
         };
@@ -3503,6 +3513,20 @@ mod tests {
 
         assert!(admin_usage_is_failed(&item));
         assert!(admin_usage_matches_status(&item, Some("failed")));
+    }
+
+    #[test]
+    fn active_status_with_confirmed_live_timing_is_not_failed_while_retrying() {
+        let mut item = sample_usage("streaming", Some(502), None);
+        item.request_metadata = Some(json!({
+            "stream_timing": { "confirmed_elapsed_ms": 19600 }
+        }));
+
+        assert!(!admin_usage_is_failed(&item));
+        assert!(!admin_usage_matches_status(&item, Some("failed")));
+
+        item.status = "failed".to_string();
+        assert!(admin_usage_is_failed(&item));
     }
 
     #[test]

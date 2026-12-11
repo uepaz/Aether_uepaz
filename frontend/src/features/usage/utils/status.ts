@@ -194,11 +194,15 @@ function hasTerminalSuccessStatusCode(
     record.status_code < 300
 }
 
-export function isUsageRecordFailed(record: UsageFailureSignal & Pick<UsageRecord, 'status'>): boolean {
+export function isUsageRecordFailed(
+  record: UsageFailureSignal & Pick<UsageRecord, 'status' | 'stream_timing'>
+): boolean {
   const status = typeof record.status === 'string' ? record.status.trim().toLowerCase() : ''
   if (status) {
     if (status === 'pending' || status === 'streaming') {
-      return !hasTerminalSuccessStatusCode(record) && hasAnyFailureSignal(record)
+      return record.stream_timing?.confirmed_elapsed_ms == null &&
+        !hasTerminalSuccessStatusCode(record) &&
+        hasAnyFailureSignal(record)
     }
     if (status === 'cancelled') {
       return false

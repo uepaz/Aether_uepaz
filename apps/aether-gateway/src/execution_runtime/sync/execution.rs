@@ -564,6 +564,9 @@ fn record_sync_response_started(
     status_code: u16,
     ttfb_ms: u64,
 ) {
+    if !(200..300).contains(&status_code) {
+        return;
+    }
     state.usage_runtime.record_stream_started_immediate_async(
         state.usage_lifecycle_data_state().as_ref(),
         lifecycle_seed,

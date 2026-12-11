@@ -298,6 +298,19 @@ async fn resolve_admin_usage_active_candidate_state(
 fn latest_admin_usage_image_progress(
     candidates: &[StoredRequestCandidate],
 ) -> Option<serde_json::Value> {
+    if let Some(current) = admin_usage_current_candidate(candidates) {
+        if let Some(progress) = sanitize_request_candidate_extra_data(current.extra_data.clone())
+            .and_then(|extra| extra.get("image_progress").cloned())
+        {
+            return Some(progress);
+        }
+        if matches!(
+            current.status,
+            RequestCandidateStatus::Pending | RequestCandidateStatus::Streaming
+        ) {
+            return None;
+        }
+    }
     candidates
         .iter()
         .filter_map(|candidate| {
@@ -838,7 +851,7 @@ pub(super) async fn maybe_build_local_admin_usage_summary_response(
 
             let query = request_context.request_query_string.as_deref();
             let requested_ids = admin_usage_parse_ids(query);
-            let items = if let Some(requested_ids) = requested_ids.as_ref() {
+            let mut items = if let Some(requested_ids) = requested_ids.as_ref() {
                 let mut items = load_admin_usage_by_ids(state, requested_ids).await?;
                 sort_usage_newest_first(&mut items);
                 items
@@ -868,7 +881,8 @@ pub(super) async fn maybe_build_local_admin_usage_summary_response(
                     })
                     .await?
             };
-            let mut items = if requested_ids.is_some() {
+            state.app().live_request_clocks.annotate(&mut items);
+            let items = if requested_ids.is_some() {
                 items
             } else {
                 items
@@ -876,7 +890,6 @@ pub(super) async fn maybe_build_local_admin_usage_summary_response(
                     .filter(|item| !admin_usage_is_failed(item))
                     .collect::<Vec<_>>()
             };
-            state.app().live_request_clocks.annotate(&mut items);
             let api_key_names = admin_usage_api_key_names(state, &items).await?;
             let provider_key_names = admin_usage_provider_key_names(state, &items).await?;
             let active_candidate_state =
@@ -1486,6 +1499,28 @@ mod tests {
             })
         );
         assert!(!progress.to_string().contains("candidate-secret"));
+    }
+
+    #[test]
+    fn admin_usage_image_progress_hides_prior_failed_candidate_during_active_retry() {
+        let mut failed_candidate = sample_candidate(
+            0,
+            RequestCandidateStatus::Failed,
+            Some(502),
+            Some(1000),
+            Some(2000),
+        );
+        failed_candidate.extra_data = Some(json!({
+            "image_progress": {
+                "phase": "failed"
+            }
+        }));
+        let retrying_candidate =
+            sample_candidate(1, RequestCandidateStatus::Pending, None, Some(2500), None);
+
+        assert!(
+            latest_admin_usage_image_progress(&[failed_candidate, retrying_candidate]).is_none()
+        );
     }
 
     #[test]
