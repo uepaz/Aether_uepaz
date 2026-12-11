@@ -118,3 +118,4 @@ pub use protocol::canonical::{
     CanonicalRole, CanonicalStopReason, CanonicalStreamEvent, CanonicalStreamFrame,
     CanonicalThinkingConfig, CanonicalToolChoice, CanonicalToolDefinition, CanonicalUsage,
 };
+pub use provider_compat::claude_thinking::apply_claude_adaptive_thinking_compat;

@@ -268,6 +268,7 @@ pub use crate::formats::{
         LocalVideoCreateSpec,
     },
 };
+pub use crate::provider_compat::claude_thinking::apply_claude_adaptive_thinking_compat;
 pub use crate::provider_compat::kiro_stream::{
     build_kiro_final_message_sse_events, build_kiro_initial_sse_events,
     build_kiro_stream_error_sse_events, calculate_kiro_context_input_tokens,

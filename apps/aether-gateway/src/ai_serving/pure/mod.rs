@@ -2,7 +2,7 @@ pub(crate) use aether_ai_formats::api::{
     aggregate_claude_stream_sync_response, aggregate_gemini_stream_sync_response,
     aggregate_openai_chat_stream_sync_response, aggregate_openai_responses_stream_sync_response,
     aggregate_standard_chat_stream_sync_response, aggregate_standard_cli_stream_sync_response,
-    api_format_alias_matches, api_format_storage_aliases,
+    api_format_alias_matches, api_format_storage_aliases, apply_claude_adaptive_thinking_compat,
     apply_codex_openai_compact_terminal_headers, apply_codex_openai_responses_chat_body_edits,
     apply_codex_openai_responses_identity_headers,
     apply_codex_openai_responses_lite_header_for_request_body_with_capabilities,

@@ -195,9 +195,11 @@ pub fn request_conversion_report_for_emitted_body(
             });
             let requested = effort != Some("none")
                 && (thinking.enabled || budget.is_some_and(|budget| budget > 0));
-            if requested
-                && emitted.pointer("/thinking/type").and_then(Value::as_str) == Some("disabled")
-            {
+            let emitted_thinking_disabled = matches!(
+                emitted.pointer("/thinking/type").and_then(Value::as_str),
+                None | Some("disabled")
+            );
+            if requested && emitted_thinking_disabled {
                 record(RequestConversionRule::ThinkingDisabled, 1);
             } else if requested
                 && budget

@@ -606,6 +606,24 @@ fn build_same_format_provider_request_body_inner(
         // 也不通过 Responses 规则归一化 traces。
         return Some(provider_request_body);
     }
+    if !strict_format_conversion
+        && aether_ai_formats::api_format_alias_matches(input.provider_api_format, "claude:messages")
+        && !aether_ai_formats::provider_compat::proxy::rules::body_rules_handle_subtree(
+            input.body_rules,
+            "thinking",
+        )
+        && aether_ai_formats::apply_claude_adaptive_thinking_compat(
+            &mut provider_request_body,
+            Some(input.mapped_model),
+        )
+    {
+        record_compatibility_edit(
+            &mut compatibility_edits,
+            "thinking",
+            SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite,
+            "adapted Claude thinking configuration for adaptive-only model",
+        );
+    }
     if matches!(input.family, SameFormatProviderFamily::Gemini)
         && aether_ai_formats::api_format_alias_matches(
             input.provider_api_format,
@@ -3013,6 +3031,76 @@ mod tests {
         assert_eq!(
             headers.get("anthropic-beta").map(String::as_str),
             Some("custom-beta")
+        );
+    }
+
+    #[test]
+    fn same_format_claude_messages_adapts_fable_thinking_unless_strict_or_rule_owned() {
+        let input_body = json!({
+            "model": "claude-fable-5-2",
+            "max_tokens": 32000,
+            "thinking": {"type": "enabled", "budget_tokens": 10000},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let make_input = |body_rules| SameFormatProviderRequestBodyInput {
+            body_json: &input_body,
+            mapped_model: "claude-fable-5-2",
+            client_api_format: "claude:messages",
+            provider_api_format: "claude:messages",
+            source_model: Some("claude-fable-5-2"),
+            family: SameFormatProviderFamily::Standard,
+            body_rules,
+            request_headers: None,
+            upstream_is_stream: true,
+            force_body_stream_field: false,
+            kiro_auth_config: None,
+            is_claude_code: false,
+            is_vertex: false,
+            enable_model_directives: false,
+        };
+
+        let adapted = build_same_format_provider_request_body_for_operation_and_provider_type(
+            make_input(None),
+            aether_ai_formats::OpenAiResponsesReasoningReplayPolicy::default(),
+            None,
+            false,
+            "custom",
+        )
+        .expect("same-format body should build");
+        assert_eq!(adapted.body["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(adapted.body["output_config"]["effort"], "medium");
+        assert!(adapted
+            .compatibility_edits
+            .iter()
+            .any(|edit| edit.field == "thinking"));
+
+        let strict = build_same_format_provider_request_body_for_operation_and_provider_type(
+            make_input(None),
+            aether_ai_formats::OpenAiResponsesReasoningReplayPolicy::default(),
+            None,
+            true,
+            "custom",
+        )
+        .expect("strict same-format body should build");
+        assert_eq!(
+            strict.body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 10000})
+        );
+
+        let body_rules = json!([
+            {"action": "set", "path": "thinking", "value": {"type": "enabled", "budget_tokens": 2048}}
+        ]);
+        let rule_owned = build_same_format_provider_request_body_for_operation_and_provider_type(
+            make_input(Some(&body_rules)),
+            aether_ai_formats::OpenAiResponsesReasoningReplayPolicy::default(),
+            None,
+            false,
+            "custom",
+        )
+        .expect("operator rule body should build");
+        assert_eq!(
+            rule_owned.body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
         );
     }
 }

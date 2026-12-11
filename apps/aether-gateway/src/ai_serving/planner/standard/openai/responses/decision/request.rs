@@ -643,8 +643,19 @@ pub(crate) async fn resolve_local_openai_responses_candidate_payload_parts_with_
     {
         log_responses_to_chat_tool_conversion(trace_id, body_json, &base_provider_request_body);
     }
-    // This builder does not go through `apply_transport_request_body_semantics`, so the
-    // Claude Code body mimicry must be applied here for Responses -> claude_code requests.
+    // This builder does not go through `apply_transport_request_body_semantics`, so adaptive
+    // Claude thinking normalization and Claude Code body mimicry must be applied here.
+    if crate::ai_serving::api_format_alias_matches(provider_api_format, "claude:messages")
+        && !crate::ai_serving::api::provider_compat::proxy::rules::body_rules_handle_subtree(
+            transport.endpoint.body_rules.as_ref(),
+            "thinking",
+        )
+    {
+        crate::ai_serving::apply_claude_adaptive_thinking_compat(
+            &mut base_provider_request_body,
+            Some(mapped_model.as_str()),
+        );
+    }
     crate::ai_serving::transport::claude_code::apply_claude_code_body_mimicry_for_transport(
         &mut base_provider_request_body,
         &transport,

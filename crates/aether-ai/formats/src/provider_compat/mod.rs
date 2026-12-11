@@ -1,5 +1,6 @@
 pub mod chat_reasoning;
 pub mod chat_stream_tidy;
+pub mod claude_thinking;
 pub mod codex_backend;
 pub mod custom_tools;
 pub mod deferred_tools;

@@ -325,8 +325,33 @@ pub(crate) async fn resolve_local_same_format_provider_candidate_payload_parts(
     }
     }
 
-    // Same-format requests skip `apply_transport_request_body_semantics`, so the opt-in
-    // Claude Code body mimicry has to be applied here as well.
+    // Same-format requests skip `apply_transport_request_body_semantics`, so adaptive
+    // Claude thinking normalization (after model directive patches) and opt-in Claude
+    // Code body mimicry have to be applied here as well.
+    let strict_format_conversion = input
+        .routing_policy
+        .as_ref()
+        .is_some_and(|policy| policy.execution_policy.strict_format_conversion);
+    if !strict_format_conversion
+        && crate::ai_serving::api_format_alias_matches(
+            prepared.provider_api_format.as_str(),
+            "claude:messages",
+        )
+        && !crate::ai_serving::api::provider_compat::proxy::rules::body_rules_handle_subtree(
+            transport.endpoint.body_rules.as_ref(),
+            "thinking",
+        )
+        && crate::ai_serving::apply_claude_adaptive_thinking_compat(
+            &mut base_provider_request_body,
+            Some(prepared.mapped_model.as_str()),
+        )
+    {
+        compatibility_edits.push(SameFormatProviderCompatibilityEdit {
+            field: "thinking".to_string(),
+            action: SameFormatProviderCompatibilityEditAction::ProviderCompatibilityRewrite,
+            detail: "adapted Claude thinking configuration for adaptive-only model".to_string(),
+        });
+    }
     if crate::ai_serving::transport::claude_code::apply_claude_code_body_mimicry_for_transport(
         &mut base_provider_request_body,
         &transport,

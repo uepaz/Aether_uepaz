@@ -677,11 +677,7 @@ fn gemini_reasoning_effort_config(
 }
 
 pub fn claude_model_uses_adaptive_effort(model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase().replace(['.', '_'], "-");
-    model.contains("mythos")
-        || model.contains("opus-4-7")
-        || model.contains("opus-4-6")
-        || model.contains("sonnet-4-6")
+    crate::provider_compat::claude_thinking::claude_model_uses_adaptive_effort(model)
 }
 
 pub fn gemini_model_uses_thinking_level(model: &str) -> bool {
@@ -1395,5 +1391,52 @@ mod tests {
         )
         .is_none());
         assert_eq!(claude, original);
+    }
+
+    #[test]
+    fn claude_adaptive_thinking_covers_fable_and_newer_generations() {
+        for model in [
+            "claude-fable-5-2",
+            "claude-fable-5.2",
+            "anthropic/claude-fable-5-1",
+            "claude-mythos-preview",
+            "claude-opus-4-6",
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-sonnet-4-6",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "us.anthropic.claude-opus-4-7-v1:0",
+        ] {
+            assert!(
+                super::claude_model_uses_adaptive_effort(model),
+                "expected adaptive thinking for {model}"
+            );
+        }
+        for model in [
+            "claude-sonnet-4-5",
+            "claude-opus-4-5-20251101",
+            "claude-haiku-4-5-20251001",
+            "claude-opus-4-1",
+            "claude-opus-4-20250514",
+            "claude-3-7-sonnet-20250219",
+            "gpt-5.6",
+        ] {
+            assert!(
+                !super::claude_model_uses_adaptive_effort(model),
+                "did not expect adaptive thinking for {model}"
+            );
+        }
+
+        let mut fable = json!({"model": "claude-fable-5-2"});
+        apply_model_directive_overrides_from_model(
+            &mut fable,
+            "claude:messages",
+            "claude-fable-5-2",
+            "claude-fable-5-2-high",
+        )
+        .expect("fable directive should apply");
+        assert_eq!(fable["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(fable["output_config"]["effort"], "high");
     }
 }

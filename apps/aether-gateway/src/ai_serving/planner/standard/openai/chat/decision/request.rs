@@ -183,8 +183,19 @@ fn finalize_openai_chat_provider_request_body(
         )
     });
     if finalization_failure.is_none() {
-        // This builder does not go through `apply_transport_request_body_semantics`, so the
-        // Claude Code body mimicry must be applied here for Chat -> claude_code requests.
+        // This builder does not go through `apply_transport_request_body_semantics`, so adaptive
+        // Claude thinking normalization and Claude Code body mimicry must be applied here.
+        if crate::ai_serving::api_format_alias_matches(provider_api_format, "claude:messages")
+            && !crate::ai_serving::api::provider_compat::proxy::rules::body_rules_handle_subtree(
+                transport.endpoint.body_rules.as_ref(),
+                "thinking",
+            )
+        {
+            crate::ai_serving::apply_claude_adaptive_thinking_compat(
+                provider_request_body,
+                Some(mapped_model),
+            );
+        }
         crate::ai_serving::transport::claude_code::apply_claude_code_body_mimicry_for_transport(
             provider_request_body,
             transport,

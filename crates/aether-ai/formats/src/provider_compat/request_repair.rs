@@ -29,6 +29,10 @@ static THINKING_NEEDED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)thinking[._ ]type\W+(?:must|should|has to) be\W+enabled\b")
         .expect("constant thinking refusal")
 });
+static ADAPTIVE_THINKING_NEEDED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)thinking\.type\.enabled\W+is not supported|requires adaptive thinking\W+omit thinking|use\W+thinking\.type\W?[=.:]\W?adaptive\b|thinking[._ ]type\W+(?:must|should|has to)\s+be\W+adaptive\b")
+        .expect("constant adaptive thinking refusal")
+});
 static THINKING_BACK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)`?(content\[\]\.thinking|reasoning_content)`? in the thinking mode must be passed back\b")
         .expect("constant historical thinking refusal")
@@ -81,6 +85,7 @@ pub enum RequestRepair {
     FormatAsInstruction,
     RequireStream,
     EnableThinking,
+    UseAdaptiveThinking,
     ReplayToolThinking,
     ClaudeCacheTtlAsDefault,
     DropRefusedRootField {
@@ -131,6 +136,7 @@ impl RequestRepair {
             Self::FormatAsInstruction => "format_as_instruction",
             Self::RequireStream => "require_stream",
             Self::EnableThinking => "enable_thinking",
+            Self::UseAdaptiveThinking => "adaptive_thinking",
             Self::ReplayToolThinking => "thinking_back",
             Self::ClaudeCacheTtlAsDefault => "claude_cache_ttl",
             Self::DropRefusedRootField { .. } => "refused_root_field",
@@ -170,6 +176,7 @@ impl RequestRepair {
                 | Self::SchemaAsJsonObject
                 | Self::FormatAsInstruction
                 | Self::EnableThinking
+                | Self::UseAdaptiveThinking
                 | Self::ReplayToolThinking
                 | Self::ClaudeCacheTtlAsDefault
                 | Self::DropRefusedRootField { .. }
@@ -381,6 +388,8 @@ pub fn repair_refused_request_with_context(
         RequestRepair::FoldToolSchemaRoots
     } else if lower.contains("unsupported schema keyword: oneof") {
         RequestRepair::ToolOneOfAsAnyOf
+    } else if protocol == "claude:messages" && ADAPTIVE_THINKING_NEEDED.is_match(&evidence) {
+        RequestRepair::UseAdaptiveThinking
     } else if protocol == "claude:messages" && THINKING_NEEDED.is_match(&evidence) {
         RequestRepair::EnableThinking
     } else if protocol == "openai:chat"
@@ -761,6 +770,7 @@ pub fn repair_refused_stream_request_with_context(
     matches!(
         repaired.rule,
         RequestRepair::UseMinimumReasoningEffort { .. }
+            | RequestRepair::UseAdaptiveThinking
             | RequestRepair::DropForeignEncryptedContent
             | RequestRepair::DropEncryptedContent
     )
@@ -931,6 +941,34 @@ pub fn apply_request_repair_with_context(
             );
             for key in ["temperature", "top_p", "top_k"] {
                 root.remove(key);
+            }
+        }
+        RequestRepair::UseAdaptiveThinking => {
+            if protocol != "claude:messages" {
+                return None;
+            }
+            let thinking = root.get("thinking")?;
+            let thinking_type = thinking.get("type").and_then(Value::as_str);
+            if thinking_type == Some("disabled") {
+                root.remove("thinking");
+                let remove_output_config = root
+                    .get_mut("output_config")
+                    .and_then(Value::as_object_mut)
+                    .is_some_and(|output_config| {
+                        output_config.remove("effort");
+                        output_config.is_empty()
+                    });
+                if remove_output_config {
+                    root.remove("output_config");
+                }
+            } else {
+                if !super::claude_thinking::rewrite_claude_thinking_to_adaptive(&mut output) {
+                    return None;
+                }
+                let root = output.as_object_mut()?;
+                for key in ["temperature", "top_p", "top_k"] {
+                    root.remove(key);
+                }
             }
         }
         RequestRepair::TrimHistoryImages { .. }
@@ -2030,6 +2068,110 @@ mod tests {
             400,
             "thinking budget is invalid",
             false
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn adaptive_thinking_refusal_switches_enabled_to_adaptive_and_omits_disabled() {
+        let sse_error = r#"{"type":"error","error":{"type":"<nil>","message":"claude-fable-5-2 requires adaptive thinking; omit thinking or use =adaptive and (request id: 202612111020378819418288268d9d639Q7igqz)"}}"#;
+        let enabled_body = json!({
+            "model": "claude-fable-5-2",
+            "messages": [],
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "temperature": 0.5
+        });
+        let repaired = repair_refused_stream_request_with_context(
+            "claude:messages",
+            &enabled_body,
+            502,
+            sse_error,
+            false,
+            None,
+        )
+        .expect("untyped SSE refusal should repair to adaptive thinking");
+        assert_eq!(repaired.rule, RequestRepair::UseAdaptiveThinking);
+        assert_eq!(repaired.body["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(repaired.body["output_config"]["effort"], "low");
+        assert!(repaired.body.get("temperature").is_none());
+        assert!(
+            repair_refused_request("claude:messages", &enabled_body, 400, sse_error, true)
+                .is_none()
+        );
+        assert!(apply_request_repair(
+            "claude:messages",
+            &repaired.body,
+            RequestRepair::UseAdaptiveThinking
+        )
+        .is_none());
+
+        // Masked relay wording (`***.type=adaptive`) and Anthropic's wording both match.
+        let masked_error = "claude-opus-5-5 requires adaptive thinking; omit thinking or use ***.type=adaptive and output_config.effort";
+        let medium_body = json!({
+            "model": "opus-latest",
+            "messages": [],
+            "max_tokens": 32000,
+            "thinking": {"type": "enabled", "budget_tokens": 10000}
+        });
+        let medium_repaired =
+            repair_refused_request("claude:messages", &medium_body, 400, masked_error, false)
+                .expect("masked adaptive refusal should repair");
+        assert_eq!(medium_repaired.rule, RequestRepair::UseAdaptiveThinking);
+        assert_eq!(
+            medium_repaired.body["thinking"],
+            json!({"type": "adaptive"})
+        );
+        assert_eq!(medium_repaired.body["output_config"]["effort"], "medium");
+
+        // MiniMax's "disabled is not allowed" refusal must not trigger adaptive rewrite.
+        let minimax_error = r#"invalid params, model "MiniMax-M3.1-Flash-Preview" requires adaptive thinking; thinking.type="disabled" (including reasoning.effort=none) is not allowed (2013)"#;
+        assert!(repair_refused_request(
+            "claude:messages",
+            &enabled_body,
+            400,
+            minimax_error,
+            false
+        )
+        .is_none());
+
+        // EnableThinking followed by UseAdaptiveThinking composes cleanly for relays that
+        // first demand enabled thinking and then reject manual budgets.
+        let title_body = json!({"model": "opus-latest", "messages": [], "max_tokens": 4096});
+        let step1 = apply_request_repair(
+            "claude:messages",
+            &title_body,
+            RequestRepair::EnableThinking,
+        )
+        .expect("step 1 should enable thinking");
+        let step2 = apply_request_repair(
+            "claude:messages",
+            &step1,
+            RequestRepair::UseAdaptiveThinking,
+        )
+        .expect("step 2 should convert enabled thinking to adaptive");
+        assert_eq!(step2["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(step2["output_config"]["effort"], "low");
+
+        let disabled_body = json!({
+            "model": "claude-fable-5-2",
+            "messages": [],
+            "max_tokens": 4096,
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "high"},
+            "temperature": 0.5
+        });
+        let omitted =
+            repair_refused_request("claude:messages", &disabled_body, 400, sse_error, false)
+                .expect("disabled thinking should be omitted for adaptive-only model");
+        assert_eq!(omitted.rule, RequestRepair::UseAdaptiveThinking);
+        assert!(omitted.body.get("thinking").is_none());
+        assert!(omitted.body.get("output_config").is_none());
+        assert_eq!(omitted.body["temperature"], 0.5);
+        assert!(apply_request_repair(
+            "claude:messages",
+            &omitted.body,
+            RequestRepair::UseAdaptiveThinking
         )
         .is_none());
     }

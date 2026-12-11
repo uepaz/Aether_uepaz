@@ -342,7 +342,9 @@ fn to_raw_with_history_policy(
             || openai_effort == Some("none")
             || (!thinking.enabled && budget_tokens.is_none_or(|budget| budget == 0));
         if disabled {
-            output.insert("thinking".to_string(), json!({"type": "disabled"}));
+            if !uses_adaptive {
+                output.insert("thinking".to_string(), json!({"type": "disabled"}));
+            }
             output_config.remove("effort");
         } else if thinking.enabled || budget_tokens.is_some() {
             if uses_adaptive {

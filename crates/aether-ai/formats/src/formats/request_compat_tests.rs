@@ -515,6 +515,23 @@ fn claude_target_model_controls_adaptive_thinking_and_strict_blocks_budget_reduc
         &FormatContext::default().with_mapped_model("claude-sonnet-4-5")
     )
     .is_ok());
+
+    let fable_enabled =
+        crate::formats::claude::messages::request::to_raw(&canonical, "claude-fable-5-2", false)
+            .unwrap();
+    assert_eq!(fable_enabled["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(fable_enabled["output_config"]["effort"], "high");
+
+    let disabled_body = json!({"model":"claude-fable-5-2","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none","max_tokens":1000,"temperature":0.5});
+    let fable_disabled = convert_request(
+        "openai:chat",
+        "claude:messages",
+        &disabled_body,
+        &FormatContext::default().with_mapped_model("claude-fable-5-2"),
+    )
+    .unwrap();
+    assert!(fable_disabled.get("thinking").is_none(), "{fable_disabled}");
+    assert_eq!(fable_disabled["temperature"], 0.5);
 }
 
 #[test]

@@ -35,19 +35,26 @@ pub fn apply_transport_request_body_semantics(
     provider_api_format: &str,
 ) -> Result<(), TransportRequestBodySemanticsError> {
     let provider_api_format = aether_ai_formats::normalize_api_format_alias(provider_api_format);
-    if provider_api_format == "claude:messages"
-        && transport
+    if provider_api_format == "claude:messages" {
+        if !aether_ai_formats::provider_compat::proxy::rules::body_rules_handle_subtree(
+            transport.endpoint.body_rules.as_ref(),
+            "thinking",
+        ) {
+            aether_ai_formats::apply_claude_adaptive_thinking_compat(provider_request_body, None);
+        }
+        if transport
             .provider
             .provider_type
             .trim()
             .eq_ignore_ascii_case("claude_code")
-    {
-        apply_claude_code_body_mimicry_for_transport(
-            provider_request_body,
-            transport,
-            provider_api_format.as_str(),
-        );
-        sanitize_claude_code_request_body(provider_request_body);
+        {
+            apply_claude_code_body_mimicry_for_transport(
+                provider_request_body,
+                transport,
+                provider_api_format.as_str(),
+            );
+            sanitize_claude_code_request_body(provider_request_body);
+        }
     }
     aether_ai_formats::apply_xai_upstream_payload_edits(
         provider_request_body,
@@ -490,5 +497,32 @@ mod tests {
         apply_transport_request_body_semantics(&mut untouched, &other, "claude:messages")
             .expect("semantics should apply");
         assert_eq!(untouched, pi_body());
+    }
+
+    #[test]
+    fn adaptive_only_claude_models_rewrite_enabled_and_disabled_thinking_on_any_provider() {
+        let transport = sample_transport("custom", "https://relay.example.com");
+        let mut body = json!({
+            "model": "claude-fable-5-2",
+            "max_tokens": 32000,
+            "thinking": {"type": "enabled", "budget_tokens": 10000},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        apply_transport_request_body_semantics(&mut body, &transport, "claude:messages")
+            .expect("semantics should apply");
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(body["output_config"]["effort"], "medium");
+
+        let mut disabled = json!({
+            "model": "claude-fable-5-2",
+            "max_tokens": 128,
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        apply_transport_request_body_semantics(&mut disabled, &transport, "claude:messages")
+            .expect("semantics should apply");
+        assert!(disabled.get("thinking").is_none());
+        assert_eq!(disabled["output_config"]["effort"], "low");
+        assert_eq!(disabled["max_tokens"], 128 + 2048);
     }
 }
