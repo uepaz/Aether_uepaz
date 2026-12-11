@@ -1507,16 +1507,18 @@ mod tests {
             0,
             RequestCandidateStatus::Failed,
             Some(502),
-            Some(1000),
-            Some(2000),
+            Some(1_000),
+            Some("upstream failed"),
         );
         failed_candidate.extra_data = Some(json!({
             "image_progress": {
                 "phase": "failed"
             }
         }));
-        let retrying_candidate =
-            sample_candidate(1, RequestCandidateStatus::Pending, None, Some(2500), None);
+        let mut retrying_candidate =
+            sample_candidate(1, RequestCandidateStatus::Pending, None, None, None);
+        retrying_candidate.started_at_unix_ms = Some(10_500);
+        retrying_candidate.finished_at_unix_ms = None;
 
         assert!(
             latest_admin_usage_image_progress(&[failed_candidate, retrying_candidate]).is_none()
